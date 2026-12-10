@@ -110,14 +110,16 @@ def _should_rebind_player_session(
     )
 
 
-def _can_delete_save(request: web.Request, session_uid: str, gm_uid: str) -> bool:
-    """Deleting a local save is allowed for the in-game GM or the WebUI owner.
-
-    Old audit/dev saves can be bound to a browser session that no longer exists.
-    The access-token-authenticated WebUI owner is still the local administrator,
-    while player share links remain blocked because they do not set
-    owner_authenticated.
-    """
-    return bool(
-        gm_uid and (session_uid == gm_uid or request.get("owner_authenticated", False))
-    )
+def _can_delete_save(
+    request: web.Request,
+    session_uid: str,
+    gm_uid: str,
+    owner_player_id: str = "",
+) -> bool:
+    """Deleting a local save is allowed for the WebUI owner or owning player token."""
+    if request.get("owner_authenticated", False):
+        return bool(gm_uid)
+    if request.get("player_authenticated", False):
+        token_id = str(request.get("player_token_id") or "")
+        return bool(token_id and owner_player_id and token_id == owner_player_id)
+    return bool(gm_uid and session_uid == gm_uid)

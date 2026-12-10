@@ -3,7 +3,7 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMoun
 import { NIcon } from 'naive-ui'
 import { ChevronBack, ChevronForward, KeyOutline, PlayForwardOutline, ShareOutline } from '@vicons/ionicons5'
 import { useRoute, useRouter } from 'vue-router'
-import { api } from '@/api/client'
+import { api, isPlayerRole } from '@/api/client'
 import type { CharacterSheet, CheckResult, Player, PublicAction, RestActivity } from '@/api/types'
 import { useGame } from '@/composables/useGame'
 import { usePlayReactions } from '@/features/play/usePlayReactions'
@@ -1213,7 +1213,7 @@ function onPlayKeydown(event: KeyboardEvent) {
           </button>
         </template>
         <template #membersActions>
-          <div v-if="game.isGm.value" class="party-rail__access-actions">
+          <div v-if="game.isGm.value && !isPlayerRole" class="party-rail__access-actions">
             <button class="party-rail__invite" data-testid="play-invite-player" type="button" @click="invite">
               <NIcon :component="ShareOutline" size="15" />
               <span>{{ t('invitePlayer') }}</span>

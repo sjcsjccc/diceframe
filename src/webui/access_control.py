@@ -14,6 +14,7 @@ from src.webui.access_password import (
 from src.engine.modules import room_access
 from src.gameplays import contracts as gameplay_contracts
 from src.webui.device_tokens import DEVICE_TOKENS_KEY
+from src.webui.player_tokens import PLAYER_TOKENS_KEY
 from src.webui.sse_ticket import SSE_GRANT_KEY, BotGrant, OwnerGrant, token_digest
 from src.webui.services._common import canonical_game_key
 from src.webui.routes.auth import ACCESS_PASSWORD_CONFIGURED_KEY
@@ -123,11 +124,27 @@ class WebAccessControl:
             owner_authenticated = device is not None
             if device is not None:
                 paired_device_id = str(device.get("id") or "")
+        player_authenticated = False
+        player_token_id = ""
+        player_token_label = ""
+        if not owner_authenticated and bearer:
+            player_tokens = request.app.get(PLAYER_TOKENS_KEY)
+            player_entry = player_tokens.verify(bearer) if player_tokens else None
+            if player_entry is not None:
+                player_authenticated = True
+                player_token_id = str(player_entry.get("id") or "")
+                player_token_label = str(player_entry.get("label") or "")
         request["owner_authenticated"] = owner_authenticated
+        request["player_authenticated"] = player_authenticated
+        request["player_token_id"] = player_token_id
+        request["player_token_label"] = player_token_label
         # Which paired device made the request, for audit/provenance only. It is
         # never an authorization input: the device is already an owner here.
         request[PAIRED_DEVICE_ID_KEY] = paired_device_id
         request[ACCESS_PASSWORD_CONFIGURED_KEY] = access_password_configured
+        if player_authenticated and player_token_id:
+            # Bind a deterministic player-token identity so saves survive browser/device changes.
+            request["user_id"] = f"pt_{player_token_id}" 
         share_uid, denied = self.resolve_share_identity(
             request, owner_authenticated, access_password_configured,
         )
@@ -260,11 +277,125 @@ class WebAccessControl:
                         )
                     request["user_id"] = share_uid
                     return await handler(request)
+                if request.get("player_authenticated"):
+                    if self.is_player_request_allowed(request):
+                        return await handler(request)
+                    return web.json_response(
+                        {"ok": False, "error": "Owner authentication required", "error_code": "owner_only"},
+                        status=403,
+                    )
                 return web.json_response(
                     {"ok": False, "error": t("webui.access_control.unauthorized")},
                     status=401,
                 )
         return await handler(request)
+
+    def is_player_request_allowed(self, request: web.Request) -> bool:
+        """Strict fail-closed route allowlist for per-player access tokens."""
+        path = request.path
+        method = request.method
+        player_id = str(request.get("player_token_id") or "")
+        if not player_id:
+            return False
+
+        if path == "/api/me":
+            return method == "GET"
+
+        # Read-only world, rule, adventure, lorebook, module, and asset catalogs.
+        if method == "GET":
+            if path in {
+                "/api/games",
+                "/api/worlds",
+                "/api/world-templates",
+                "/api/rules",
+                "/api/gameplays",
+                "/api/adventures",
+                "/api/lorebooks",
+                "/api/modules",
+                "/api/character-cards",
+                "/api/avatars",
+                "/api/image-generation",
+                "/api/tts/voices",
+                "/api/tts/profiles",
+                "/api/plugins/themes",
+                "/api/honors",
+                "/api/honors/wall",
+            }:
+                return True
+            if path.startswith((
+                "/api/worlds/",
+                "/api/lorebook/",
+                "/api/lorebooks/",
+                "/api/rules/",
+                "/api/adventures/",
+                "/api/modules/",
+                "/api/avatars/",
+                "/api/standing-portraits/",
+                "/api/scene-images/",
+                "/api/generated-images/",
+                "/api/plugins/assets/",
+            )):
+                return True
+            parts = [p for p in path.split("/") if p]
+            if len(parts) in {4, 5} and parts[:2] == ["api", "plugins"] and parts[3] == "rulebooks":
+                return True
+            if len(parts) == 5 and parts[:2] == ["api", "character-cards"] and parts[3] == "choices" and parts[4] == "pending":
+                return True
+
+        # Solo game creation & character-card / media helpers.
+        if method == "POST" and path in {
+            "/api/games/create",
+            "/api/games/create-from-seed",
+            "/api/games/batch-delete",
+            "/api/generate-character",
+            "/api/generate-text",
+            "/api/character-cards",
+            "/api/avatars",
+            "/api/standing-portraits",
+            "/api/scene-images",
+            "/api/image-prompts/optimize",
+            "/api/generated-images",
+            "/api/tts/preview",
+        }:
+            return True
+
+        # Player-owned character cards (owner_scope enforced in route handlers).
+        parts = [p for p in path.split("/") if p]
+        if len(parts) >= 3 and parts[:2] == ["api", "character-cards"]:
+            if parts[2] in {"import", "export"}:
+                return False
+            if method in {"PUT", "PATCH", "DELETE"} and len(parts) in {3, 4}:
+                return True
+            if method == "POST" and len(parts) == 5 and parts[3] in {"advancement", "choices"}:
+                return True
+
+        # Game-scoped operations: strictly solo-safe & owned by this player token.
+        if len(parts) >= 3 and parts[:2] == ["api", "games"]:
+            if parts[2] in {"create", "create-from-seed", "batch-delete", "import"}:
+                return False
+            tail = parts[3] if len(parts) >= 4 else ""
+            if tail in {
+                "mode",
+                "player-access",
+                "room-password",
+                "verify-room-password",
+                "bot-bind-token",
+                "seat-token",
+                "claim-gm",
+                "away-control-policy",
+                "away",
+                "control",
+                "export",
+                "players",
+            }:
+                return False
+            instance = self.request_game_instance(request)
+            if instance is None:
+                # Allow deleting a saved-but-unloaded game directory; handler verifies saved_game_access.
+                return method == "DELETE" and len(parts) == 3
+            return room_access.owner_player_id(instance) == player_id
+
+        return False
 
     async def _handle_bot_request(self, request, handler, bot_header: str):
         request[ACCESS_PASSWORD_CONFIGURED_KEY] = is_valid_access_password(

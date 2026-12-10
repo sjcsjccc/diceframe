@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
-import { api, apiBlob, errorMessage } from '@/api/client'
+import { api, apiBlob, errorMessage, isPlayerRole } from '@/api/client'
 import type { BatchDeleteGamesResponse, GameMutationResponse, GamesResponse, GameSummary, SceneImageRef } from '@/api/types'
 import { useToast } from '@/composables/useToast'
 import { useConfirm } from '@/composables/useConfirm'
@@ -428,20 +428,20 @@ onBeforeUnmount(deactivateOverview)
           </template>
           <template #actions>
             <div class="overview-actions">
-              <button data-testid="overview-open-join" class="overview-entry-action peer-launch-button" @click="peerModalOpen = true"><NIcon :component="LinkOutline" />{{ t('friendJoinTitle') }}</button>
+              <button v-if="!isPlayerRole" data-testid="overview-open-join" class="overview-entry-action peer-launch-button" @click="peerModalOpen = true"><NIcon :component="LinkOutline" />{{ t('friendJoinTitle') }}</button>
               <RouterLink data-testid="overview-adventure-library" class="overview-entry-action content-button" :to="{ name: 'library' }">{{ overviewCopy.adventureLibrary }}</RouterLink>
-              <button data-testid="overview-create-adventure" data-tour="create-game" class="overview-entry-action" :class="{ primary: setupReady }" @click="play('')">{{ t('createAdventure') }}</button>
+              <button data-testid="overview-create-adventure" data-tour="create-game" class="overview-entry-action" :class="{ primary: setupReady || isPlayerRole }" @click="play('')">{{ t('createAdventure') }}</button>
               <button v-if="error" data-testid="overview-load-retry" type="button" @click="load" :disabled="busy"><NIcon :component="RefreshOutline" />{{ t('retry') }}</button>
               <!-- With no archive yet the library toolbar does not exist, so keep
                    an import entry here as a small empty-state escape hatch. -->
-              <button v-if="!loading && !games.length" class="overview-empty-import" @click="saveImportInput?.click()" :disabled="busy">{{ t('importSave') }}</button>
+              <button v-if="!isPlayerRole && !loading && !games.length" class="overview-empty-import" @click="saveImportInput?.click()" :disabled="busy">{{ t('importSave') }}</button>
               <input ref="saveImportInput" type="file" accept=".zip" @change="onImportSave" hidden>
             </div>
           </template>
         </ContentPageHeader>
 
     <SetupChecklist
-      v-if="!loading && !error"
+      v-if="!isPlayerRole && !loading && !error"
       hide-when-ready
       data-df-theme-region="overview.guide"
       :config="settings.config"
@@ -532,11 +532,11 @@ onBeforeUnmount(deactivateOverview)
             <button data-testid="overview-exit-selection" @click="exitSelectionMode">{{ t('cancel') }}</button>
             <button v-if="selected.length" class="danger" @click="batchRemove" :disabled="busy">{{ t('deleteSelected') }} {{ selected.length }}</button>
           </template>
-          <button class="overview-import-saves" @click="saveImportInput?.click()" :disabled="busy">{{ t('importSave') }}</button>
+          <button v-if="!isPlayerRole" class="overview-import-saves" @click="saveImportInput?.click()" :disabled="busy">{{ t('importSave') }}</button>
           <details class="overview-archive-tools" @toggle="onToolsToggle">
             <summary>{{ overviewCopy.management }}</summary>
             <div>
-              <button @click="closeTools(true); exportAll()" :disabled="busy">{{ t('exportAll') }}</button>
+              <button v-if="!isPlayerRole" @click="closeTools(true); exportAll()" :disabled="busy">{{ t('exportAll') }}</button>
             </div>
           </details>
           <div class="library-view-toggle" role="group" :aria-label="locale === 'zh-CN' ? '存档视图' : 'Save view'">
@@ -586,7 +586,7 @@ onBeforeUnmount(deactivateOverview)
             <div class="game-card-actions">
               <Button variant="primary" size="lg" class="game-card-enter" @click="play(g.game_key)"><span>{{ t('enter') }}</span><NIcon :component="EnterOutline" /></Button>
                 <details class="overview-game-tools" @toggle="onToolsToggle"><summary>{{ overviewCopy.actions }}</summary><div class="game-card-tools">
-                <button @click="closeTools(true); exportGame(g.game_key)"><NIcon :component="DownloadOutline" />{{ t('export') }}</button>
+                <button v-if="!isPlayerRole" @click="closeTools(true); exportGame(g.game_key)"><NIcon :component="DownloadOutline" />{{ t('export') }}</button>
                 <button type="button" data-testid="save-change-cover" @click="changeCover(g)" :disabled="busy"><NIcon :component="ImageOutline" />{{ t('worldsActionChangeCover') }}</button>
                 <button @click="closeTools(true); restartGame(g.game_key)" :disabled="busy"><NIcon :component="RefreshOutline" />{{ t('restart') }}</button>
                 <button @click="closeTools(true); resetGame(g.game_key)" :disabled="busy"><NIcon :component="CompassOutline" />{{ t('reset') }}</button>

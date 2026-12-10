@@ -3,7 +3,7 @@ import { adventureMatchesRule, adventureRequirementLabel } from '@/features/adve
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { defaultGamePreferences } from '@/features/game-preferences/model'
 import { useRoute, useRouter } from 'vue-router'
-import { api, errorMessage } from '@/api/client'
+import { api, errorMessage, isPlayerRole } from '@/api/client'
 import { accessTokenStorageKey } from '@/api/connection'
 import type { AdventureSummary, CharacterCard, CharacterCardsResponse, CharacterSheet, GameMutationResponse, GeneratedRuleResponse, GeneratedWorldResponse, GmStyle, RuleSummary, RulesResponse, SceneImageRef, StoryMode, WorldListResponse, WorldSummary, WorldTemplateSummary, WorldTemplatesResponse } from '@/api/types'
 import { useToast } from '@/composables/useToast'
@@ -1183,7 +1183,7 @@ async function create() {
               <div class="create-mode-cards create-mode-segmented">
               <button type="button" :class="{ active: mode === 'template' }" :aria-pressed="mode === 'template'" @click="mode = 'template'"><i class="df-glyph-badge is-sm"><GameGlyph name="compass" :size="16" /></i><strong>{{ t('modeTemplate') }}</strong><small>{{ gameDefault('使用已有世界与规则。', 'Use an existing world and ruleset.', 'Verwende eine vorhandene Welt und Regeln.', '既存の世界とルールを使う。', 'Использовать готовый мир и правила.') }}</small></button>
               <button type="button" :class="{ active: mode === 'custom' }" :aria-pressed="mode === 'custom'" @click="mode = 'custom'"><i class="df-glyph-badge is-sm tone-interactive"><GameGlyph name="quill" :size="16" /></i><strong>{{ t('modeCustom') }}</strong><small>{{ gameDefault('从自己的世界背景开始。', 'Start from your own world background.', 'Beginne mit deinem eigenen Welthintergrund.', '自分の世界設定から始める。', 'Начать с собственного фона мира.') }}</small></button>
-              <button type="button" :class="{ active: mode === 'ai' }" :aria-pressed="mode === 'ai'" @click="mode = 'ai'"><i class="df-glyph-badge is-sm tone-warning"><GameGlyph name="sparkle" :size="16" /></i><strong>{{ t('modeAi') }}</strong><small>{{ gameDefault('让 AI 生成世界草案。', 'Draft a world with AI.', 'Erstelle einen Weltentwurf mit KI.', 'AI に世界のたたき台を作ってもらう。', 'Создать черновик мира с помощью ИИ.') }}</small></button>
+              <button v-if="!isPlayerRole" type="button" :class="{ active: mode === 'ai' }" :aria-pressed="mode === 'ai'" @click="mode = 'ai'"><i class="df-glyph-badge is-sm tone-warning"><GameGlyph name="sparkle" :size="16" /></i><strong>{{ t('modeAi') }}</strong><small>{{ gameDefault('让 AI 生成世界草案。', 'Draft a world with AI.', 'Erstelle einen Weltentwurf mit KI.', 'AI に世界のたたき台を作ってもらう。', 'Создать черновик мира с помощью ИИ.') }}</small></button>
             </div>
             </div>
             <div class="create-config-surface">
@@ -1273,7 +1273,7 @@ async function create() {
 
         <section v-else-if="step === 2" class="create-step-card create-game-settings-stage">
           <div class="create-config-surface">
-            <label :class="{ wide: seed.trim() }"><span>{{ t('gameMode') }}</span><select v-model="solo"><option :value="true">{{ t('solo') }}</option><option :value="false" :disabled="activeRule === GAL_RULE_ID">{{ t('multiplayer') }}</option></select></label>
+            <label :class="{ wide: seed.trim() }"><span>{{ t('gameMode') }}</span><select v-model="solo" :disabled="isPlayerRole"><option :value="true">{{ t('solo') }}</option><option v-if="!isPlayerRole" :value="false" :disabled="activeRule === GAL_RULE_ID">{{ t('multiplayer') }}</option></select></label>
             <template v-if="!seed.trim()">
               <label><span>{{ t('difficulty') }}</span><select v-model="difficulty"><option :value="DIFFICULTY_EASY">{{ t('easy') }}</option><option :value="DIFFICULTY_NORMAL">{{ t('normal') }}</option><option :value="DIFFICULTY_HARDCORE">{{ t('hardcore') }}</option></select></label>
             </template>

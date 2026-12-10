@@ -217,9 +217,15 @@ def _degraded_game_summary(instance: Any) -> dict[str, Any] | None:
         return None
 
 
-def list_games(dependencies: GameQueryDependencies) -> dict[str, Any]:
+def list_games(
+    dependencies: GameQueryDependencies,
+    *,
+    owner_player_id: str | None = None,
+) -> dict[str, Any]:
     active = []
     for instance in dependencies.list_instances():
+        if owner_player_id is not None and room_access.owner_player_id(instance) != owner_player_id:
+            continue
         try:
             active.append(_game_summary(dependencies, instance))
         except Exception:  # noqa: BLE001 - one corrupt save must not empty the lobby (F03)

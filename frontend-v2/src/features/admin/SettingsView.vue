@@ -54,6 +54,7 @@ import ContentPageHeader from '@/components/content/ContentPageHeader.vue'
 import LanguagePreferences from '@/features/admin/settings/LanguagePreferences.vue'
 import SettingsSearch from '@/features/admin/settings/SettingsSearch.vue'
 import GameDefaultsSettings from '@/features/admin/settings/GameDefaultsSettings.vue'
+import PlayerTokensPanel from '@/features/admin/settings/PlayerTokensPanel.vue'
 import HonorsPanel from '@/features/honors/HonorsPanel.vue'
 import { revealSettingTarget, settingsSearchTarget, settingsGroupIds, settingsGroupName, settingsGroupFor, type SettingsSearchResult } from '@/features/admin/settings/settingsSearch'
 
@@ -2129,6 +2130,7 @@ function redownloadUpdatePackage() {
               <NButton type="primary" @click="savePassword">{{ t('savePassword') }}</NButton>
             </div>
             <p v-if="store.config.access_password?.configured" class="muted">{{ t('currentPasswordSet', { masked: store.config.access_password.masked }) }}</p>
+            <PlayerTokensPanel />
             <div class="login-history-head">
               <div>
                 <h4>{{ t('recentLogins') }}</h4>

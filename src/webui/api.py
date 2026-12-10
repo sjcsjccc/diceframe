@@ -1675,8 +1675,11 @@ class WebAPI:
 
     # ---- 游戏总览 ----
 
-    def list_games(self) -> dict[str, Any]:
-        return game_queries.list_games(self._game_query_dependencies)
+    def list_games(self, *, owner_player_id: str | None = None) -> dict[str, Any]:
+        return game_queries.list_games(
+            self._game_query_dependencies,
+            owner_player_id=owner_player_id,
+        )
 
     def game_detail(
         self,
@@ -3440,7 +3443,8 @@ class WebAPI:
                            advancement_authority: Any = UNSET,
                            unclaimed_control_default: str = "",
                            world_ref: dict[str, Any] | None = None,
-                           book_bindings: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                           book_bindings: list[dict[str, Any]] | None = None,
+                           owner_player_id: str = "") -> dict[str, Any]:
         return await self._game_lifecycle.create_game(
             world_id=world_id, game_name=game_name, group_name=group_name,
             rule_id=rule_id, solo=solo, lorebook_world_id=lorebook_world_id,
@@ -3462,6 +3466,7 @@ class WebAPI:
             unclaimed_control_default=unclaimed_control_default,
             world_ref=world_ref,
             book_bindings=book_bindings,
+            owner_player_id=owner_player_id,
         )
 
     # ---- 重开引用码 ----
@@ -3481,12 +3486,14 @@ class WebAPI:
                                language: str = "",
                                scene_image: dict[str, Any] | None = None,
                                narrative_perspective: str = "",
-                               story_mode: str = "") -> dict[str, Any]:
+                               story_mode: str = "",
+                               owner_player_id: str = "") -> dict[str, Any]:
         return await self._game_lifecycle.create_from_seed(
             seed_code=seed_code, solo=solo, players=players, gm_uid=gm_uid,
             language=language, scene_image=scene_image,
             narrative_perspective=narrative_perspective,
             story_mode=story_mode,
+            owner_player_id=owner_player_id,
         )
 
     async def update_scene_image(

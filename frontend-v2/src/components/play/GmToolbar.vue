@@ -12,6 +12,7 @@ import {
 } from '@vicons/ionicons5'
 import type { GameDetail, GmStyle, LogEntry, Player, StoryMode } from '@/api/types'
 import { useLocale } from '@/composables/useLocale'
+import { isPlayerRole } from '@/api/client'
 import GmWorkspace from '@/features/play/workbench/GmWorkspace.vue'
 import { gameLorebookCopy } from './gameLorebookCopy'
 import StoryPortraits from '@/features/play/story/StoryPortraits.vue'
@@ -300,14 +301,14 @@ function awardXp(userId: string) {
               <summary>{{ t('storyPortraits') }}</summary>
               <StoryPortraits :game-key="gameKey" :log="log" :rule-id="ruleId" @refresh="emit('refresh')" />
             </details>
-            <button @click="emit('access')"><NIcon :component="detail.player_access_open === false ? LockOpenOutline : LockClosedOutline" size="14" /> {{ detail.player_access_open === false ? t('openAccess') : t('closeAccess') }}</button>
+            <button v-if="!isPlayerRole" @click="emit('access')"><NIcon :component="detail.player_access_open === false ? LockOpenOutline : LockClosedOutline" size="14" /> {{ detail.player_access_open === false ? t('openAccess') : t('closeAccess') }}</button>
           </div>
         </details>
 
         <details class="perc gm-perc gm-console-section" open><summary>{{ t('saveGroup') }}</summary>
           <div class="gm-console-section-actions">
-            <button @click="emit('mode')"><NIcon :component="PeopleOutline" size="14" /> {{ t('switchToMode', { mode: detail.solo_mode ? t('multiplayer') : t('solo') }) }}</button>
-            <button @click="emit('export')"><NIcon :component="DownloadOutline" size="14" /> {{ t('export') }}</button>
+            <button v-if="!isPlayerRole" @click="emit('mode')"><NIcon :component="PeopleOutline" size="14" /> {{ t('switchToMode', { mode: detail.solo_mode ? t('multiplayer') : t('solo') }) }}</button>
+            <button v-if="!isPlayerRole" @click="emit('export')"><NIcon :component="DownloadOutline" size="14" /> {{ t('export') }}</button>
             <button @click="emit('restart')"><NIcon :component="RefreshOutline" size="14" /> {{ t('restart') }}</button>
             <button class="danger" @click="emit('reset')"><NIcon :component="TrashOutline" size="14" /> {{ t('reset') }}</button>
           </div>

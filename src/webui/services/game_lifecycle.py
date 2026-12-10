@@ -195,6 +195,7 @@ async def create_game(
     unclaimed_control_default: str = "",
     world_ref: dict[str, Any] | None = None,
     book_bindings: list[dict[str, Any]] | None = None,
+    owner_player_id: str = "",
 ) -> dict[str, Any]:
     if not dependencies.handler or not dependencies.registry:
         return {"ok": False, "error": t("webui.services.game_lifecycle.system_not_ready"), "error_code": "game_lifecycle_system_not_ready"}
@@ -604,6 +605,9 @@ async def create_game(
     instance.configure_session(
         gm_uid=created_players[0]["user_id"] if created_players else ""
     )
+    if owner_player_id:
+        room_access.set_owner_player_id(instance, owner_player_id)
+        room_access.replace_player_access_open(instance, False)
     try:
         await transaction.commit(instance)
     except Exception:

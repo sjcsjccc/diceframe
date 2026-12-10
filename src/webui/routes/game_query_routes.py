@@ -22,7 +22,10 @@ from src.webui.errors import declared_error_code
 
 
 async def api_games(request: web.Request) -> web.Response:
-    return web.json_response(_get_api(request).list_games())
+    owner_player_id: str | None = None
+    if request.get("player_authenticated") and not request.get("owner_authenticated"):
+        owner_player_id = str(request.get("player_token_id") or "")
+    return web.json_response(_get_api(request).list_games(owner_player_id=owner_player_id))
 
 
 async def api_detail(request: web.Request) -> web.Response:

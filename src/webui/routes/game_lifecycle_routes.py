@@ -29,12 +29,16 @@ async def api_create_game(request: web.Request) -> web.Response:
     # difficulty_instructions 键一致；旧代码硬编码 "standard" 会命中不到任何
     # 难度指令，导致难度系统形同虚设。
     difficulty = body.get("difficulty") or "标准"
+    is_player_only = bool(request.get("player_authenticated") and not request.get("owner_authenticated"))
+    owner_player_id = str(request.get("player_token_id") or "") if is_player_only else ""
+    solo = True if is_player_only else body.get("solo", True)
+    room_password = "" if is_player_only else body.get("room_password")
     result = await _get_api(request).create_game(
         body.get("world_id", "default_fantasy"),
         body.get("game_name", ""),
         body.get("group_name", "Web端"),
         body.get("rule_id", ""),
-        solo=body.get("solo", True),
+        solo=solo,
         lorebook_world_id=body.get("lorebook_world_id", ""),
         difficulty=difficulty,
         description=body.get("description", ""),
@@ -46,7 +50,7 @@ async def api_create_game(request: web.Request) -> web.Response:
         gm_uid=request.get("user_id", ""),
         # 区分三态：字段缺失/JSON null → None（后端按 solo/多人决定是否生成随机密码）；
         # 显式空串 "" → 开放；非空 → 加密。
-        room_password=body.get("room_password"),
+        room_password=room_password,
         language=str(body.get("language", "") or ""),
         scene_image=body.get("scene_image"),
         map_background=body.get("map_background"),
@@ -63,6 +67,7 @@ async def api_create_game(request: web.Request) -> web.Response:
         unclaimed_control_default=str(body.get("unclaimed_control_default", "") or ""),
         world_ref=body.get("world_ref"),
         book_bindings=body.get("book_bindings"),
+        owner_player_id=owner_player_id,
     )
     return web.json_response(result)
 
@@ -144,14 +149,17 @@ async def api_switch_world(request: web.Request) -> web.Response:
 
 async def api_create_from_seed(request: web.Request) -> web.Response:
     body = await request.json()
+    is_player_only = bool(request.get("player_authenticated") and not request.get("owner_authenticated"))
+    owner_player_id = str(request.get("player_token_id") or "") if is_player_only else ""
     result = await _get_api(request).create_from_seed(
         seed_code=body.get("seed_code", ""),
-        solo=body.get("solo", True),
+        solo=True if is_player_only else body.get("solo", True),
         players=body.get("players", []),
         gm_uid=request.get("user_id", ""),
         language=str(body.get("language", "") or ""),
         scene_image=body.get("scene_image"),
         narrative_perspective=str(body.get("narrative_perspective", "") or ""),
         story_mode=body.get("story_mode", ""),
+        owner_player_id=owner_player_id,
     )
     return web.json_response(result)

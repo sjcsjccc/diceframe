@@ -10,6 +10,7 @@ import { readCurrentGame, readCurrentGameName } from '@/stores/gameContext'
 import { experienceCopy } from '@/navigation/experienceCopy'
 import { libraryCopy } from '@/features/library/copy'
 import { useSectionHeaderOffset } from './useSectionHeaderOffset'
+import { isPlayerRole } from '@/api/client'
 
 const route = useRoute()
 const navigationRail = ref<HTMLElement | null>(null)
@@ -24,7 +25,11 @@ function label(id: AppNavItemId) {
 }
 const props = defineProps<{ groupId: AppNavGroupId }>()
 const group = computed(() => appNavGroups.find(candidate => candidate.id === props.groupId)!)
-const items = computed(() => navGroupItems(group.value))
+const items = computed(() => {
+  const list = navGroupItems(group.value)
+  if (!isPlayerRole.value) return list
+  return list.filter(item => item.id !== 'creator' && item.id !== 'modules')
+})
 const currentGame = computed(() => String(route.query.game || readCurrentGame() || ''))
 const currentGameLabel = computed(() => {
   if (!currentGame.value) return t('lobby')

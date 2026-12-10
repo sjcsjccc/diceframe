@@ -39,10 +39,33 @@ def _passport_store(request: web.Request) -> PlayerPassportStore:
 
 
 def _resolve_passport(request: web.Request) -> dict[str, Any] | None:
+    if request.get("player_authenticated") and not request.get("owner_authenticated"):
+        pid = str(request.get("player_token_id") or "")
+        if pid:
+            return {"scope": f"pt:{pid}", "label": str(request.get("player_token_label") or "")}
     token = request.headers.get(PASSPORT_HEADER, "")
     if not token:
         return None
     return _passport_store(request).resolve(token)
+
+
+def _require_card_scope(request: web.Request, card_id: str) -> web.Response | None:
+    if sees_full_card_library(request):
+        return None
+    passport = _resolve_passport(request)
+    if passport is None:
+        return web.json_response({"ok": False, "error": _t("webui.services.sheet_proposals.unauthorized_cards"), "error_code": "unauthorized"}, status=401)
+    scope = str(passport["scope"])
+    target = next(
+        (
+            c for c in _get_api(request).list_character_cards().get("cards", [])
+            if isinstance(c, dict) and c.get("id") == card_id and str(c.get("owner_scope") or "") == scope
+        ),
+        None,
+    )
+    if target is None:
+        return web.json_response({"ok": False, "error": _t("webui.services.sheet_proposals.forbidden_card_edit"), "error_code": "forbidden_card_scope"}, status=403)
+    return None
 
 
 def _card_visible_to_passport(card: dict[str, Any], scope: str) -> bool:
@@ -179,6 +202,8 @@ async def api_character_card_update(request: web.Request) -> web.Response:
 
 
 async def api_character_card_profile_update(request: web.Request) -> web.Response:
+    if denied := _require_card_scope(request, request.match_info["card_id"]):
+        return denied
     body = await request.json()
     result = _get_api(request).update_ruleset_character_card_profile(
         request.match_info["card_id"], body,
@@ -191,6 +216,8 @@ async def api_character_card_profile_update(request: web.Request) -> web.Respons
 
 
 async def _api_character_card_advancement(request: web.Request, action: str) -> web.Response:
+    if denied := _require_card_scope(request, request.match_info["card_id"]):
+        return denied
     body = await request.json()
     try:
         api = _get_api(request)
@@ -236,6 +263,8 @@ def _choice_status(result: dict[str, Any]) -> int:
 
 
 async def api_character_card_choices_pending(request: web.Request) -> web.Response:
+    if denied := _require_card_scope(request, request.match_info["card_id"]):
+        return denied
     try:
         result = _get_api(request).pending_character_card_choices(
             request.match_info["card_id"],
@@ -246,6 +275,8 @@ async def api_character_card_choices_pending(request: web.Request) -> web.Respon
 
 
 async def api_character_card_choices_complete(request: web.Request) -> web.Response:
+    if denied := _require_card_scope(request, request.match_info["card_id"]):
+        return denied
     body = await request.json()
     try:
         result = _get_api(request).complete_character_card_choices(

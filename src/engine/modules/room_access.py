@@ -50,6 +50,7 @@ def fresh() -> dict[str, Any]:
         "room_password_hash": "",
         "room_tokens": [],
         "seat_credentials": {},
+        "owner_player_id": "",
     }
 
 
@@ -103,6 +104,14 @@ def bot_bind_token(instance: Any) -> str:
 
 def replace_bot_bind_token(instance: Any, value: str) -> None:
     get_module_state(instance, MODULE_NAME)["bot_bind_token"] = value
+
+
+def owner_player_id(instance: Any) -> str:
+    return str(get_module_state(instance, MODULE_NAME).get("owner_player_id") or "")
+
+
+def set_owner_player_id(instance: Any, value: str) -> None:
+    get_module_state(instance, MODULE_NAME)["owner_player_id"] = str(value or "")
 
 
 # ---- room password ---------------------------------------------------------
@@ -400,6 +409,7 @@ _SCRUBBED_SLOT_VALUES: dict[str, Any] = {
     "room_password_hash": "",
     "room_tokens": [],
     "seat_credentials": {},
+    "owner_player_id": "",
     # Credential fields of earlier slot schemas.
     "room_password": "",
     "room_token": "",

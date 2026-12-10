@@ -20,7 +20,8 @@ from src.webui.connection_pool import ConnectionPool
 from src.webui.routes._common import MAX_ACTION_CHARS, _get_api
 from src.webui.services.turns import economy_decision_pending_payload
 from src.webui.access_control import ACCESS_CONTROL_KEY, BOT_GRANT_KEY
-from src.webui.sse_ticket import SSE_GRANT_KEY, BotGrant, OwnerGrant, SseGrant
+from src.webui.player_tokens import PLAYER_TOKENS_KEY
+from src.webui.sse_ticket import SSE_GRANT_KEY, BotGrant, OwnerGrant, PlayerGrant, SseGrant
 from src.localization.messages import t
 from src.webui.errors import error_fields, error_payload
 
@@ -404,7 +405,7 @@ def _owner_grant(request: web.Request) -> OwnerGrant | None:
 
 def _ticket_grant(
     request: web.Request, inst, user_id: str,
-) -> SseGrant | OwnerGrant | BotGrant | None:
+) -> SseGrant | OwnerGrant | BotGrant | PlayerGrant | None:
     """Snapshot the credentials a stream rests on.
 
     A share-link stream rests on its seat credential and the room password.
@@ -416,6 +417,8 @@ def _ticket_grant(
         return request.get(BOT_GRANT_KEY)
     if request.get("owner_authenticated"):
         return _owner_grant(request)
+    if request.get("player_authenticated"):
+        return PlayerGrant(player_token_id=str(request.get("player_token_id") or ""))
     share_request = bool(
         request.get("seat_token_uid")
         or request.query.get("user")
@@ -433,7 +436,7 @@ def _ticket_grant(
 
 
 def _revocation(
-    request: web.Request, inst, user_id: str, grant: SseGrant | OwnerGrant | BotGrant | None,
+    request: web.Request, inst, user_id: str, grant: SseGrant | OwnerGrant | BotGrant | PlayerGrant | None,
 ) -> dict | None:
     """Why an open stream may no longer serve ``user_id`` (None while it may)."""
     if isinstance(grant, BotGrant):
@@ -445,6 +448,13 @@ def _revocation(
     if isinstance(grant, OwnerGrant):
         access = request.get(ACCESS_CONTROL_KEY)
         return access.owner_revocation(request.app, grant) if access is not None else None
+    if isinstance(grant, PlayerGrant):
+        store = request.app.get(PLAYER_TOKENS_KEY)
+        if store is None or not store.has(grant.player_token_id):
+            return {"error_code": "PLAYER_TOKEN_REVOKED", "error": "Player access token revoked"}
+        if room_access.owner_player_id(inst) != grant.player_token_id:
+            return {"error_code": "PLAYER_TOKEN_REVOKED", "error": "Game ownership mismatch"}
+        return None
     if not room_access.player_access_open(inst):
         return error_fields(f"{_NS}.player_access_closed", code="PLAYER_ACCESS_CLOSED")
     if grant.seat_credential and room_access.seat_credential_hash(inst, user_id) != grant.seat_credential:

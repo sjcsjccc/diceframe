@@ -6,7 +6,7 @@ import {
   type RouteRecordName,
   type RouteRecordRaw,
 } from 'vue-router'
-import { checkOwnerAccess, type OwnerAccessStatus } from '@/api/client'
+import { accessRole, checkOwnerAccess, type OwnerAccessStatus } from '@/api/client'
 
 const routes: RouteRecordRaw[] = [
   { path: '/', redirect: { name: 'overview' } },
@@ -67,17 +67,39 @@ export function isPublicRoute(route: PublicRoute): boolean {
   return route.name === 'play' && Boolean(route.query.user || route.query.share)
 }
 
+const PLAYER_ALLOWED_ROUTES = new Set<string>([
+  'overview',
+  'play',
+  'create',
+  'characters',
+  'library',
+  'rules',
+  'lorebook',
+  'join',
+  'login',
+  'legal-terms',
+  'legal-privacy',
+])
+
 export async function requireOwnerAccess(
   to: RouteLocationNormalized,
   probe: () => Promise<OwnerAccessStatus> = checkOwnerAccess,
 ) {
   if (isPublicRoute(to)) return true
   const status = await probe()
-  if (status !== 'login-required') return true
-  return {
-    name: 'login',
-    query: { redirect: `${location.pathname}#${to.fullPath}` },
+  if (status === 'login-required') {
+    return {
+      name: 'login',
+      query: { redirect: `${location.pathname}#${to.fullPath}` },
+    }
   }
+  if (status === 'allowed' && accessRole.value === 'player') {
+    const routeName = String(to.name || '')
+    if (routeName && !PLAYER_ALLOWED_ROUTES.has(routeName)) {
+      return { name: 'overview' }
+    }
+  }
+  return true
 }
 
 router.beforeEach((to) => requireOwnerAccess(to))

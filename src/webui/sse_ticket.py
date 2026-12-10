@@ -66,11 +66,18 @@ SSE_GRANT_KEY = web.RequestKey("sse_grant", object)
 
 
 @dataclass(frozen=True)
+class PlayerGrant:
+    """The per-player access token a solo player stream was opened with."""
+
+    player_token_id: str = ""
+
+
+@dataclass(frozen=True)
 class SseTicket:
     game_key: str
     user_id: str
     expires_at: float
-    grant: SseGrant | OwnerGrant | BotGrant | None = None
+    grant: SseGrant | OwnerGrant | BotGrant | PlayerGrant | None = None
 
 
 class SseTicketStore:

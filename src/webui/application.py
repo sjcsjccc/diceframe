@@ -24,6 +24,7 @@ from src.webui.cors import cors_middleware, cors_response_prepare
 from src.webui.errors import error_code_middleware
 from src.webui.request_language import request_language_middleware
 from src.webui.device_tokens import DEVICE_TOKENS_KEY, DeviceTokenStore
+from src.webui.player_tokens import PLAYER_TOKENS_KEY, PlayerTokenStore
 from src.webui.login_audit import LOGIN_AUDIT_KEY, LoginAuditStore
 from src.webui.pairing import PairingService
 from src.webui.server_identity import SERVER_IDENTITY_KEY, ServerIdentityStore
@@ -54,6 +55,7 @@ from src.webui.routes.memory import register_memory
 from src.webui.routes.modules import register_modules
 from src.webui.routes.pages import add_response_security_headers, register_pages
 from src.webui.routes.pairing import PAIRING_SERVICE_KEY, register_pairing
+from src.webui.routes.player_tokens import register_player_tokens
 from src.webui.routes.plugins import register_plugins
 from src.webui.routes.rules import register_rules
 from src.webui.routes.tactical_scene import register_tactical_scene
@@ -126,6 +128,7 @@ def create_app(dependencies: ApplicationDependencies) -> web.Application:
     application[ABUSE_GUARD_KEY] = AbuseGuard(write_per_ip_limit=write_per_ip_limit_from_env())
     application[LOGIN_AUDIT_KEY] = LoginAuditStore(host_data)
     application[DEVICE_TOKENS_KEY] = DeviceTokenStore(host_data)
+    application[PLAYER_TOKENS_KEY] = PlayerTokenStore(host_data)
     application[SERVER_IDENTITY_KEY] = ServerIdentityStore(host_data)
     application[PAIRING_SERVICE_KEY] = PairingService(
         application[DEVICE_TOKENS_KEY],
@@ -165,6 +168,7 @@ def register_routes(
     register_pages(application)
     register_auth(application)
     register_pairing(application)
+    register_player_tokens(application)
     register_games(application)
     register_bot(application)
     register_plugins(application)

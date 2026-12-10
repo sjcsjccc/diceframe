@@ -13,7 +13,7 @@ from typing import Any
 from src.engine.language import DEFAULT_LANGUAGE, normalize_language
 from src.engine.module_state import ModuleStateError
 from src.engine import module_hooks
-from src.engine.modules import adventure_runtime_state, content_binding, progression_state, storytelling
+from src.engine.modules import adventure_runtime_state, content_binding, progression_state, room_access, storytelling
 from src.engine.narrative_perspective import validate_narrative_perspective
 from src.gameplays.builtin import DEFAULT_GAMEPLAYS
 from src.gameplays.contracts import GameplayCreateRequest
@@ -54,6 +54,7 @@ async def create_from_seed(
     scene_image: dict[str, Any] | None = None,
     narrative_perspective: str = "",
     story_mode: str = "",
+    owner_player_id: str = "",
 ) -> dict[str, Any]:
     if not dependencies.handler or not dependencies.registry:
         return {"ok": False, "error": t("webui.services.game_seed_lifecycle.system_not_ready"), "error_code": "game_seed_lifecycle_system_not_ready"}
@@ -319,6 +320,9 @@ async def create_from_seed(
     instance.configure_session(
         gm_uid=created_players[0]["user_id"] if created_players else ""
     )
+    if owner_player_id:
+        room_access.set_owner_player_id(instance, owner_player_id)
+        room_access.replace_player_access_open(instance, False)
     try:
         await transaction.commit(instance)
     except Exception:

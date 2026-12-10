@@ -1,3 +1,4 @@
+import { computed, ref } from 'vue'
 import { i18n } from '@/i18n'
 import { notifyAccessTokenChange } from '@/api/authSession'
 import { activePeerGameClient } from '@/peer/game/bridge'
@@ -264,6 +265,18 @@ export async function apiBlob(path: string, init: RequestInit = {}): Promise<Res
   return response
 }
 
+export type AccessRole = 'owner' | 'player'
+export const accessRole = ref<AccessRole>('owner')
+export const playerLabel = ref('')
+export const isPlayerRole = computed(() => accessRole.value === 'player')
+
+export function logoutAccessToken() {
+  notifyAccessTokenChange()
+  localStorage.removeItem(accessTokenStorageKey())
+  accessRole.value = 'owner'
+  playerLabel.value = ''
+}
+
 export async function validateAccessToken(value: string): Promise<void> {
   const headers = new Headers()
   if (value) headers.set('Authorization', `Bearer ${value}`)
@@ -273,6 +286,9 @@ export async function validateAccessToken(value: string): Promise<void> {
     throw new ApiError(rateLimitMessage(data), 429)
   }
   if (!response.ok) throw new ApiError(i18n.global.t('incorrectPassword'), response.status)
+  const data = await response.json().catch(() => ({}))
+  accessRole.value = data?.role === 'player' ? 'player' : 'owner'
+  playerLabel.value = typeof data?.player_label === 'string' ? data.player_label : ''
 }
 
 export function setAccessToken(value: string) {
@@ -293,7 +309,11 @@ async function probeOwnerAccess(): Promise<OwnerAccessStatus> {
     })
     if (response.status === 401) return 'login-required'
     if (isStandaloneFrontend() && !currentBackendUrl()) return 'login-required'
-    return response.ok ? 'allowed' : 'unavailable'
+    if (!response.ok) return 'unavailable'
+    const data = await response.json().catch(() => ({}))
+    accessRole.value = data?.role === 'player' ? 'player' : 'owner'
+    playerLabel.value = typeof data?.player_label === 'string' ? data.player_label : ''
+    return 'allowed'
   } catch {
     return isStandaloneFrontend() && !currentBackendUrl() ? 'login-required' : 'unavailable'
   }

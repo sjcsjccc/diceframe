@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
-import { RouterLink, useRoute } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
+import { isPlayerRole, logoutAccessToken, playerLabel } from '@/api/client'
 import {
   NConfigProvider, NMessageProvider, NDialogProvider, NLoadingBarProvider, NIcon,
   zhCN, enUS, deDE, ruRU, dateZhCN, dateEnUS, dateDeDE, dateRuRU,
@@ -38,6 +39,16 @@ import {
 } from '@/navigation/appNavigation'
 
 const route = useRoute()
+const router = useRouter()
+const visibleNavGroups = computed(() =>
+  isPlayerRole.value
+    ? appNavGroups.filter(group => group.id !== 'management')
+    : appNavGroups,
+)
+function switchAccount() {
+  logoutAccessToken()
+  void router.push({ name: 'login' })
+}
 const { naiveTheme, overrides, loadPluginThemes, suspendPluginTheme, restorePluginTheme } = useTheme()
 const { locale, t } = useLocale()
 const { updateAvailable } = useUpdateCheck()
@@ -83,7 +94,7 @@ function groupIsActive(groupId: AppNavGroupId) {
 
 let pluginThemesLoaded = false
 async function loadOwnerPluginThemes() {
-  if (publicRoute.value || pluginThemesLoaded) return
+  if (publicRoute.value || isPlayerRole.value || pluginThemesLoaded) return
   try {
     await loadPluginThemes()
     if (publicRoute.value) {
@@ -129,6 +140,7 @@ function onStartupPrivacySettled() {
 const startupAnnouncementChecked = ref(false)
 const appTourReady = computed(() =>
   !publicRoute.value
+  && !isPlayerRole.value
   && activeKey.value === 'overview'
   && startupPrivacySettled.value
   && startupUpdateSettled.value
@@ -182,10 +194,10 @@ watch(publicRoute, (isPublic) => {
       <NMessageProvider>
         <NDialogProvider>
           <NaiveBridge>
-            <UpdateReadinessBanner />
-            <StartupPrivacyChoice v-if="!publicRoute" @settled="onStartupPrivacySettled" />
+            <UpdateReadinessBanner v-if="!isPlayerRole" />
+            <StartupPrivacyChoice v-if="!publicRoute && !isPlayerRole" @settled="onStartupPrivacySettled" />
             <StartupUpdateCheck
-              v-if="!publicRoute && startupPrivacySettled"
+              v-if="!publicRoute && !isPlayerRole && startupPrivacySettled"
               @settled="onStartupUpdateSettled"
             />
             <RouterView v-if="fullscreen" v-slot="{ Component }">
@@ -215,7 +227,7 @@ watch(publicRoute, (isPublic) => {
                       <span>{{ t(item.labelKey) }}</span>
                     </RouterLink>
                     <RouterLink
-                      v-for="group in appNavGroups"
+                      v-for="group in visibleNavGroups"
                       :key="group.id"
                       :to="groupTo(group.id)"
                       class="desktop-nav-link"
@@ -234,6 +246,7 @@ watch(publicRoute, (isPublic) => {
 
                   <div class="app-header-actions">
                     <RouterLink
+                      v-if="!isPlayerRole"
                       :to="{ name: 'town-lobby' }"
                       class="header-town-entry"
                       data-tour="nav-town"
@@ -246,12 +259,15 @@ watch(publicRoute, (isPublic) => {
                       </NIcon>
                       <span>{{ t('navTownWorlds') }}</span>
                     </RouterLink>
+                    <button v-if="isPlayerRole" type="button" class="header-town-entry" @click="switchAccount" :title="locale === 'zh-CN' ? '点击切换口令' : 'Switch token'">
+                      <span>{{ playerLabel || (locale === 'zh-CN' ? '玩家模式' : 'Player') }} · {{ locale === 'zh-CN' ? '退出' : 'Logout' }}</span>
+                    </button>
                     <span class="header-actions-divider" aria-hidden="true" />
                     <AnnouncementButton @open="announcementOpen = true" />
                     <AnnouncementPanel v-model:show="announcementOpen" />
                     <!-- owner-only：publicRoute（join / 公开访问 / play?user=）没有顶栏，
                          这里再显式挡一次，避免任何公共入口拿到配对能力。 -->
-                    <DevicePairingButton v-if="!publicRoute" @open="pairingOpen = true" />
+                    <DevicePairingButton v-if="!publicRoute && !isPlayerRole" @open="pairingOpen = true" />
                     <ThemeToggle />
                     <HeaderLocalePicker />
                     <HeaderTableSwitcher />
@@ -286,7 +302,7 @@ watch(publicRoute, (isPublic) => {
                   <small>{{ t(item.labelKey) }}</small>
                 </RouterLink>
                 <RouterLink
-                  v-for="group in appNavGroups"
+                  v-for="group in visibleNavGroups"
                   :key="group.id"
                   :to="groupTo(group.id)"
                   :data-tour="`nav-${group.id}`"
@@ -303,6 +319,7 @@ watch(publicRoute, (isPublic) => {
                   <small>{{ t(group.labelKey) }}</small>
                 </RouterLink>
                 <RouterLink
+                  v-if="!isPlayerRole"
                   :to="{ name: 'town-lobby' }"
                   data-tour="nav-town"
                   :class="{ active: activeKey === 'town-lobby' || activeKey === 'town-play' }"
@@ -318,7 +335,7 @@ watch(publicRoute, (isPublic) => {
                 </RouterLink>
               </nav>
 
-              <AssistantShell :is-home="activeKey === 'overview'" />
+              <AssistantShell v-if="!isPlayerRole" :is-home="activeKey === 'overview'" />
             </div>
           </NaiveBridge>
         </NDialogProvider>

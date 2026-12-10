@@ -15,10 +15,10 @@ ACCESS_PASSWORD_CONFIGURED_KEY = web.RequestKey("access_password_configured", bo
 
 
 async def api_login(request: web.Request) -> web.Response:
-    success = (
-        not request.get(ACCESS_PASSWORD_CONFIGURED_KEY, False)
-        or bool(request.get("owner_authenticated", False))
-    )
+    owner_ok = bool(request.get("owner_authenticated", False))
+    player_ok = bool(request.get("player_authenticated", False))
+    configured = bool(request.get(ACCESS_PASSWORD_CONFIGURED_KEY, False))
+    success = (not configured) or owner_ok or player_ok
     audit = request.app.get(LOGIN_AUDIT_KEY)
     if audit:
         try:
@@ -32,7 +32,15 @@ async def api_login(request: web.Request) -> web.Response:
             status=401,
             headers={"Cache-Control": "no-store"},
         )
-    return web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
+    role = "owner" if (owner_ok or not configured) else "player"
+    return web.json_response(
+        {
+            "ok": True,
+            "role": role,
+            "player_label": str(request.get("player_token_label") or "") if role == "player" else "",
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 async def api_login_history(request: web.Request) -> web.Response:
@@ -50,7 +58,18 @@ async def api_me(request: web.Request) -> web.Response:
     mgr = request.app.get("session_manager")
     token = request.get("session_token")
     name = mgr.get_name(token) if mgr and token else ""
-    return web.json_response({"user_id": request.get("user_id", ""), "name": name})
+    configured = bool(request.get(ACCESS_PASSWORD_CONFIGURED_KEY, False))
+    owner_ok = bool(request.get("owner_authenticated", False))
+    player_ok = bool(request.get("player_authenticated", False))
+    role = "owner" if (owner_ok or not configured) else ("player" if player_ok else "guest")
+    return web.json_response(
+        {
+            "user_id": request.get("user_id", ""),
+            "name": name,
+            "role": role,
+            "player_label": str(request.get("player_token_label") or "") if role == "player" else "",
+        }
+    )
 
 
 def register_auth(app: web.Application) -> None:

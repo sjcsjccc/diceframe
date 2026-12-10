@@ -70,18 +70,25 @@ class GamePackageService:
         instance = self._dependencies.get_instance(parsed)
         exists = instance is not None or save_path.parent.exists()
         if instance is not None:
-            return {"exists": True, "gm_uid": str(instance.gm_uid or "")}
+            return {
+                "exists": True,
+                "gm_uid": str(instance.gm_uid or ""),
+                "owner_player_id": room_access.owner_player_id(instance),
+            }
         if not exists:
-            return {"exists": False, "gm_uid": ""}
+            return {"exists": False, "gm_uid": "", "owner_player_id": ""}
         for path in (save_path, save_path.with_name("state.backup.json")):
             if not path.exists():
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8-sig"))
-                return {"exists": True, "gm_uid": str(data.get("gm_uid") or "")}
+                modules = data.get("modules") if isinstance(data, dict) else None
+                slot = modules.get(room_access.MODULE_NAME) if isinstance(modules, dict) else None
+                owner_pid = str(slot.get("owner_player_id") or "") if isinstance(slot, dict) else ""
+                return {"exists": True, "gm_uid": str(data.get("gm_uid") or ""), "owner_player_id": owner_pid}
             except (OSError, ValueError, json.JSONDecodeError):
                 logger.warning("读取存档 GM 身份失败: %s", path, exc_info=True)
-        return {"exists": True, "gm_uid": ""}
+        return {"exists": True, "gm_uid": "", "owner_player_id": ""}
 
     def export_game_package(self, game_key: str) -> dict[str, Any]:
         """Build a portable ZIP after the transport layer has authorized the GM."""

@@ -161,7 +161,8 @@ async def api_batch_delete_games(request: web.Request) -> web.Response:
                 **error_fields(f"{_NS}.save_missing_gm_identity", code="save_delete_unauthorized"),
             })
             continue
-        if not _can_delete_save(request, session_uid, gm_uid):
+        owner_pid = str(access.get("owner_player_id") or "")
+        if not _can_delete_save(request, session_uid, gm_uid, owner_pid):
             failed.append({
                 "key": raw,
                 "error": t("webui.routes.game_package_routes.delete_gm_only"),
@@ -195,7 +196,8 @@ async def api_delete_game(request: web.Request) -> web.Response:
     gm_uid = str(access.get("gm_uid") or "")
     if not gm_uid:
         return web.json_response(error_payload(f"{_NS}.save_missing_gm_identity", code="save_missing_gm_identity"), status=403)
-    if not _can_delete_save(request, session_uid, gm_uid):
+    owner_pid = str(access.get("owner_player_id") or "")
+    if not _can_delete_save(request, session_uid, gm_uid, owner_pid):
         return web.json_response(error_payload(f"{_NS}.delete_game_gm_only", code="gm_only"), status=403)
     result = api.delete_game(request.match_info["game_key"])
     if not result.get("ok"):
