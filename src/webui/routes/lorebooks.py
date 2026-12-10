@@ -21,10 +21,13 @@ async def api_lorebooks(request: web.Request) -> web.Response:
 
 
 async def api_lorebook_usage(request: web.Request) -> web.Response:
-    if (denied := require_content_owner(request)) is not None:
-        return denied
+    is_player_only = bool(request.get("player_authenticated") and not request.get("owner_authenticated"))
+    if not is_player_only:
+        if (denied := require_content_owner(request)) is not None:
+            return denied
+    game_key = "" if is_player_only else request.query.get("game_key", "")
     return web.json_response(_get_api(request).lorebook_usage_summary(
-        request.query.get("game_key", ""), request.query.get("viewer", "gm"),
+        game_key, request.query.get("viewer", "gm"),
     ))
 
 

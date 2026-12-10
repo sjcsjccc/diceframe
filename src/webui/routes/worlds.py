@@ -82,8 +82,9 @@ async def api_world_update(request: web.Request) -> web.Response:
 
 
 async def api_world_definition(request: web.Request) -> web.Response:
-    if (denied := require_content_owner(request)) is not None:
-        return denied
+    if not request.get("player_authenticated"):
+        if (denied := require_content_owner(request)) is not None:
+            return denied
     result = _get_api(request).get_world_definition(
         request.match_info["world_id"], request.query.get("language", ""),
     )

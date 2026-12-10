@@ -25,8 +25,9 @@ def _get_api(request: web.Request):
 
 
 async def api_adventures(request: web.Request) -> web.Response:
-    if (denied := require_content_owner(request)) is not None:
-        return denied
+    if not request.get("player_authenticated"):
+        if (denied := require_content_owner(request)) is not None:
+            return denied
     result = _get_api(request).list_adventures(
         rule_id=request.query.get("rule_id", ""),
         world_id=request.query.get("world_id", ""),
@@ -42,8 +43,9 @@ def _status_for_error(exc: Exception) -> int:
 
 
 async def api_adventure_detail(request: web.Request) -> web.Response:
-    if (denied := require_content_owner(request)) is not None:
-        return denied
+    if not request.get("player_authenticated"):
+        if (denied := require_content_owner(request)) is not None:
+            return denied
     try:
         result = _get_api(request).adventure_detail(
             request.match_info["adventure_id"], request.query.get("language", ""),

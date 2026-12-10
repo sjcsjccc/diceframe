@@ -1171,7 +1171,7 @@ async function create() {
                     </label>
                   </div>
                   <p v-if="playMode === 'adventure'" class="create-adventure-world-hint">{{ t('createAdventureWorldHint') }}</p>
-                  <div v-if="playMode === 'adventure'" class="create-adventure-links">
+                  <div v-if="playMode === 'adventure' && !isPlayerRole" class="create-adventure-links">
                     <a class="create-adventure-manage-link" :href="adventureManagerHref" target="_blank" rel="noopener">{{ t('manageAdventurePackages') }} →</a>
                   </div>
             </section>
