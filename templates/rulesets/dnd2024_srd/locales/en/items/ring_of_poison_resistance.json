@@ -1,0 +1,12 @@
+{
+  "locale_schema_version": 1,
+  "locale": "en",
+  "target": {
+    "kind": "item",
+    "id": "ring_of_poison_resistance"
+  },
+  "fields": {
+    "name": "Ring of Poison Resistance",
+    "description": "Ring of Poison Resistance: while worn, grants Resistance to poison damage."
+  }
+}

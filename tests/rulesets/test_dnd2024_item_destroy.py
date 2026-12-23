@@ -69,7 +69,8 @@ def _wand(
     definition = {
         "schema_version": 1, "kind": "item", "id": item_id,
         "source_ref": f"test:item:{item_id}", "automation_level": "deterministic",
-        "item_type": "wand", "consumable": False, "charges": {"max": charges},
+        "item_type": "wand", "rarity": "uncommon", "consumable": False,
+        "charges": {"max": charges},
         "activation": {
             "cost": "bonus_action", "target": "self", "charge_cost": 1,
             "effect": {"mode": "healing", "healing": "1d6+1"},
@@ -88,7 +89,8 @@ def _charged_potion(*, item_id: str = "charged_destroy_potion") -> dict:
     return {
         "schema_version": 1, "kind": "item", "id": item_id,
         "source_ref": f"test:item:{item_id}", "automation_level": "deterministic",
-        "item_type": "potion", "consumable": True, "charges": {"max": 1},
+        "item_type": "potion", "rarity": "common", "consumable": True,
+        "charges": {"max": 1},
         "activation": {
             "cost": "action", "target": "self", "charge_cost": 1,
             "effect": {"mode": "healing", "healing": "2d4+2"},
@@ -131,7 +133,20 @@ def _combat(
     assert instance.bind_ruleset_runtime(sheet["rule_binding"])
     if attune:
         canonical = instance.get_character_sheet("gm")["ruleset_character"]
-        canonical.setdefault("attunement", {})["refs"] = list(attune)
+        targets = []
+        for ref in attune:
+            row = next(
+                (
+                    row for field in ("equipment", "inventory")
+                    for row in sheet.get(field) or []
+                    if row.get("item_ref") == ref
+                ),
+                None,
+            )
+            targets.append(
+                f"{ref}@{row['instance_id']}" if row and row.get("instance_id") else ref
+            )
+        canonical.setdefault("attunement", {})["refs"] = targets
     engine = Dnd2024CombatEngine(runtime.load_bundle("en"), EncounterAccess.sandbox())
     resolved = engine.resolve_intent(instance, {
         "intent_id": "start-1", "type": "combat.start", "expected_version": 0,
@@ -152,7 +167,16 @@ def _activate(
 
 
 def _state(sheet: dict, ref: str) -> dict:
-    return sheet["ruleset_character"]["equipment"]["item_state"][ref]["charges"]
+    item_state = sheet["ruleset_character"]["equipment"]["item_state"]
+    for container in ("inventory", "equipment"):
+        for row in sheet.get(container) or []:
+            instance_id = row.get("instance_id")
+            if row.get("item_ref") == ref and instance_id in item_state:
+                return item_state[instance_id]["charges"]
+    for key, value in item_state.items():
+        if key == ref or key.startswith(f"{ref}@"):
+            return value["charges"]
+    raise KeyError(ref)
 
 
 def _types(result: dict) -> list[str]:
@@ -299,7 +323,10 @@ def test_empty_on_threshold_destroys_and_unbinds() -> None:
         carry={WAND: 1}, attune=[WAND],
     )
     before = instance.get_character_sheet("gm")
-    assert before["ruleset_character"]["attunement"]["refs"] == [WAND]
+    wand_instance = next(
+        row["instance_id"] for row in before["inventory"] if row.get("item_ref") == WAND
+    )
+    assert before["ruleset_character"]["attunement"]["refs"] == [f"{WAND}@{wand_instance}"]
 
     resolved = _activate(engine, instance, WAND, StrictRng([4, 1]))
     assert resolved["ok"] is True
@@ -309,8 +336,11 @@ def test_empty_on_threshold_destroys_and_unbinds() -> None:
     sheet = instance.get_character_sheet("gm")
     canonical = sheet["ruleset_character"]
     assert WAND not in canonical["equipment"]["item_refs"]
-    assert WAND not in canonical["attunement"]["refs"]
-    assert WAND not in (canonical["equipment"].get("item_state") or {})
+    assert not any(
+        str(ref).split("@", 1)[0] == WAND
+        for ref in canonical["attunement"]["refs"]
+    )
+    assert wand_instance not in (canonical["equipment"].get("item_state") or {})
     assert all(row.get("item_ref") != WAND for row in sheet.get("inventory") or [])
 
 
@@ -367,6 +397,7 @@ def test_exploration_uses_the_same_event_shape() -> None:
     assert instance.bind_ruleset_runtime(sheet["rule_binding"])
     engine = Dnd2024ExplorationEngine(runtime.load_bundle("en"), "en")
 
+    potion_instance = sheet["inventory"][0]["instance_id"]
     resolved = engine.resolve_intent(instance, {
         "intent_id": "explore-destroy", "type": "exploration.activate_item",
         "expected_version": 0, "submitted_by": "gm", "actor_id": "gm",
@@ -384,7 +415,7 @@ def test_exploration_uses_the_same_event_shape() -> None:
     assert engine.apply_batch(instance, resolved["event_batch"])["applied"] is True
     equipment = instance.get_character_sheet("gm")["ruleset_character"]["equipment"]
     assert potion_ref not in (equipment.get("item_refs") or [])
-    assert potion_ref not in (equipment.get("item_state") or {})
+    assert potion_instance not in (equipment.get("item_state") or {})
 
 
 def test_replaying_the_same_batch_does_not_reroll_or_duplicate() -> None:

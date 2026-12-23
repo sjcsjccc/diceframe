@@ -1,0 +1,12 @@
+{
+  "locale_schema_version": 1,
+  "locale": "zh-CN",
+  "target": {
+    "kind": "item",
+    "id": "longsword_plus_1"
+  },
+  "fields": {
+    "name": "长剑 +1",
+    "description": "长剑 +1：魔法长剑，伤害 1d8 挥砍（双手 1d10），攻击检定与伤害检定获得 +1 加值；无需同调。"
+  }
+}

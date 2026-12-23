@@ -271,6 +271,7 @@ async def create_game(
                 lorebook_world_id = first_ref.source_id
     if not players:
         return {"ok": False, "error": t("webui.services.game_lifecycle.party_character_required"), "error_code": "game_lifecycle_party_character_required"}
+    raw_players = list(players or [])
     try:
         normalized_narrative_perspective = validate_narrative_perspective(
             narrative_perspective
@@ -356,6 +357,7 @@ async def create_game(
             resolved_language,
             str(adventure_source_kind or ""),
             str(adventure_source_id or ""),
+            str(rule_id or ""),
         )
         if runtime and runtime.capabilities.character_builder == "professional":
             players = [
@@ -587,6 +589,14 @@ async def create_game(
     if player_error is not None:
         return player_error
     transaction.advance(CreationPhase.PLAYERS_CREATED)
+    seat_applier = dependencies.apply_created_ai_seats
+    seat_error = (
+        seat_applier(instance, raw_players, created_players, dependencies.ai_seat_runtime)
+        if seat_applier is not None else None
+    )
+    if seat_error is not None:
+        transaction.rollback()
+        return seat_error
 
     try:
         narration = await _start_created_game(dependencies, instance, runtime)

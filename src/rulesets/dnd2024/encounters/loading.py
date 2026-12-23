@@ -11,7 +11,8 @@ from __future__ import annotations
 from typing import Any
 
 from .budget import EncounterBudget, EncounterBudgetError
-from .tables import EncounterTable, EncounterTableError, creatures
+from .composition import compose_journey_table
+from .events import EVENT_TABLE_KIND, EncounterTable
 
 
 def load_budget(bundle: Any) -> EncounterBudget:
@@ -59,26 +60,21 @@ def monster_records(bundle: Any) -> dict[str, dict[str, Any]]:
     return records
 
 
-def load_table(bundle: Any, table_id: str) -> EncounterTable:
-    """Any content pack's encounter table, by id.
+def load_event_table(bundle: Any, table_id: str) -> EncounterTable | None:
+    """A pack's road-event table, or ``None`` when it ships none.
 
-    Unlike the budget, tables are ordinary content: a module may ship its own,
-    and two packs may each ship their own. There is no "primary only" rule here
-    because a table cannot widen a safety net -- it only decides who shows up,
-    and the budget still prices the result.
+    Unlike an encounter table, this one is optional: a pack that only has
+    monsters still travels, it just has quiet roads.  An absent table is a
+    content choice; a table that is present and malformed raises, because that
+    is a defect and silently dropping it would hide it for a whole campaign.
     """
 
-    for entity in bundle.list("encounter_table"):
+    for entity in bundle.list(EVENT_TABLE_KIND):
         if not isinstance(entity, dict) or str(entity.get("id") or "") != table_id:
             continue
         table = EncounterTable.from_entity(entity)
-        # 表能写出的怪，目录里必须真的有。掷到一个不存在的名字是"这张表坏了"，
-        # 该在装载口说清楚，而不是在某个叙事回合中间变成一个 KeyError。
-        unknown = sorted(set(creatures(table)) - set(monster_records(bundle)))
-        if unknown:
-            raise EncounterTableError(
-                f"encounter table {table_id!r} names creatures the catalog does "
-                "not have: " + ", ".join(unknown)
-            )
+        # 单层可以不满，但规则包要为空中的每一个地形都交出铺满 d100 的组合表。
+        for environment in table.environments:
+            compose_journey_table(environment=environment, builtin=table)
         return table
-    raise EncounterTableError(f"bundle declares no encounter table {table_id!r}")
+    return None

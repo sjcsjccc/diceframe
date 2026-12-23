@@ -5,12 +5,12 @@
 <p align="center"><a href="README.md">English</a> | 简体中文</p>
 <p align="center"><a href="https://github.com/diceframe/diceframe/stargazers"><img src="https://img.shields.io/github/stars/diceframe/diceframe?style=flat-square&logo=github&label=Stars" alt="GitHub Stars"></a> <a href="https://github.com/diceframe/diceframe/releases"><img src="https://img.shields.io/github/v/release/diceframe/diceframe?style=flat-square&logo=github&label=Release" alt="GitHub Release"></a> <a href="https://github.com/diceframe/diceframe/blob/main/LICENSE"><img src="https://img.shields.io/github/license/diceframe/diceframe?style=flat-square&logo=github&label=License" alt="License"></a></p>
 
-![DiceFrame WebUI preview](docs/assets/diceframe-readme-hero.jpg)
+![DiceFrame WebUI preview](docs/assets/diceframe-readme-hero-zh-CN.jpg)
 
 DiceFrame 是一个可以自己部署的 **AI 跑团引擎**，支持 **D&D / CoC / 自定义规则**与**多人 WebUI**。
 
-![一轮游玩：输入行动、自动检定、收到 GM 回复](docs/assets/diceframe-play-round.gif)
-*真实 WebUI 录制；演示对局使用预设检定结果和 GM 回复。*
+![一轮游玩：在日间模式输入行动并收到 GM 回复](docs/assets/diceframe-play-round.gif)
+*新版界面日间模式游玩演示。*
 
 ## 功能
 
@@ -27,7 +27,7 @@ DiceFrame 是一个可以自己部署的 **AI 跑团引擎**，支持 **D&D / Co
 <summary>Windows 便携版</summary>
 
 从 [Releases](https://github.com/diceframe/diceframe/releases/latest) 下载安装版 `DiceFrame-vX.Y.Z-windows-setup.exe`（不需要管理员权限），或便携版 `DiceFrame-vX.Y.Z-windows-portable.zip`（解压后运行 `DiceFrame.exe`）。
-在“**管理 → 设置 → 模型接口**”添加服务商，再到“**模型配置**”选择主模型。[安装详情](docs/zh/install.md#windows-便携版) · [第一局](docs/zh/content-and-play.md#第一局怎么玩)
+在“**系统 → 设置 → 模型接口**”添加服务商，再到“**模型配置**”选择主模型。[安装详情](docs/zh/install.md#windows-便携版) · [第一局](docs/zh/content-and-play.md#第一局怎么玩)
 
 </details>
 <details>
@@ -52,7 +52,7 @@ docker compose up -d
 
 ```bash
 git clone https://github.com/diceframe/diceframe.git
-cd diceframe/frontend-v2
+cd diceframe/frontend-v3
 npm ci && npm run build
 cd ..
 pip install -r requirements.txt
@@ -80,5 +80,12 @@ python web_server.py
 | 插件开发 | [插件开发](https://github.com/diceframe/diceframe-content/blob/main/docs/zh/plugin-development.md) | [Plugin development](https://github.com/diceframe/diceframe-content/blob/main/docs/en/plugin-development.md) |
 | 插件索引与审核 | [插件索引与审核](https://github.com/diceframe/diceframe-content/blob/main/docs/zh/plugin-registry.md) | [Plugin registry](https://github.com/diceframe/diceframe-content/blob/main/docs/en/plugin-registry.md) |
 | Bot Bridge 核心 | [Bot Bridge 核心](https://github.com/diceframe/diceframe-content/blob/main/docs/zh/bot-bridge-core.md) | [Bot Bridge Core](https://github.com/diceframe/diceframe-content/blob/main/docs/en/bot-bridge-core.md) |
+
+## 致谢
+
+- 感谢每一位贡献者，以及用反馈塑造 DiceFrame 的玩家。
+- 核心维护者与赞助者铭记于[荣誉墙](https://diceframe.com/honors)的「特别致谢」。
+- 世界志（`/town`）站在开源库与前辈作品的肩膀上——完整署名与 clean-room 声明见 [Worlds Credits](docs/town/CREDITS.md)。
+- 本项目以 [AGPL-3.0](LICENSE) 发布；插件内第三方素材保留各自的 LICENSE / NOTICE。
 
 [文档](docs/README.md) · [官网](https://diceframe.com) · [问题反馈](https://github.com/diceframe/diceframe/issues) · [贡献指南](CONTRIBUTING.md) · [AGPL-3.0](LICENSE)

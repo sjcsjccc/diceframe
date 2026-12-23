@@ -27,7 +27,7 @@ BUILTIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 BUILTIN_SCENE_IMAGE_PATHS: dict[str, str] = {
     "dnd5e": "ui/campaign-mountain-city.jpg",
     "mountain_city": "ui/campaign-mountain-city.jpg",
-    "ashen_throne": "ui/dnd-ashen-throne.png",
+    "ashen_throne": "ui/dnd-ashen-throne.webp",
     "moonlit_ruins": "ui/campaign-moonlit-ruins.jpg",
     "dark_fantasy": "ui/dark-fantasy-atmosphere.jpg",
     "freeform_fantasy": "ui/rules/rule-freeform-fantasy.webp",
@@ -149,7 +149,8 @@ def builtin_scene_image_file(image_id: str) -> Path | None:
     if not relative:
         return None
     root = Path(__file__).resolve().parents[3]
-    for candidate in (root / "static-v2" / relative, root / "frontend-v2" / "public" / relative):
+    for base in (root / "static-shared", root / "static-v2", root / "frontend-v2" / "public"):
+        candidate = base / relative
         if candidate.is_file():
             return candidate
     return None

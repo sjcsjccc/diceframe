@@ -93,6 +93,8 @@ def test_missing_runtime_binding_resolves_to_legacy() -> None:
             "narrative_checks": False,
             "adventure_projection": False,
             "automatic_intents": False,
+            "world_clock_expiry": False,
+            "character_workbench": False,
             "adventure_formats": ("diceframe:adventure-graph-v2",),
         },
     }

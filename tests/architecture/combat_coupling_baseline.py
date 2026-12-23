@@ -78,6 +78,9 @@ COMBAT_COUPLING_ALLOWLIST: frozenset[DependencyDebt] = frozenset({
     DependencyDebt("src/rulesets/dnd2024/combat/check_modes.py", "feature_literal", "feature_value:precise_hunter"),
     DependencyDebt("src/rulesets/dnd2024/combat/spell_resolution.py", "intent_switch", "spell_push_ft"),
     DependencyDebt("src/rulesets/dnd2024/combat/validation_spells.py", "intent_switch", "spell_push_ft"),
+    # S0-F34c: Eldritch Smite 的 Prone 是可选，选不选只能由意图声明；读取点
+    # 与 `spell_push_ft` 同一形状（结算 + 校验）。等 GAP-43 把法术意图键迁到
+    # 声明层时一起搬。
     # ``origin`` 是一个战场坐标，不是特性词汇：守护它的 capability 校验必须读
     # 这个字段才能判距离。登记在此而不是让 validation 去猜目标。
     DependencyDebt("src/rulesets/dnd2024/combat/validation.py", "intent_switch", "origin"),
@@ -123,6 +126,11 @@ COMBAT_COUPLING_ALLOWLIST: frozenset[DependencyDebt] = frozenset({
     DependencyDebt("src/rulesets/dnd2024/combat/divine_actions.py", "intent_switch", "target_id"),
     DependencyDebt("src/rulesets/dnd2024/combat/enemy_forms.py", "intent_switch", "actor_id"),
     DependencyDebt("src/rulesets/dnd2024/combat/enemy_forms.py", "intent_switch", "form_id"),
+    # MC-S1: the enemy `spellcasting` verb declares its actor, action and
+    # spell in the intent; validation/settlement read exactly those keys.
+    DependencyDebt("src/rulesets/dnd2024/combat/enemy_spellcasting.py", "intent_switch", "actor_id"),
+    DependencyDebt("src/rulesets/dnd2024/combat/enemy_spellcasting.py", "intent_switch", "spell_ref"),
+    DependencyDebt("src/rulesets/dnd2024/combat/validation_enemy_spellcasting.py", "intent_switch", "spell_ref"),
     DependencyDebt("src/rulesets/dnd2024/combat/resolution.py", "intent_switch", "action_id"),
     DependencyDebt("src/rulesets/dnd2024/combat/divine_actions.py", "intent_switch", "target_ids"),
     DependencyDebt("src/rulesets/dnd2024/combat/engine.py", "feature_literal", "feature_value:relentless_hunter"),
@@ -135,15 +143,16 @@ COMBAT_COUPLING_ALLOWLIST: frozenset[DependencyDebt] = frozenset({
     DependencyDebt("src/rulesets/dnd2024/combat/engine.py", "intent_switch", "intent_id"),
     DependencyDebt("src/rulesets/dnd2024/combat/engine.py", "intent_switch", "level"),
     DependencyDebt("src/rulesets/dnd2024/combat/engine.py", "intent_switch", "second_target_of"),
+    DependencyDebt("src/rulesets/dnd2024/combat/engine.py", "intent_switch", "state"),
     DependencyDebt("src/rulesets/dnd2024/combat/engine.py", "intent_switch", "submitted_by"),
     DependencyDebt("src/rulesets/dnd2024/combat/engine.py", "intent_switch", "target_id"),
     DependencyDebt("src/rulesets/dnd2024/combat/engine.py", "intent_switch", "text"),
     DependencyDebt("src/rulesets/dnd2024/combat/engine.py", "intent_switch", "type"),
+    DependencyDebt("src/rulesets/dnd2024/combat/engine.py", "intent_switch", "wall_id"),
     DependencyDebt("src/rulesets/dnd2024/combat/engine.py", "intent_switch", "weapon_swap"),
     # GAP-43 D: re-key existing reads moved with martial actions.
     DependencyDebt("src/rulesets/dnd2024/combat/hit_resolution.py", "feature_literal", "feature_value:rage"),
     DependencyDebt("src/rulesets/dnd2024/combat/hit_resolution.py", "feature_literal", "has_feature:radiant_strikes"),
-    DependencyDebt("src/rulesets/dnd2024/combat/hit_resolution.py", "intent_switch", "rider_damage_type"),
     DependencyDebt("src/rulesets/dnd2024/combat/hit_resolution.py", "intent_switch", "target_id"),
     DependencyDebt("src/rulesets/dnd2024/combat/hit_resolution.py", "intent_switch", "unarmed_damage_type"),
     DependencyDebt("src/rulesets/dnd2024/combat/hit_resolution.py", "kind_branch", "cunning_strike"),
@@ -274,7 +283,10 @@ COMBAT_COUPLING_ALLOWLIST: frozenset[DependencyDebt] = frozenset({
     DependencyDebt("src/rulesets/dnd2024/combat/spell_resolution.py", "feature_literal", "has_feature:potent_spellcasting"),
     DependencyDebt("src/rulesets/dnd2024/combat/spell_resolution.py", "feature_literal", "has_feature:relentless_rage"),
     DependencyDebt("src/rulesets/dnd2024/combat/spell_resolution.py", "feature_literal", "has_feature:sorcery_incarnate"),
-    DependencyDebt("src/rulesets/dnd2024/combat/spell_resolution.py", "feature_literal", "has_feature:supreme_healing"),
+    # S0-SP: re-key the existing `supreme_healing` read moved verbatim with the
+    # healing settlement extracted out of `spell_resolution.py` into
+    # `spell_healing.py` (same debt, different file; total unchanged).
+    DependencyDebt("src/rulesets/dnd2024/combat/spell_healing.py", "feature_literal", "has_feature:supreme_healing"),
     DependencyDebt("src/rulesets/dnd2024/combat/spell_resolution.py", "intent_switch", "actor_id"),
     DependencyDebt("src/rulesets/dnd2024/combat/spell_resolution.py", "intent_switch", "cantrip_temp_hp_target_id"),
     DependencyDebt("src/rulesets/dnd2024/combat/spell_resolution.py", "intent_switch", "damage_type"),
@@ -288,14 +300,9 @@ COMBAT_COUPLING_ALLOWLIST: frozenset[DependencyDebt] = frozenset({
     DependencyDebt("src/rulesets/dnd2024/combat/spell_resolution.py", "intent_switch", "spend_luck"),
     DependencyDebt("src/rulesets/dnd2024/combat/spell_resolution.py", "intent_switch", "target_id"),
     DependencyDebt("src/rulesets/dnd2024/combat/spell_resolution.py", "intent_switch", "target_ids"),
-    DependencyDebt("src/rulesets/dnd2024/combat/spell_resolution.py", "intent_switch", "teleport_distance"),
     DependencyDebt("src/rulesets/dnd2024/combat/support_actions.py", "feature_literal", "feature_value:bardic_inspiration"),
     DependencyDebt("src/rulesets/dnd2024/combat/triggered_spells.py", "feature_literal", "feature_value:smite_of_protection"),
     DependencyDebt("src/rulesets/dnd2024/combat/triggered_spells.py", "feature_literal", "has_feature:smite_of_protection"),
-    DependencyDebt("src/rulesets/dnd2024/combat/triggered_spells.py", "intent_switch", "actor_id"),
-    DependencyDebt("src/rulesets/dnd2024/combat/triggered_spells.py", "intent_switch", "intent_id"),
-    DependencyDebt("src/rulesets/dnd2024/combat/triggered_spells.py", "intent_switch", "slot_level"),
-    DependencyDebt("src/rulesets/dnd2024/combat/triggered_spells.py", "intent_switch", "spell_ref"),
     # 4.3（validation.py → 五个 validation_* mixin）：同一条读取按新路径改登记，
     # 条目 85 → 101。多出的 16 条不是新增读取：11 个 intent key 因为方法分居
     # 两个模块，按文件登记时在新边界两侧各记一次（actor_id / condition / mode /
@@ -348,7 +355,7 @@ COMBAT_COUPLING_ALLOWLIST: frozenset[DependencyDebt] = frozenset({
     DependencyDebt("src/rulesets/dnd2024/combat/validation.py", "intent_switch", "expected_version"),
     DependencyDebt("src/rulesets/dnd2024/combat/validation_forms.py", "intent_switch", "form_ref"),
     DependencyDebt("src/rulesets/dnd2024/combat/validation_forms.py", "intent_switch", "heal_target"),
-    DependencyDebt("src/rulesets/dnd2024/combat/validation.py", "intent_switch", "initiative_choices"),
+    DependencyDebt("src/rulesets/dnd2024/combat/validation_setup.py", "intent_switch", "initiative_choices"),
     DependencyDebt("src/rulesets/dnd2024/combat/validation.py", "intent_switch", "intent_id"),
     DependencyDebt("src/rulesets/dnd2024/combat/validation.py", "intent_switch", "item_ref"),
     DependencyDebt("src/rulesets/dnd2024/combat/validation.py", "intent_switch", "level"),
@@ -364,7 +371,6 @@ COMBAT_COUPLING_ALLOWLIST: frozenset[DependencyDebt] = frozenset({
     DependencyDebt("src/rulesets/dnd2024/combat/validation_attack.py", "intent_switch", "reckless_attack"),
     DependencyDebt("src/rulesets/dnd2024/combat/validation_spells.py", "intent_switch", "resist_type"),
     DependencyDebt("src/rulesets/dnd2024/combat/validation_spells.py", "intent_switch", "retarget_mark"),
-    DependencyDebt("src/rulesets/dnd2024/combat/validation_attack.py", "intent_switch", "rider_damage_type"),
     DependencyDebt("src/rulesets/dnd2024/combat/validation.py", "intent_switch", "rider_move"),
     DependencyDebt("src/rulesets/dnd2024/combat/validation.py", "intent_switch", "ritual"),
     DependencyDebt("src/rulesets/dnd2024/combat/validation_attack.py", "intent_switch", "second_target_id"),
@@ -385,6 +391,10 @@ COMBAT_COUPLING_ALLOWLIST: frozenset[DependencyDebt] = frozenset({
     DependencyDebt("src/rulesets/dnd2024/combat/validation_spells.py", "intent_switch", "target_ids"),
     DependencyDebt("src/rulesets/dnd2024/combat/validation_movement.py", "intent_switch", "action_id"),
     DependencyDebt("src/rulesets/dnd2024/combat/validation_movement.py", "intent_switch", "form_id"),
+    # S0-GEO7 E5: 门只有"id + 状态"两个字段，而它必须被读到才能作答。
+    # 登记在这里让债务可见，而不是把它藏进一个通用的 intent 字典。
+    DependencyDebt("src/rulesets/dnd2024/combat/validation_movement.py", "intent_switch", "state"),
+    DependencyDebt("src/rulesets/dnd2024/combat/validation_movement.py", "intent_switch", "wall_id"),
     DependencyDebt("src/rulesets/dnd2024/combat/validation_spells.py", "intent_switch", "teleport_distance"),
     DependencyDebt("src/rulesets/dnd2024/combat/validation.py", "intent_switch", "temporary_encounter"),
     DependencyDebt("src/rulesets/dnd2024/combat/validation.py", "intent_switch", "text"),
@@ -415,6 +425,7 @@ DECLARED_INTENT_TYPES: frozenset[str] = frozenset({
     "combat.end",
     "combat.message",
     "combat.set_cover",
+    "combat.set_door",
     "combat.set_obscurement",
     "combat.start",
     "dash",
@@ -429,6 +440,7 @@ DECLARED_INTENT_TYPES: frozenset[str] = frozenset({
     "encounter.unready",
     "end_turn",
     "escape",
+    "familiar_attack",
     "form.change",
     "gm_condition",
     "hide",
@@ -436,6 +448,8 @@ DECLARED_INTENT_TYPES: frozenset[str] = frozenset({
     "move",
     "multiattack",
     "save_action",
+    # MC-S1: enemy casts from the printed spell list on its stat block.
+    "spellcasting",
     "stabilize",
     "stand_up",
     "superior_hunters_prey",

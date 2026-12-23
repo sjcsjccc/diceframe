@@ -5,6 +5,7 @@ import { useConfirm } from '@/composables/useConfirm'
 import type {
   CharacterClassFeature,
   CharacterClassResource,
+  CharacterPermanentModifier,
   CharacterPortrait,
   CharacterSheet,
   JsonObject,
@@ -19,6 +20,7 @@ import type {
 } from '@/api/types'
 import PortraitPicker from '@/components/admin/PortraitPicker.vue'
 import RoleplayProfileEditor from '@/components/common/RoleplayProfileEditor.vue'
+import BookOfShadowsField from './character-center/BookOfShadowsField.vue'
 import CharacterHeroBanner from './character-center/CharacterHeroBanner.vue'
 import CharacterOverviewTab, { type SaveRow, type SkillRow } from './character-center/CharacterOverviewTab.vue'
 import CharacterSpellsTab from './character-center/CharacterSpellsTab.vue'
@@ -261,6 +263,17 @@ const restStudySpell = ref('')
 // 预算与剩余槽数都来自服务端投影。
 const restRecoverySlots = ref<Record<string, Record<number, number>>>({})
 const restRecoveryPoints = ref<Record<string, number>>({})
+// 书之魔契：影之书在短休或长休结束时可选重唤；两池都选满才整份提交，
+// 不选或只选一部分都不改变现有影之书。
+const restBookCantrips = ref<string[]>([])
+const restBookRituals = ref<string[]>([])
+const restBookField = computed(() => restOptions.value?.book_of_shadows || null)
+const restBookComplete = computed(() => {
+  const field = restBookField.value
+  return !!field
+    && restBookCantrips.value.length === field.cantrip_count
+    && restBookRituals.value.length === field.ritual_count
+})
 const restTerrainOptions = computed(() => restOptions.value?.land_terrain?.options || [])
 const restStudyRows = computed<RestFreeCastSlot[]>(() => restOptions.value?.free_cast || [])
 const restStudyRow = computed<RestFreeCastSlot | null>(() => (
@@ -353,6 +366,8 @@ async function loadRestOptions(): Promise<void> {
       ]),
     )
     restRecoveryPoints.value = {}
+    restBookCantrips.value = []
+    restBookRituals.value = []
   } catch (cause: unknown) {
     // 选项读不到不等于不能休息：降级为旧行为，并把原因显示在面板上。
     restOptions.value = null
@@ -443,6 +458,10 @@ const classFeatures = computed<CharacterClassFeature[]>(() => (
 const classResourceRows = computed(() => (
   (Array.isArray(props.character.class_resources) ? props.character.class_resources : [])
     .filter(row => Number(row.maximum) > 0)
+))
+// 永久修正（研读手册/宝典）也是服务端投影：这里只渲染来源名与效果，不重算属性。
+const permanentModifiers = computed<CharacterPermanentModifier[]>(() => (
+  Array.isArray(props.character.permanent_modifiers) ? props.character.permanent_modifiers : []
 ))
 function featureValueText(feature: CharacterClassFeature): string {
   const values = (feature.values || {}) as Record<string, unknown>
@@ -578,7 +597,7 @@ const referenceLabels: Record<string, [string, string]> = {
   dragonborn: ['龙裔', 'Dragonborn'], gnome: ['侏儒', 'Gnome'], goliath: ['歌利亚', 'Goliath'], orc: ['兽人', 'Orc'], tiefling: ['提夫林', 'Tiefling'],
   soldier: ['士兵', 'Soldier'], acolyte: ['侍僧', 'Acolyte'], artisan: ['工匠', 'Artisan'], charlatan: ['江湖骗子', 'Charlatan'],
   criminal: ['罪犯', 'Criminal'], entertainer: ['艺人', 'Entertainer'], farmer: ['农夫', 'Farmer'], guard: ['卫兵', 'Guard'],
-  guide: ['向导', 'Guide'], hermit: ['隐士', 'Hermit'], merchant: ['商人', 'Merchant'], noble: ['贵族', 'Noble'], sage: ['贤者', 'Sage'], sailor: ['水手', 'Sailor'], scribe: ['抄写员', 'Scribe'], wayfarer: ['漂泊者', 'Wayfarer'],
+  guide: ['向导', 'Guide'], hermit: ['隐士', 'Hermit'], merchant: ['商人', 'Merchant'], noble: ['贵族', 'Noble'], sage: ['智者', 'Sage'], sailor: ['水手', 'Sailor'], scribe: ['抄写员', 'Scribe'], wayfarer: ['漂泊者', 'Wayfarer'],
   small: ['小型', 'Small'], medium: ['中型', 'Medium'],
   barbarian: ['野蛮人', 'Barbarian'], bard: ['吟游诗人', 'Bard'], cleric: ['牧师', 'Cleric'], druid: ['德鲁伊', 'Druid'],
   fighter: ['战士', 'Fighter'], monk: ['武僧', 'Monk'], paladin: ['圣武士', 'Paladin'], ranger: ['游侠', 'Ranger'],
@@ -863,6 +882,7 @@ async function completeRest(): Promise<void> {
     }
     const options: RestSubmissionOptions | null = (
       preparedChanged.value || longRest || Object.keys(recovery).length > 0
+      || restBookComplete.value
     )
       ? {
           ...(preparedChanged.value
@@ -878,6 +898,12 @@ async function completeRest(): Promise<void> {
           landTerrain: longRest ? restTerrain.value || undefined : undefined,
           freeCast: longRest ? freeCast : undefined,
           recovery: Object.keys(recovery).length ? recovery : undefined,
+          bookOfShadows: restBookComplete.value
+            ? {
+                cantrips: [...restBookCantrips.value],
+                rituals: [...restBookRituals.value],
+              }
+            : undefined,
         }
       : null
     const response = await resolveLiveCharacterRest(
@@ -952,6 +978,7 @@ async function completeRest(): Promise<void> {
         :skills="skillRows"
         :equipment-items="equipmentItems"
         :class-features="classFeatures"
+        :permanent-modifiers="permanentModifiers"
         :feature-value-text="featureValueText"
         :zh="zh"
       />
@@ -1141,6 +1168,14 @@ async function completeRest(): Promise<void> {
           </label>
           <p v-if="restStudySlot && !restStudySpellOptions.length" class="rest-options-help">{{ text('法术书里没有另一项同环阶、施法时间为动作的法术。', 'No other spell of the same level with an Action casting time is in the spellbook.') }}</p>
         </fieldset>
+        <BookOfShadowsField
+          v-if="restBookField"
+          :field="restBookField"
+          :cantrips="restBookCantrips"
+          :rituals="restBookRituals"
+          @update:cantrips="restBookCantrips = $event"
+          @update:rituals="restBookRituals = $event"
+        />
         <div class="rest-actions">
           <label class="rest-confirm"><input v-model="restConfirmed" type="checkbox"><span>{{ text('我确认游戏内时间会随本次休息推进', 'I understand that in-game time advances during this rest') }}</span></label>
         </div>

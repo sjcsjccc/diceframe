@@ -34,10 +34,25 @@ _PUBLIC_DECISION_FIELDS = frozenset({
     # 却看不到任何目标的窗口。窗口内部的结算链（damage_event/next_decision）
     # 仍按既有规则过滤。
     "redirect",
+    # S0-HT1 统一命中触发窗口：候选行是玩家做决定所需的全部；已选列表
+    # （picks）与续接参数（intent_id/attack）刻意不在公开白名单里。
+    "triggers",
 })
+#: 一行命中触发候选里，非 GM 可见的字段。``owner`` 与内部条件规格
+#: （``condition_spec``）是服务端账本事实，不出公开投影。
+_PUBLIC_TRIGGER_FIELDS = frozenset({
+    "trigger_id", "source", "feature_id", "spell_ref", "name", "cost",
+    "damage_dice", "damage_types", "once_per_turn",
+    "damage_dice_per_slot_level", "available_slot_levels",
+    "default_slot_level", "condition", "heal", "hit_die",
+    "hit_dice_available", "casting_time", "level", "damage_type",
+})
+#: ``source_actor_id`` 是公开的伤害归属（与 ``condition.applied`` 同口径），
+#: 非 GM 需要它来判断"这次伤害算谁的"——伤害窗口的续接也依赖同一事实。
 _PUBLIC_DAMAGE_FIELDS = frozenset({
-    "type", "resource", "target_id", "delta", "amount", "damage_type",
-    "critical", "rolls", "resisted", "resistance", "penalty", "penalty_rolls",
+    "type", "resource", "target_id", "source_actor_id", "delta", "amount",
+    "damage_type", "critical", "rolls", "resisted", "resistance", "penalty",
+    "penalty_rolls",
 })
 #: 决策要求"在看到结果之前决定"时，伤害事件只保留能描述这件事的字段。
 #: 例如 Savage Attacker：若玩家先看到这一组骰面，就可以"只在这组低时才重掷"，
@@ -45,8 +60,6 @@ _PUBLIC_DAMAGE_FIELDS = frozenset({
 _CONCEALED_DAMAGE_FIELDS = frozenset({
     "type", "target_id", "damage_type", "critical",
 })
-
-
 def public_enemy(enemy: Any) -> Any:
     if not isinstance(enemy, dict):
         return enemy
@@ -106,6 +119,17 @@ def public_pending_decision(
             # Nested decisions are authoritative continuation state; the owner
             # resolves only the current window and must not receive the chain.
             continue
+        elif key == "triggers":
+            rows = decision[key]
+            projected[key] = [
+                {
+                    field: deepcopy(row[field])
+                    for field in _PUBLIC_TRIGGER_FIELDS
+                    if field in row
+                }
+                for row in (rows if isinstance(rows, list) else [])
+                if isinstance(row, dict)
+            ]
         else:
             projected[key] = deepcopy(decision[key])
     return projected
@@ -142,6 +166,15 @@ def public_combat_state(
     return projected
 
 
+def _gm_only_event(event: dict[str, Any]) -> bool:
+    """Whether an event (or its payload) is marked as GM-only."""
+
+    if str(event.get("visibility") or "") == "gm":
+        return True
+    effect = event.get("effect")
+    return isinstance(effect, dict) and str(effect.get("visibility") or "") == "gm"
+
+
 def public_event_batch(
     batch: Any, *, viewer_id: str = "", viewer_is_gm: bool = False,
 ) -> Any:
@@ -162,6 +195,8 @@ def public_event_batch(
                 if pending is None:
                     continue
                 public_events.append({"type": event["type"], **pending})
+                continue
+            if not viewer_is_gm and _gm_only_event(event):
                 continue
             if "enemies" in event:
                 event["enemies"] = _public_enemies(event["enemies"])

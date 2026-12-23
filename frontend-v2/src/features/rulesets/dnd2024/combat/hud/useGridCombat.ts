@@ -1,9 +1,9 @@
 import { computed, reactive, ref, watch, type Ref } from 'vue'
-import type { JsonObject, RulesetCombatAction, RulesetGameplayView } from '@/api/types'
+import type { JsonObject, RulesetCombatAction, RulesetGameplayView, RulesetRangeScope } from '@/api/types'
 import {
-  areaOverlay, battleDistance, gridCellKey, gridReachableCells, tokenAnchor, turnedApex,
-  UNTURNED_AREA_SHAPES,
-  type AreaOverlay, type BattleToken, type GridCell, type GridPoint,
+  areaOverlay, gridCellKey, gridReachableCells, movePriceFt, tokenAnchor,
+  turnedApex, UNTURNED_AREA_SHAPES,
+  type AreaOverlay, type BattleToken, type DiagonalRule, type GridCell, type GridPoint,
 } from './battleView'
 import { aimDegrees } from './spellAim'
 
@@ -22,6 +22,9 @@ export interface PlaceableArea {
    * lands. Server projection (`apex.needs_direction`), never inferred here.
    */
   area_aim?: 'point' | 'angle'
+  /** Server range projection (S0-GEO14): cells the click may land on. */
+  range_scope?: RulesetRangeScope | null
+  range_kind?: string
 }
 
 export interface GridCombatOptions {
@@ -29,6 +32,8 @@ export interface GridCombatOptions {
   moveAction: Ref<RulesetCombatAction | undefined>
   tokens: Ref<BattleToken[]>
   currentToken: Ref<BattleToken | null>
+  /** Token whose space a cast starts from (S0-F42 borrowed origin); null = caster. */
+  originToken?: Ref<BattleToken | null>
   isOwnTurn: Ref<boolean>
   /** The area the open spell card would place; null when it cannot be placed. */
   placeable: Ref<PlaceableArea | null>
@@ -56,20 +61,39 @@ export function useGridCombat(options: GridCombatOptions) {
   const isGrid = computed(() => Boolean(board.value))
   const cellSize = computed(() => Math.max(1, Number(board.value?.cell_size) || 5))
   const canMove = computed(() => isGrid.value && isOwnTurn.value && Boolean(moveAction.value))
-  const reachable = computed<Set<string>>(() => (
-    canMove.value && board.value
-      ? gridReachableCells(
-        board.value, tokens.value,
-        String(combat.value?.current_actor_id || ''),
-        Number(moveAction.value?.movement_remaining || 0),
-      )
-      : new Set<string>()
-  ))
+  /**
+   * The diagonal rule and the turn's diagonal count, both read off the move
+   * action: the server quotes them with the budget they price, so the hint and
+   * the gate cannot disagree.
+   */
+  const diagonalRule = computed<DiagonalRule>(() => ({
+    mode: String(moveAction.value?.diagonal_mode || 'flat'),
+    steps: Math.max(0, Number(moveAction.value?.diagonal_steps) || 0),
+  }))
+  const reachable = computed<Set<string>>(() => {
+    if (!canMove.value || !board.value) return new Set<string>()
+    // S0-GEO13: the server's set is the click gate whenever it is present,
+    // including an empty set when mud or fear leaves no legal step.
+    const fromServer = combat.value?.reachable
+    if (fromServer) {
+      return new Set(Object.keys(fromServer.cells))
+    }
+    // Fallback only while the server sends nothing (theater-era payloads, or a
+    // grid runtime that does not project the set yet).
+    return gridReachableCells(
+      board.value, tokens.value,
+      String(combat.value?.current_actor_id || ''),
+      Number(moveAction.value?.movement_remaining || 0),
+      diagonalRule.value,
+    )
+  })
   const moveCost = computed(() => {
     const cell = selectedCell.value
     const mover = currentToken.value
     if (!cell || !mover || mover.coord.y === undefined) return 0
-    return battleDistance(mover.coord, cell, cellSize.value)
+    const serverCost = combat.value?.reachable?.cells?.[gridCellKey(cell.x, cell.y)]
+    if (typeof serverCost === 'number') return serverCost
+    return movePriceFt(mover.coord, cell, cellSize.value, diagonalRule.value)
   })
   const dockCost = computed(() => `${moveCost.value} ${copy.value.feet}`)
   const moveRangeText = computed(() => (
@@ -132,10 +156,15 @@ export function useGridCombat(options: GridCombatOptions) {
   const originPoint = ref<GridPoint | null>(null)
 
   /**
-   * The turn a turned area opens from: the caster's footprint centre (S0-GEO5).
-   * `null` in theater, where there is no coordinate to measure an angle from.
+   * The creature a turned area opens from: the borrowed origin token when one
+   * is selected (S0-F42), otherwise the caster's own (S0-GEO5).
    */
-  const aimFrom = computed<GridPoint | null>(() => tokenAnchor(currentToken.value))
+  const aimToken = computed(() => options.originToken?.value || currentToken.value)
+  /**
+   * Where the turn of a turned area is measured from: that token's footprint
+   * centre. `null` in theater, where there is no coordinate to measure from.
+   */
+  const aimFrom = computed<GridPoint | null>(() => tokenAnchor(aimToken.value))
 
   /**
    * The area this card may place, or null: a board, my turn, and a shape the
@@ -149,6 +178,17 @@ export function useGridCombat(options: GridCombatOptions) {
     return UNTURNED_AREA_SHAPES.has(area.shape) ? area : null
   })
   const canPlace = computed(() => Boolean(placeable.value))
+  // Only string cell keys reach the grid layer; a one-dimensional int slice
+  // belongs to the capability dock, not to the board.
+  const rangeCells = computed<Set<string> | null>(() => {
+    const scope = placeable.value?.range_scope
+    if (!scope || scope.kind !== 'cells' || !Array.isArray(scope.cells)) return null
+    if (!scope.cells.every(cell => typeof cell === 'string')) return null
+    return new Set(scope.cells.map(String))
+  })
+  const rangeGates = computed(() => (
+    canPlace.value && placeable.value?.area_aim !== 'angle' && rangeCells.value !== null
+  ))
   const placementArmed = computed(() => placingOrigin.value && canPlace.value)
   /** The template to draw, in cells. Never a membership answer. */
   const overlay = computed<AreaOverlay | null>(() => {
@@ -168,7 +208,7 @@ export function useGridCombat(options: GridCombatOptions) {
       // 顶点不是格心：服务端从 footprint 的边中点/角里挑一个不自伤的（S0-GEO6），
       // 覆盖层必须画在同一个点上，否则"预览会打到谁"和实际结算差半格。
       const apex = turnedApex(
-        currentToken.value, area.shape, Number(area.size_ft || 0), cellSize.value, aim,
+        aimToken.value, area.shape, Number(area.size_ft || 0), cellSize.value, aim,
       )
       if (!apex) return null
       return areaOverlay(
@@ -199,6 +239,7 @@ export function useGridCombat(options: GridCombatOptions) {
    */
   function chooseOrigin(cell: GridCell, atIntersection = false): void {
     if (!placementArmed.value) return
+    if (rangeGates.value && !rangeCells.value?.has(gridCellKey(cell.x, cell.y))) return
     originPoint.value = atIntersection
       ? { x: cell.x, y: cell.y }
       : { x: cell.x + 0.5, y: cell.y + 0.5 }
@@ -208,10 +249,10 @@ export function useGridCombat(options: GridCombatOptions) {
   watch(placeable, (area) => { if (!area) clearPlacement() })
 
   return reactive({
-    selectedCell, board, isGrid, cellSize, canMove, reachable, moveCost,
+    selectedCell, board, isGrid, cellSize, canMove, reachable, moveCost, diagonalRule,
     dockCost, moveRangeText, moveHint, targetCellLabel,
     cellLabel, chooseCell, stageMove, moveSummary, reset, pruneInvalid,
-    placingOrigin, originPoint, placeable, canPlace, placementArmed, overlay, aimFrom,
+    placingOrigin, originPoint, placeable, canPlace, placementArmed, overlay, aimFrom, rangeCells, rangeGates,
     beginPlacement, clearPlacement, chooseOrigin,
   })
 }

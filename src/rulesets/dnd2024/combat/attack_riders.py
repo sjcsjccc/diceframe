@@ -10,6 +10,8 @@ from src.rulesets.dnd2024.character.builder import ability_modifier
 from .action_adapter import attack_damage_node, average_damage, formula_node_from_dice_formula, roll_damage_node
 from .primitives import CombatIntentError, attack_damage_parts, current_turn_slot as _current_turn_slot
 from .check_modes import HUNTERS_MARK_REF, effective_speed
+from .flanking import qualifying_ally_near
+from .obscurement import zone_speed_halved
 from .area_settlement import move_entry_events
 from .effect_items import (
     ORDER_SOURCE_FEATURE,
@@ -439,6 +441,7 @@ class CombatAttackRidersMixin:
         speed = effective_speed(
             self.catalog.conditions, actor.get("conditions") or {},
             max(0, int(actor.get("speed", 0) or 0)),
+            zone_halved=zone_speed_halved(combat, attacker_id),
         )
         budget = speed // divisor
         if budget <= 0:
@@ -483,6 +486,7 @@ class CombatAttackRidersMixin:
         speed = max(0, int(actor.get("speed", 0) or 0))
         speed = effective_speed(
             self.catalog.conditions, actor.get("conditions") or {}, speed,
+            zone_halved=zone_speed_halved(combat, actor_id),
         )
         budget = speed // int(grant["divisor"])
         if budget <= 0:
@@ -500,31 +504,12 @@ class CombatAttackRidersMixin:
     ) -> bool:
         """An ally of the attacker within 5 feet of the target, able to help.
 
-        Every clause is rule text: the ally must be the *attacker's* ally, must
-        be alive and not Incapacitated (paralyzed/petrified/stunned/unconscious
-        all imply it), and the distance checked is ally-to-target.
+        Delegates to :func:`combat.flanking.qualifying_ally_near`: Sneak Attack
+        and Flanking ask the same question, and the rule text is identical, so
+        a single implementation is the only way they cannot drift apart.
         """
 
-        actor_side = str(actor.get("side") or "")
-        target_id = str(target["actor_id"])
-        for row in self._all_targets(instance, combat):
-            ally_id = str(row["actor_id"])
-            if ally_id == actor["actor_id"] or str(row.get("side") or "") != actor_side:
-                continue
-            if int(row.get("hp", 0) or 0) <= 0:
-                continue
-            ally = self._actor_view(instance, combat, ally_id)
-            conditions = ally.get("conditions") or {}
-            if any(
-                code in conditions for code in (
-                    "defeated", "dead", "incapacitated", "paralyzed", "petrified",
-                    "stunned", "unconscious",
-                )
-            ):
-                continue
-            if self._distance(combat, ally_id, target_id) <= 5:
-                return True
-        return False
+        return qualifying_ally_near(self, instance, combat, actor, target, 5)
 
     def _colossus_slayer_dice(
         self, instance: Any, combat: dict[str, Any], actor: dict[str, Any],

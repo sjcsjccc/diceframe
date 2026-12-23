@@ -23,7 +23,6 @@ from src.rulesets.dnd2024.combat.effect_items import (
     LIFETIME_INSTANT,
     LIFETIME_MAINTAINED,
     SPELL_CASTING_SECTIONS,
-    ORDER_EXPLORATION_BUFF,
     ORDER_INNATE_SORCERY,
     ORDER_RIDER,
     ORDER_SMITE_OF_PROTECTION,
@@ -411,11 +410,20 @@ def _item_covers(field: str, items: list[dict], effect: dict) -> bool:
         # 不是 item 的键，但归宿是 item 的位置。
         "half_on_miss": "damage",
         "healing": "heal", "add_spell_ability": "heal",
+        # S0-SP: Power Word Heal's prone reaction rider rides the heal item.
+        "prone_reaction_stand": "heal",
         "temp_hp": "temp_hp",
-        "condition": "condition", "condition_duration": "condition",
+        "condition": "condition",
+        # S0-MV S4：变形法术没有 `condition` 项，`condition_duration` 落进
+        # 每个 item 的 `lifetime.duration`；两种归宿都算它被接住。
+        "condition_duration": ("condition", "lifetime"),
         # 成功豁免分支由施放层在成功之后单独渲染成同一个 condition 载荷。
         "condition_on_success": "condition",
         "ends_on": "condition",
+        # S0-END：伤害何时结束状态，与 `ends_on` 同层（归一进 `lifetime`，
+        # 由 condition 载荷落地到状态实例）。它不是 casting 的直接键，
+        # 也没有别的 item 接它，所以归宿是 condition。
+        "ends_on_damage": "condition",
         "removes_conditions": "remove_condition",
         "push": "push",
         "armor_class_bonus": "modifier",
@@ -426,20 +434,49 @@ def _item_covers(field: str, items: list[dict], effect: dict) -> bool:
         "mark_duration_hours": "mark", "mark_retarget_range": "mark",
         "mark_find_skills": "mark",
         "target_scope": "scope",
-        "level": "zone", "radius_ft": "zone", "magical": "zone",
+        # S0-SP fill：`level` 有两个归宿——遮蔽区归一进 `zone`（改名 obscurement），
+        # 结算区的遮蔽等级随 `area` 载荷原样保留，所以两边都要认。
+        "level": ("zone", "area"), "radius_ft": "zone", "magical": "zone",
+        "darkness": "zone",
         "shape": "area", "size_ft": "area", "settlements": "area",
         "origin_mode": "area",
         # 地面的价格是区域自己的事实（它随区域到期而消失），所以归宿是 area
         # 载荷，不是某个 item：它不产生事件，也就没有 item 可落。
         "difficult_terrain": "area",
+        # S0-SP zone_cells S3：锚定/移动与每回合去重都是区域自己的声明
+        # （`AREA_ORDER` 收进 `area` 载荷），与 level 同层。
+        "anchor": "area", "self_driven_ft": "area", "once_per_turn": "area",
+        # S0-SP zone_cells S5：光环的速度减半与“放过谁”同样是区域声明。
+        "speed_halved": "area", "designates_unaffected": "area",
         # 线的两个尺寸也由 `area` 载荷接住（`AREA_ORDER = AREA_GEOMETRY_KEYS +
         # settlements`）。漏了这两条，"线"的声明会在"每个键都要有归宿"这条
         # 硬指标上被判成无处安放——`lightning_bolt` 进来时才第一次暴露。
         "length_ft": "area", "width_ft": "area",
+        # S0-GEO6：墙的哪一侧热。与长宽同层——它是形状事实，由 `area` 载荷
+        # 带过去（`AREA_GEOMETRY_KEYS` 已登记），不是某个 item 的键。
+        "wall_side": "area",
+        # S0-GEO15：墙的三个通道事实也是区域声明，由 `area` 载荷接住。
+        "blocks_movement": "area", "blocks_sight": "area", "blocks_light": "area",
         "save_repeat": "upkeep",
         "concentration": "upkeep",
+        # S0-SP8：重复豁免的时点。它与 `save_repeat` 同层（维护方式的一部分），
+        # 但**不**与它同键：一条条件可以回合开始付款、回合结束才豁免。
+        "save_repeat_at": "upkeep",
         # S0-SP7：法术活着时还能再用一次的动作。归宿是 upkeep，与专注同层。
         "repeat": "upkeep",
+        # S0-MV S3：传送的同行者与失败落点由 teleport 项位置接住（v2 只画
+        # 传送距离，两条声明由结算层的 `teleport.teleport_plan` 读）。
+        "companions": "teleport", "failed_arrival": "teleport",
+        # S0-MV S4：形态类型与临时 HP 退出归 form 项位置（结算由
+        # `polymorph.form_cast_events` 读）。
+        "form_creature_type": "form", "form_ends_on_temp_hp": "form",
+        # S0-SUMMON S1：九个 summon_* 声明键由 summon 项位置接住（v2 只画
+        # kind，其余由 `summoning.summon_plan` 读）。
+        "summon_kind": "summon", "summon_form_pool": "summon",
+        "summon_template": "summon", "summon_creature_types": "summon",
+        "summon_initiative": "summon", "summon_can_attack": "summon",
+        "summon_dismiss_on": "summon", "summon_replaces": "summon",
+        "summon_shares_resist": "summon",
         # 自愈由伤害派生：它随一次伤害发生，所以归宿是 damage 项的位置。
         "heal_self_fraction": "damage",
         "duration_rounds": "lifetime",
@@ -450,7 +487,8 @@ def _item_covers(field: str, items: list[dict], effect: dict) -> bool:
         return any("scope" in item for item in items)
     if where is None:
         return False
-    return any(where in item for item in items)
+    places = where if isinstance(where, tuple) else (where,)
+    return any(place in item for place in places for item in items)
 
 
 def test_an_area_spell_normalises_into_one_area_item() -> None:
@@ -544,6 +582,31 @@ def test_a_demanding_spell_keeps_its_meaning() -> None:
     _, items = normalize_spell_effect(EFFECTS["misty_step"])
     assert items == [{"teleport": {"feet": 30}, "scope": "self"}]
 
+    # 变形也不是"没有效应"：整块 stat block 替换收成一个 `form` 载荷，
+    # 声明值原样带过去（`form_cast_events` 在结算时读目录原文）。
+    _, items = normalize_spell_effect(EFFECTS["polymorph"])
+    assert items == [{
+        "form": {"creature_type": "beast", "ends_on_temp_hp": True},
+        "gate": {"save": {"ability": "wis"}},
+        "lifetime": {"duration": "concentration"},
+        "upkeep": {"concentration": True},
+    }]
+
+
+def test_a_form_payload_needs_a_creature_type_and_a_boolean_flag() -> None:
+    for bad in (
+        {"creature_type": "", "ends_on_temp_hp": True},
+        {"ends_on_temp_hp": True},
+        {"creature_type": "beast", "ends_on_temp_hp": "yes"},
+        {"creature_type": "beast", "ends_on_temp_hp": 1},
+        {"creature_type": "beast", "extra": True},
+    ):
+        with pytest.raises(CombatIntentError):
+            validate_effect_item({"form": bad}, "spell test")
+    validate_effect_item(
+        {"form": {"creature_type": "beast", "ends_on_temp_hp": False}}, "spell test",
+    )
+
 
 def test_every_produced_spell_item_is_a_legal_v2_item() -> None:
     """归一器的产出必须过闭集校验，否则"形状统一"只是换了个写法。
@@ -617,6 +680,7 @@ def test_a_zone_carries_its_own_geometry_and_magicalness() -> None:
     _, items = normalize_spell_effect(EFFECTS["darkness"])
     zone = next(item["zone"] for item in items if "zone" in item)
     assert zone["radius_ft"] == 15 and zone["magical"] is True
+    assert zone["darkness"] is True
 
 
 def test_rounds_belong_to_lifetime_not_to_the_cast() -> None:
@@ -662,7 +726,8 @@ def test_the_v2_field_set_is_the_two_layers_and_nothing_else() -> None:
     assert set(EFFECT_FIELDS_V2) == {
         "damage", "heal", "temp_hp", "extra_damage", "condition",
         "remove_condition", "push", "teleport", "modifier", "mark",
-        "grant", "zone", "dispel", "revive", "area",
+        "grant", "zone", "dispel", "revive", "area", "end_concentration",
+        "form", "summon",
         "scope", "gate", "lifetime", "upkeep", "face",
     }
 
@@ -742,12 +807,6 @@ def test_an_open_ended_effect_writes_no_duration() -> None:
         {"condition": {"code": "shield"}, "lifetime": {"duration": "actor_turn_start"}},
         ["type", "target_id", "condition", "duration", "source_actor_id",
          "armor_class_bonus"],
-    ),
-    (
-        ORDER_EXPLORATION_BUFF,
-        {"condition": {"code": "blessed"}, "lifetime": {"duration": "concentration"}},
-        ["type", "target_id", "condition", "duration", "source_actor_id",
-         "concentration_owner"],
     ),
     (
         ORDER_INNATE_SORCERY,

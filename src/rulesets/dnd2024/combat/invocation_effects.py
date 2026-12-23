@@ -16,6 +16,20 @@ from typing import Any, Mapping
 
 from src.rulesets.dnd2024.character.builder import ability_modifier
 from src.rulesets.dnd2024.combat.primitives import size_at_most
+from src.rulesets.dnd2024.combat.spell_shapes import Window, shape_of
+from src.rulesets.dnd2024.spells.casting import free_cast_resource
+
+
+def exploration_spell_available(effect: Mapping[str, Any] | None) -> bool:
+    """Only cast-window spells belong in the exploration offer list.
+
+    A hit trigger (Eldritch Smite) or a reaction (Shield) has no window on the
+    travel screen -- the submit side would refuse it anyway.  The answer comes
+    from the shape table's window cell, never a second mode-name comparison.
+    A row with no effect entry is left to the caller's own handling.
+    """
+    return effect is None or shape_of(effect).window is Window.CAST
+
 
 def _class_level(
     features: Any, character: Mapping[str, Any] | None, owner_class_ref: str,
@@ -57,6 +71,32 @@ def _bound_to(
     spell_ref: str,
 ) -> bool:
     return bool(features.owns_binding(character, definition.id, spell_ref))
+
+
+def _paid_free_cast_feature(
+    features: Any, character: Mapping[str, Any] | None,
+    free_cast_rows: list[Mapping[str, Any]], slot_level: int, spell_ref: str,
+    paid_slot_id: str,
+) -> str:
+    """The owned feature behind the free slot this cast actually pays with.
+
+    A row matching the spell is not enough: a character can own two sources of
+    the same spell, and "owns it" cannot answer "this cast used it".  The paid
+    slot id is the one fact that can, so every per-slot answer starts here.
+    """
+
+    if int(slot_level or 0) != 0 or not paid_slot_id:
+        return ""
+    for row in free_cast_rows:
+        if str(row.get("spell_ref") or "") != spell_ref:
+            continue
+        if str(row.get("slot_id") or "") != paid_slot_id:
+            continue
+        feature_id = str(row.get("feature_id") or "")
+        if not feature_id or not features.has_feature(character, feature_id):
+            continue
+        return feature_id
+    return ""
 
 
 def agonizing_bonus(
@@ -166,20 +206,231 @@ def temp_hp_maximized(
     second carrier of the same flag needs no engine change.
     """
 
-    if int(slot_level or 0) != 0 or not paid_slot_id:
+    feature_id = _paid_free_cast_feature(
+        features, character, free_cast_rows, slot_level, spell_ref, paid_slot_id,
+    )
+    if not feature_id:
         return False
+    return bool(features.feature_value(
+        character, feature_id, "invocation_free_cast_maximized", False,
+    ))
+
+
+def free_cast_targets_caster_only(
+    features: Any, character: Mapping[str, Any] | None,
+    casting: Mapping[str, Any], slot_level: int, spell_ref: str,
+    paid: Mapping[str, Any] | None, targets: list[str], actor_id: str,
+) -> bool:
+    """Whether a free cast limited to the caster is aimed at someone else.
+
+    Two call sites (combat and exploration) ask exactly this question, and a
+    free cast aimed at the caster needs no refusal anywhere.
+    """
+
+    if int(slot_level or 0) != 0 or not targets or targets == [actor_id]:
+        return False
+    return free_cast_self_only(
+        features, character, list(casting.get("free_cast_slots") or ()),
+        slot_level, spell_ref, str((paid or {}).get("free_slot_id") or ""),
+    )
+
+
+def cast_route_refusal(
+    features: Any, character: Mapping[str, Any] | None,
+    casting: Mapping[str, Any], slot_level: int, spell_ref: str,
+    paid: Mapping[str, Any] | None, targets: list[str], actor_id: str,
+    *, light_tier: str | None = None,
+) -> str:
+    """Why this cast has no legal route or target, or "" when it is legal.
+
+    Shared by combat and exploration so the two entry points cannot drift: a
+    slot cast needs a real slot route (a free-cast row is not one), a free
+    cast limited to the caster may not name anyone else, and a free cast whose
+    paying feature requires Dim Light or Darkness needs ``light_tier`` to say
+    the caster is in one.  ``light_tier=None`` is the framework's "no light
+    fact here" and fails closed.
+    """
+
+    if int(slot_level or 0) != 0:
+        return "" if spell_slot_route(casting, spell_ref) else (
+            "this spell has no spell-slot route"
+        )
+    if free_cast_targets_caster_only(
+        features, character, casting, slot_level, spell_ref, paid,
+        targets, actor_id,
+    ):
+        return "this free cast can only target the caster"
+    requirement = _paid_free_cast_light(
+        features, character, list(casting.get("free_cast_slots") or ()),
+        slot_level, spell_ref, str((paid or {}).get("free_slot_id") or ""),
+    )
+    if requirement:
+        if light_tier is None:
+            return "the caster's light is unknown, so this free cast cannot be used"
+        if light_tier not in ("dim", "dark"):
+            return "this free cast can only be used in dim light or darkness"
+    return ""
+
+
+def _paid_free_cast_light(
+    features: Any, character: Mapping[str, Any] | None,
+    free_cast_rows: list[Mapping[str, Any]], slot_level: int, spell_ref: str,
+    paid_slot_id: str,
+) -> str:
+    """The light requirement of the feature paying *this* free cast."""
+
+    feature_id = _paid_free_cast_feature(
+        features, character, free_cast_rows, slot_level, spell_ref, paid_slot_id,
+    )
+    if not feature_id:
+        return ""
+    return str(features.feature_value(
+        character, feature_id, "invocation_free_cast_light", "",
+    ) or "")
+
+
+def free_cast_light_requirement(
+    features: Any, character: Mapping[str, Any] | None,
+    free_cast_rows: list[Mapping[str, Any]], spell_ref: str,
+) -> str:
+    """The light this character's free sources of the spell require, or ""."""
+
     for row in free_cast_rows:
         if str(row.get("spell_ref") or "") != spell_ref:
-            continue
-        # 只认**这次真正支付**的那条槽：角色同时有两个无限次 False Life 来源时，
-        # "拥有其中一个"不能推出"用的是这一个"。
-        if str(row.get("slot_id") or "") != paid_slot_id:
             continue
         feature_id = str(row.get("feature_id") or "")
         if not feature_id or not features.has_feature(character, feature_id):
             continue
-        if features.feature_value(
-            character, feature_id, "invocation_free_cast_maximized", False,
+        requirement = str(features.feature_value(
+            character, feature_id, "invocation_free_cast_light", "",
+        ) or "")
+        if requirement:
+            return requirement
+    return ""
+
+
+def _free_cast_light_refusal(requirement: str, light_tier: str | None) -> str:
+    """Why the light precondition refuses, "" when it allows or does not apply."""
+
+    if not requirement:
+        return ""
+    if light_tier is None:
+        return "light_unknown"
+    if light_tier in ("dim", "dark"):
+        return ""
+    return "requires_dim_light"
+
+
+def free_cast_offered(
+    features: Any, character: Mapping[str, Any] | None,
+    resource_owner: Mapping[str, Any], spell_ref: str, spell_level: int,
+    light_tier: str | None,
+) -> bool:
+    """Whether the panel should offer the free slot at all.
+
+    Same answer as validation: ``free_cast_resource`` picks the source and the
+    paying feature's light requirement is checked against the framework tier.
+    ``light_tier=None`` means no light fact, so a light-gated cast is not
+    offered.
+    """
+
+    paid = free_cast_resource(resource_owner, spell_ref, spell_level)
+    if paid is None:
+        return False
+    requirement = _paid_free_cast_light(
+        features, character, list(resource_owner.get("free_cast_slots") or ()),
+        0, spell_ref, str(paid.get("free_slot_id") or ""),
+    )
+    return not _free_cast_light_refusal(requirement, light_tier)
+
+
+def free_cast_blocked_reason(
+    features: Any, character: Mapping[str, Any] | None,
+    resource_owner: Mapping[str, Any], spell_ref: str, spell_level: int,
+    light_tier: str | None,
+) -> str:
+    """The UI blocked reason for a free cast the light precondition stops.
+
+    Empty when there is no free source, no light requirement, or the light is
+    satisfied -- the caller keeps its ordinary fallback then.
+    """
+
+    paid = free_cast_resource(resource_owner, spell_ref, spell_level)
+    if paid is None:
+        return ""
+    requirement = _paid_free_cast_light(
+        features, character, list(resource_owner.get("free_cast_slots") or ()),
+        0, spell_ref, str(paid.get("free_slot_id") or ""),
+    )
+    return _free_cast_light_refusal(requirement, light_tier)
+
+
+def spell_slot_route(casting: Mapping[str, Any], spell_ref: str) -> bool:
+    """Whether a spell slot is a legal way to cast ``spell_ref``.
+
+    A free-cast row puts the spell in ``spell_refs`` so the free cast can be
+    offered at all; it does not make the spell known or prepared, so a paid
+    cast of it has no route.  A sheet with no ``class_spell_refs`` is not
+    judged here: monsters cast from their own statblock lists, and inventing
+    a refusal for them would break casts this rule never covered.
+    """
+
+    if "class_spell_refs" not in casting:
+        return True
+    return spell_ref in (casting.get("class_spell_refs") or ()) or any(
+        row.get("spell_ref") == spell_ref
+        for row in casting.get("spell_grants") or ()
+    )
+
+
+def free_cast_self_only(
+    features: Any, character: Mapping[str, Any] | None,
+    free_cast_rows: list[Mapping[str, Any]], slot_level: int, spell_ref: str,
+    paid_slot_id: str,
+) -> bool:
+    """Armor of Shadows: the free cast may target nobody but the caster.
+
+    The restriction cannot live on the spell effect: the same Mage Armor cast
+    from a slot still reaches a willing ally, and the effect row is shared by
+    both casts.  It lives on the feature that pays for *this* cast, so a
+    character with a second, unrestricted source of the same spell keeps it.
+    """
+
+    feature_id = _paid_free_cast_feature(
+        features, character, free_cast_rows, slot_level, spell_ref, paid_slot_id,
+    )
+    if not feature_id:
+        return False
+    return bool(features.feature_value(
+        character, feature_id, "invocation_free_cast_self_only", False,
+    ))
+
+
+def free_cast_scope(
+    features: Any, character: Mapping[str, Any] | None,
+    free_cast_rows: list[Mapping[str, Any]], spell_ref: str,
+) -> str:
+    """``"self"`` when *every* free source of this spell limits the target.
+
+    The panel asks a different question than validation: there is no cast yet,
+    so it cannot be "which slot paid".  It asks "can this spell ever reach
+    another creature", and the honest answer is yes unless every owned source
+    is limited.  One unrestricted source is enough to keep the allies listed --
+    the panel cannot choose a slot for the player.
+    """
+
+    rows = [
+        row for row in free_cast_rows
+        if str(row.get("spell_ref") or "") == spell_ref
+    ]
+    if not rows:
+        return ""
+    for row in rows:
+        feature_id = str(row.get("feature_id") or "")
+        if not feature_id or not features.has_feature(character, feature_id):
+            return ""
+        if not features.feature_value(
+            character, feature_id, "invocation_free_cast_self_only", False,
         ):
-            return True
-    return False
+            return ""
+    return "self"

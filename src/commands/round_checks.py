@@ -34,8 +34,8 @@ from src.engine.economy import (
 )
 from src.engine.game_instance import GameInstance, GameState
 from src.engine.modules import adventure_runtime_state, checks, progression_state, session_stats
-from src.engine.world_events import advance_world_time
-from src.engine.world.memory_projection import queue_world_memory
+from src.engine.state_mutation_legality import apply_planned_state_mutations
+from src.engine.world_events import advance_game_time
 from src.engine.world_legality import evaluate_world_requirements
 from src.llm.client import LLMToolCallError
 from src.rulesets.narrative_checks import resolve_planned_checks
@@ -75,6 +75,12 @@ class CheckModelNotConfigured(CheckPreparationError):
 
 class InvalidCheckPlan(CheckPreparationError):
     """The configured check model did not produce a usable plan."""
+
+    def __init__(self, message: str, *, details: list[str] | tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        # Safe, bounded diagnostics (check index / field / reason) for logs and
+        # the owner's error response; never the prompt, raw model text, or plot.
+        self.details = tuple(str(item) for item in details if str(item).strip())
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,13 +190,24 @@ async def _prepare_round_checks_ai(
             instance.reset_round_checks()
             return []
         if ctx.check_model_enabled and instance.action_queue and not metadata.get("available"):
-            logger.warning("独立检定方案不可用: %s", metadata.get("errors"))
+            detail_errors = [
+                str(item)[:240]
+                for item in (metadata.get("error_details") or metadata.get("errors") or [])
+                if str(item).strip()
+            ][:8]
+            logger.warning(
+                "独立检定方案不可用: game=%s round=%d errors=%s",
+                instance.game_key,
+                progression_state.round_value(instance),
+                detail_errors,
+            )
             # P3：被拒方案也是已计费调用——先入账再中止，实例侧用量不漏记。
             rejected_tokens = int(metadata.get("total_tokens", 0) or 0)
             if rejected_tokens > 0:
                 instance.record_llm_usage(rejected_tokens, calls=1)
             raise InvalidCheckPlan(
                 "独立检定模型未返回有效检定方案，请重试或检查模型配置",
+                details=detail_errors,
             )
         logger.info(
             "检定规划: 完成 (round=%d, 耗时=%dms)",
@@ -289,42 +306,47 @@ async def _prepare_round_checks_ai(
         module_hooks.record(
             instance, module_hooks.WORLD_LEGALITY, list(world_result.get("notes") or []),
         )
+        mutation_receipts = apply_planned_state_mutations(
+            instance,
+            metadata.get("state_mutations") or [],
+            economy_offers=metadata.get("economy_offers") or [],
+            unpriced_intents=metadata.get("unpriced_purchase_intents") or [],
+        )
+        module_hooks.record(instance, module_hooks.STATE_MUTATIONS, mutation_receipts)
         # 逻辑世界时间：模型只报告本轮经过的时间，server 推进时钟并确定性
         # 结算到期事件（无后台 tick、无独立 scheduler）。
         time_advance = metadata.get("world_time_advance")
         if isinstance(time_advance, dict) and time_advance.get("minutes"):
             before_world = deepcopy(getattr(instance, "world_state", None))
             before_progress = deepcopy(adventure_runtime_state.progress(instance))
+            # 时间推进也可能落在角色上（ruleset 的到期语义：谁该在途中醒来）。
+            # 世界、Adventure 进度与角色 sheet 是同一笔内存事务，只回一半会留下
+            # 一个「世界跑过六天、队友还停在倒下那一分钟」的状态。
+            before_players = deepcopy(instance.players)
+            steps: list[dict[str, Any]] = []
             try:
-                outcome = advance_world_time(
+                advance_game_time(
                     instance, int(time_advance["minutes"]),
-                    source_round=progression_state.round_value(instance),
+                    advance_adventure_world=ctx._advance_adventure_world,
+                    outcomes=steps,
                 )
-                if ctx._advance_adventure_world is not None:
-                    ctx._advance_adventure_world(instance)
             except Exception as exc:
-                # World settlement and its dependent Adventure gate update
-                # are one in-memory authority transaction.  Restoring the
-                # before-images makes a retry perform the same settlement
-                # exactly once rather than advancing only half the state.
+                # 一次推进就是一笔权威事务：失败时整段回滚，重试才会把同一笔
+                # 结算恰好做一次，而不是只推进了半截。
                 instance.world_state = before_world
                 adventure_runtime_state.replace_progress(instance, before_progress)
+                instance.replace_players(before_players)
                 logger.warning("世界时间推进被拒绝: %s", exc)
             else:
+                # 分片推进后 receipt 仍是平铺的一张表：调用方看到的顺序就是
+                # 时钟走过的顺序。
                 module_hooks.record(instance, module_hooks.WORLD_EVENTS, [
                     {**item, "status": "applied"}
-                    for item in outcome.get("applied") or []
+                    for step in steps for item in step.get("applied") or []
                 ] + [
                     {**item, "status": "failed"}
-                    for item in outcome.get("failed") or []
+                    for step in steps for item in step.get("failed") or []
                 ])
-                # World Memory 投影（母方案 §21/§22）：确定性地把白名单内的
-                # WorldEvent receipts 排入 memory outbox（幂等，authoritative_
-                # world 类）；只读 receipts、只写 memory 侧，不触碰世界真相。
-                queue_world_memory(
-                    instance, outcome.get("events") or [],
-                    round_number=progression_state.round_value(instance),
-                )
         build_dice_constraint_block(
             instance,
             actions_text,

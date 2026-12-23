@@ -1,0 +1,12 @@
+{
+  "locale_schema_version": 1,
+  "locale": "zh-CN",
+  "target": {
+    "kind": "item",
+    "id": "cloak_of_protection"
+  },
+  "fields": {
+    "name": "防护斗篷",
+    "description": "防护斗篷：AC 与豁免检定获得 +1 加值；需同调。"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "locale_schema_version": 1,
+  "locale": "zh-CN",
+  "target": {
+    "kind": "item",
+    "id": "belt_of_giant_strength_storm"
+  },
+  "fields": {
+    "name": "巨人力量腰带（风暴巨人）",
+    "description": "巨人力量腰带（风暴巨人）：佩戴时力量值变为 29（若原本已不低于 29 则无效）；需同调。"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "locale_schema_version": 1,
+  "locale": "en",
+  "target": {
+    "kind": "item",
+    "id": "potion_of_force_resistance"
+  },
+  "fields": {
+    "name": "Potion of Force Resistance",
+    "description": "Potion of Force Resistance: drink as a Bonus Action to gain Resistance to force damage for 1 hour."
+  }
+}

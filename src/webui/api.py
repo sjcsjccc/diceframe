@@ -5,6 +5,7 @@ from __future__ import annotations
 from src.engine.modules import adventure_runtime_state, economy_state, game_config
 from src.adventures.outcomes import OutcomeError
 from src.adventures.progress import ChoiceRequired, ProgressError
+from src.adventures.road_schedule import road_scenes_for_save
 from src.assistant_agent_limits import DEFAULT_ASSISTANT_AGENT_MAX_TOKENS, DEFAULT_TASK_MAX_TOKENS
 from src.generation_limits import DEFAULT_TEXT_GEN_MAX_TOKENS
 
@@ -40,6 +41,7 @@ from src.webui.services import lorebook_usage
 from src.webui.services import foundry_import as foundry_import_service
 from src.webui.services import tactical_scene_read as tactical_scene_read_service
 from src.webui.services import tactical_scene_ops as tactical_scene_ops_service
+from src.webui.services import tactical_scene_proposal as tactical_scene_proposal_service
 from src.webui.services import map_scene_conversion
 from src.webui.services.ui_actions import UiActionDependencies, dispatch_ui_action
 from src.webui.services import combat_extension as combat_extension_service
@@ -50,8 +52,8 @@ from src.commands import adventure_effects
 from src.commands.scene_transition import SceneTransitionNarrator
 from src.webui.services import ruleset_characters
 from src.webui.services import ruleset_ritual
-from src.webui.services import character_card_import
-from src.webui.services import content_sync
+from src.webui.services import ruleset_scene, ruleset_travel
+from src.webui.services import character_card_import, content_sync
 from src.lorebook.sync import LorebookSyncExporter, LorebookSyncImporter
 from src.webui.services import module_import_adapters
 from src.webui.services._common import _parse_game_key
@@ -72,7 +74,6 @@ from src.webui.errors import error_payload
 CANONICAL_ENTRY_DEFAULTS = lorebooks.CANONICAL_ENTRY_DEFAULTS
 
 logger = logging.getLogger("trpg")
-
 
 def can_modify_character(session_uid: str, target_uid: str, gm_uid: str, owner: bool = False) -> bool:
     """角色卡更新/删除权限：仅本人、该局 GM 或已登录 owner 可改，空身份拒绝。"""
@@ -368,6 +369,7 @@ class WebAPI:
                 llm_configuration_error=self._llm_configuration_error,
                 get_game_instance=self.get_game_instance,
                 avatar_file=lambda asset_id: self.avatar_file(asset_id),
+                save_avatar_upload=self.save_avatar_upload,
                 generated_image_file=lambda asset_id: self.generated_image_file(asset_id),
                 standing_portrait_file=lambda asset_id: self.standing_portrait_file(asset_id),
                 map_background_file=self.map_background_file,
@@ -425,6 +427,7 @@ class WebAPI:
         self._game_query_dependencies = game_domain.game_query_dependencies
         self._tactical_scene_read_dependencies = game_domain.tactical_scene_read_dependencies
         self._tactical_scene_ops_dependencies = game_domain.tactical_scene_ops_dependencies
+        self.encounter_map_dependencies = game_domain.encounter_map_dependencies
         self._foundry_import_dependencies = game_domain.foundry_import_dependencies
         self._character_dependencies = game_domain.character_dependencies
         self._storytelling = game_domain.storytelling
@@ -444,6 +447,9 @@ class WebAPI:
         self._game_master = game_domain.game_master
         self._game_media = game_domain.game_media
         self._kp_questions = game_domain.kp_questions
+        # Bound, not wrapped: pure forwards, same shape as `run_story` below.
+        self.say_at_table = game_domain.table_speech.say
+        self.read_table_speech = game_domain.table_speech.list_speech
         self.scene_context_provider = game_domain.scene_context_provider
         self._ruleset_gameplay_dependencies = game_domain.ruleset_gameplay_dependencies
         self._hosted_combat_scheduler = game_domain.hosted_combat_scheduler
@@ -538,7 +544,6 @@ class WebAPI:
         """Owning modules extend the live action directory without Agent changes."""
         for action in actions:
             self.application_actions.register(action)
-
 
     # ---- 跨域共享辅助 ----
 
@@ -1244,8 +1249,8 @@ class WebAPI:
     def local_tts_status(self) -> dict[str, Any]:
         return self._web_speech.local_tts_status()
 
-    async def install_local_tts(self) -> dict[str, Any]:
-        return await self._web_speech.install_local_tts()
+    async def install_local_tts(self, *, custom_source_url: str = "") -> dict[str, Any]:
+        return await self._web_speech.install_local_tts(custom_source_url=custom_source_url)
 
     def uninstall_local_tts(self) -> dict[str, Any]:
         return self._web_speech.uninstall_local_tts()
@@ -1295,8 +1300,8 @@ class WebAPI:
     def plugin_detail(self, plugin_id: str) -> dict[str, Any]:
         return plugins.plugin_detail(self._plugin_host_dependencies, plugin_id)
 
-    def read_plugin_docs(self, plugin_id: str) -> dict[str, Any]:
-        return plugins.read_plugin_docs(self._plugin_host_dependencies, plugin_id)
+    def read_plugin_docs(self, plugin_id: str, *, locale: str = "") -> dict[str, Any]:
+        return plugins.read_plugin_docs(self._plugin_host_dependencies, plugin_id, locale=locale)
 
     def list_plugin_rulebooks(self, plugin_id: str, *, viewer_is_gm: bool = False) -> dict[str, Any]:
         return plugins.list_plugin_rulebooks(
@@ -1716,6 +1721,15 @@ class WebAPI:
             broadcast=self._write_broadcast(broadcast),
         )
 
+    async def propose_tactical_scene(self, game_key: str, viewer: Viewer, *, hint: str = "") -> dict[str, Any]:
+        service = tactical_scene_proposal_service
+        return await service.propose_tactical_scene(
+            service.TacticalSceneProposalDependencies(
+                get_instance=self.get_game_instance, generate_text=self.generate_text,
+            ),
+            game_key, viewer, hint=hint,
+        )
+
     async def convert_map_background_to_tactical_scene(
         self, game_key: str, viewer: Viewer, *, intent: Any, broadcast: Any = None,
     ) -> dict[str, Any]:
@@ -1928,10 +1942,10 @@ class WebAPI:
 
         await self._reg.save(instance)
 
-    async def generate_game_swipe(self, instance, round_number: int) -> str:
+    async def generate_game_swipe(self, instance, round_number: int, *, guidance: str = "", temp_offset: float = 0.0) -> str:
         """Generate an alternate narration without exposing the command handler."""
 
-        return await self._handler.generate_swipe(instance, round_number)
+        return await self._handler.generate_swipe(instance, round_number, guidance=guidance, temp_offset=temp_offset)
 
     def saved_game_access(self, game_key: str) -> dict[str, Any]:
         return self._game_packages.saved_game_access(game_key)
@@ -1948,8 +1962,10 @@ class WebAPI:
     async def get_bot_bind_token(self, game_key: str, rotate: bool = False) -> dict[str, Any]:
         return await self._bot_access.get_bind_token(game_key, rotate)
 
-    async def verify_bot_bind_game(self, game_key: str, bind_token: str) -> dict[str, Any]:
-        return await self._bot_access.verify_bind_game(game_key, bind_token)
+    async def verify_bot_bind_game(self, game_key: str, bind_token: str, group_id: str = "") -> dict[str, Any]:
+        return await self._bot_access.verify_bind_game(game_key, bind_token, group_id)
+
+    def bot_binding_status(self, game_key: str) -> dict[str, Any]: return self._bot_access.binding_status(game_key, list_plugins=self.list_plugins)
 
     def bot_actor_allowed(self, game_key: str, user_id: str) -> bool:
         return self._bot_access.actor_allowed(game_key, user_id)
@@ -2539,34 +2555,22 @@ class WebAPI:
     # ---- 角色管理 ----
 
     def list_characters(self, game_key: str, *, viewer_is_gm: bool) -> dict[str, Any]:
-        return characters.list_characters(
-            self._character_dependencies, game_key, viewer_is_gm=viewer_is_gm,
-        )
+        return characters.list_characters(self._character_dependencies, game_key, viewer_is_gm=viewer_is_gm)
 
     def character_schema(self, rule_id: str, language: str = "") -> dict[str, Any]:
-        return characters.character_schema(
-            self._character_dependencies, rule_id, language,
-        )
+        return characters.character_schema(self._character_dependencies, rule_id, language)
 
     def get_character(self, game_key: str, user_id: str) -> dict[str, Any] | None:
-        return characters.get_character(
-            self._character_dependencies, game_key, user_id,
-        )
+        return characters.get_character(self._character_dependencies, game_key, user_id)
 
-    async def update_character(
-        self, game_key: str, user_id: str, updates: dict, *, gm_authority: bool = False,
-    ) -> dict[str, Any]:
-        return await characters.update_character(
-            self._character_dependencies, game_key, user_id, updates,
-            gm_authority=gm_authority,
-        )
+    async def update_character(self, game_key: str, user_id: str, updates: dict, *, gm_authority: bool = False) -> dict[str, Any]:
+        return await characters.update_character(self._character_dependencies, game_key, user_id, updates, gm_authority=gm_authority)
 
-    async def update_ruleset_character_profile(
-        self, game_key: str, user_id: str, patch: dict[str, Any],
-    ) -> dict[str, Any]:
-        return await ruleset_characters.update_live_character_profile(
-            self._ruleset_character_dependencies, game_key, user_id, patch,
-        )
+    async def update_ruleset_character_profile(self, game_key: str, user_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        return await ruleset_characters.update_live_character_profile(self._ruleset_character_dependencies, game_key, user_id, patch)
+
+    async def gm_adjust_ruleset_character(self, game_key: str, user_id: str, patch: dict[str, Any], *, gm_authority: bool) -> dict[str, Any]:
+        return await ruleset_characters.gm_adjust_live_character(self._ruleset_character_dependencies, game_key, user_id, patch, gm_authority=gm_authority)
 
     async def adopt_ruleset_character_card(
         self, game_key: str, user_id: str, card_id: str, *, gm_authority: bool,
@@ -3227,6 +3231,32 @@ class WebAPI:
         return await ruleset_rest.resolve_live_party(
             self._live_ruleset_rest_dependencies, game_key, user_id, body,
         )
+
+    @property
+    def _travel_dependencies(self) -> ruleset_travel.TravelDependencies:
+        # Positional on purpose: the service documents each field; restating it here would drift.
+        return ruleset_travel.TravelDependencies(
+            self._map_dependencies, self._load_rule_for_game, self._ruleset_registry, self._reg.save,
+            lambda i: road_scenes_for_save(i, self._adventure_runtime_dependencies.resolve_binding),
+            self._game_domain.after_time_step, self._game_domain.plan_camp_rests)
+
+    async def ruleset_travel_options(self, game_key: str, uid: str, is_gm: bool, *, transport: str = "foot", pace: str = "normal") -> dict[str, Any]:
+        return await ruleset_travel.options_live(self._travel_dependencies, game_key, uid, is_gm, transport=transport, pace=pace)
+
+    async def ruleset_travel_request(self, game_key: str, uid: str, is_gm: bool, body: dict[str, Any]) -> dict[str, Any]:
+        return await ruleset_travel.request_live(self._travel_dependencies, game_key, uid, is_gm, body)
+
+    async def ruleset_travel_decide(self, game_key: str, uid: str, body: dict[str, Any]) -> dict[str, Any]:
+        return await ruleset_travel.decide_live(self._travel_dependencies, game_key, body)
+
+    async def ruleset_travel_resume(self, game_key: str, uid: str, body: dict[str, Any]) -> dict[str, Any]:
+        return await ruleset_travel.resume_live(self._travel_dependencies, game_key, uid, body)
+
+    async def ruleset_scene_revoke(self, game_key: str, uid: str, body: dict[str, Any]) -> dict[str, Any]:
+        return await ruleset_scene.revoke_live(self._travel_dependencies, game_key, uid, body)
+
+    async def ruleset_scene_replace(self, game_key: str, uid: str, body: dict[str, Any]) -> dict[str, Any]:
+        return await ruleset_scene.replace_live(self._travel_dependencies, game_key, uid, body)
 
     async def ruleset_available_actions(
         self, game_key: str, requester_id: str, requester_is_gm: bool = False,

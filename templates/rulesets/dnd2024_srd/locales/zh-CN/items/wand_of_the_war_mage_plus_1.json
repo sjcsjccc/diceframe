@@ -1,0 +1,13 @@
+{
+  "locale_schema_version": 1,
+  "locale": "zh-CN",
+  "target": {
+    "kind": "item",
+    "id": "wand_of_the_war_mage_plus_1"
+  },
+  "fields": {
+    "name": "战法师魔杖 +1",
+    "guided_choice": "玩家：攻击时，手工处理忽略半掩护",
+    "description": "战法师魔杖 +1：需同调，持用时法术攻击检定获得 +1 加值；忽略半掩护需手工处理。"
+  }
+}

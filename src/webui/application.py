@@ -12,6 +12,7 @@ from typing import Any
 from aiohttp import web
 
 from src.plugin_host.package_limits import MAX_PLUGIN_PACKAGE_BYTES
+from src.version import __version__
 from src.web_transport import ServerTransport
 from src.webui.abuse_guard import (
     ABUSE_GUARD_KEY,
@@ -25,6 +26,7 @@ from src.webui.errors import error_code_middleware
 from src.webui.request_language import request_language_middleware
 from src.webui.device_tokens import DEVICE_TOKENS_KEY, DeviceTokenStore
 from src.webui.player_tokens import PLAYER_TOKENS_KEY, PlayerTokenStore
+from src.webui.first_run_setup import FIRST_RUN_SETUP_KEY, FirstRunSetupService
 from src.webui.login_audit import LOGIN_AUDIT_KEY, LoginAuditStore
 from src.webui.pairing import PairingService
 from src.webui.server_identity import SERVER_IDENTITY_KEY, ServerIdentityStore
@@ -47,6 +49,7 @@ from src.webui.routes.embedding_models import register_embedding_models
 from src.webui.routes.generation import register_generation
 from src.webui.routes.honors import HONORS_SERVICE_KEY, register_honors
 from src.webui.routes.hub import register_hub
+from src.webui.routes.importer import register_importer
 from src.webui.routes.launcher import LAUNCHER_DATA_DIR_KEY, register_launcher
 from src.webui.routes.legal import register_legal
 from src.webui.routes.lorebooks import register_lorebooks
@@ -58,6 +61,7 @@ from src.webui.routes.pairing import PAIRING_SERVICE_KEY, register_pairing
 from src.webui.routes.player_tokens import register_player_tokens
 from src.webui.routes.plugins import register_plugins
 from src.webui.routes.rules import register_rules
+from src.webui.routes.ruleset_workbench import register_ruleset_workbench
 from src.webui.routes.tactical_scene import register_tactical_scene
 from src.webui.routes.scene_images import register_scene_images
 from src.webui.routes.security import register_security
@@ -68,7 +72,10 @@ from src.town.service import TOWN_SERVICE_KEY, TownService
 from src.webui.routes.town import register_town
 from src.webui.routes.tunnel import register_tunnel
 from src.webui.routes.updater import register_updater
+from src.webui.routes.ui_bundles import UI_BUNDLE_MANAGER_KEY, UI_BUNDLE_REMOTE_KEY, register_ui_bundles
 from src.webui.routes.ui_actions import register_ui_actions
+from src.webui.services.system import NoReleaseError, fetch_ui_release_with_mirrors, is_newer_version
+from src.webui.services.ui_bundles import MAX_UI_BUNDLE_BYTES, UiBundleManager, UiBundleRemoteUpdater
 from src.webui.routes.worlds import register_worlds
 from src.webui.services.honors import HonorsService
 from src.webui.services.security import SecurityTransportService
@@ -107,7 +114,7 @@ class ApplicationDependencies:
 def create_app(dependencies: ApplicationDependencies) -> web.Application:
     """Construct a complete WebUI application without starting a listener."""
     application = web.Application(
-        client_max_size=MAX_PLUGIN_PACKAGE_BYTES + 1024 * 1024
+        client_max_size=max(MAX_PLUGIN_PACKAGE_BYTES, MAX_UI_BUNDLE_BYTES) + 1024 * 1024
     )
     application.on_startup.append(dependencies.on_startup)
     application.on_cleanup.append(dependencies.on_cleanup)
@@ -148,6 +155,11 @@ def create_app(dependencies: ApplicationDependencies) -> web.Application:
     application[LAUNCHER_DATA_DIR_KEY] = Path(host_data)
     application["web_transport"] = dependencies.transport
     application["config_state"] = dependencies.config_state
+    application[FIRST_RUN_SETUP_KEY] = FirstRunSetupService(
+        config_state=dependencies.config_state,
+        save_config=dependencies.save_config,
+        data_dir=Path(host_data),
+    )
     application["security_transport"] = SecurityTransportService(
         dependencies.config_state,
         dependencies.save_config,
@@ -156,6 +168,21 @@ def create_app(dependencies: ApplicationDependencies) -> web.Application:
     )
     application[HONORS_SERVICE_KEY] = HonorsService(host_data)
     application[TOWN_SERVICE_KEY] = TownService(dependencies.data_dir, dependencies.config_state)
+    ui_bundle_manager = UiBundleManager(
+        Path(host_data),
+        Path(dependencies.static_v2_dir).parent / "static-v3",
+        app_version=__version__,
+    )
+    ui_bundle_manager.reconcile_app_version()
+    application[UI_BUNDLE_MANAGER_KEY] = ui_bundle_manager
+    application[UI_BUNDLE_REMOTE_KEY] = UiBundleRemoteUpdater(
+        ui_bundle_manager,
+        config_state=lambda: dependencies.config_state,
+        fetch_release=fetch_ui_release_with_mirrors,
+        is_newer=is_newer_version,
+        no_release_error_type=NoReleaseError,
+        proxy_url=lambda: str(dependencies.config_state.get("proxy_url") or ""),
+    )
     register_routes(application, dependencies)
     return application
 
@@ -182,6 +209,7 @@ def register_routes(
     register_town(application)
     register_system(application)
     register_updater(application)
+    register_ui_bundles(application)
     register_launcher(application)
     register_ui_actions(application)
     register_speech(application)
@@ -191,8 +219,10 @@ def register_routes(
     register_worlds(application)
     register_lorebooks(application)
     register_rules(application)
+    register_ruleset_workbench(application)
     register_adventures(application)
     register_modules(application)
+    register_importer(application, data_dir=dependencies.data_dir)
     register_character_cards(application)
     register_content(application)
     register_creator(application)

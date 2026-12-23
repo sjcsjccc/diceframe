@@ -1,0 +1,12 @@
+{
+  "locale_schema_version": 1,
+  "locale": "en",
+  "target": {
+    "kind": "item",
+    "id": "ring_of_lightning_resistance"
+  },
+  "fields": {
+    "name": "Ring of Lightning Resistance",
+    "description": "Ring of Lightning Resistance: while worn, grants Resistance to lightning damage."
+  }
+}

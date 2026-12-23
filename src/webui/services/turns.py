@@ -14,12 +14,15 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
+from src.commands.ai_player import StructuredExplorationBridge
+from src.commands.round_llm import invoke_on_reset
 from src.commands.round_processor import (
     CheckModelNotConfigured,
     CheckPreparationError,
     InvalidCheckPlan,
     RoundNotProcessed,
     RoundProcessingFailure,
+    classify_round_failure,
 )
 from src.engine import check_decisions, progression
 from src.engine.modules import (
@@ -80,7 +83,7 @@ _SUBMISSION_BLOCK_MESSAGES = {
 
 
 NarrationDelta = Callable[[str], Awaitable[None]]
-NarrationReset = Callable[[], Awaitable[None]]
+NarrationReset = Callable[..., Awaitable[None]]
 
 
 class RoundProcessingError(RuntimeError):
@@ -107,6 +110,7 @@ class AIPlayerActionFill(Protocol):
     async def __call__(
         self, instance: Any, /, *,
         requires_structured_intent: StructuredIntentRequirement = False,
+        structured_exploration: Any = None,
     ) -> Any: ...
 
 
@@ -147,6 +151,9 @@ class TurnDependencies:
     # Imported or externally bound gameplay modes fail closed instead of
     # entering the tabletop round pipeline by accident.
     gameplay_registry: Any | None = None
+    # AI 探索施法的结构化候选与提交（ruleset_gameplay）。None 表示不启用，行为不变。
+    exploration_intent_options: Callable[[Any, str], Awaitable[list[dict[str, Any]]]] | None = None
+    submit_exploration_intent: Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
 
 
 class TurnResult(TypedDict):
@@ -372,8 +379,27 @@ async def _fill_ai_player_actions(
             not runtime.capabilities.narrative_turns or combat_active
         )
 
+    structured_exploration = None
+    if (
+        dependencies.exploration_intent_options is not None
+        and dependencies.submit_exploration_intent is not None
+    ):
+        options_for = dependencies.exploration_intent_options
+        submit_for = dependencies.submit_exploration_intent
+
+        async def _options(target: Any, uid: str) -> list[dict[str, Any]]:
+            return await options_for(target, uid)
+
+        async def _submit(target: Any, uid: str, intent: dict[str, Any]) -> dict[str, Any]:
+            return await submit_for(game_key, uid, intent)
+
+        structured_exploration = StructuredExplorationBridge(options=_options, submit=_submit)
+
     try:
-        records = await fill(instance, requires_structured_intent=requires_structured_intent)
+        records = await fill(
+            instance, requires_structured_intent=requires_structured_intent,
+            structured_exploration=structured_exploration,
+        )
     except Exception:
         logger.exception("AI 托管席位补行动失败，本轮继续: game=%s", game_key)
         return False
@@ -416,7 +442,11 @@ async def _process_round(
         # 回滚、落盘与重置广播已由处理边界（RoundProcessor.process_round）完成，
         # 覆盖了幸运超时/CLI 等不经过本服务的入口，这里只做结果翻译。
         raise RoundProcessingError(
-            _round_failure_result(instance, rolled_back=exc.rolled_back),
+            _round_failure_result(
+                instance,
+                rolled_back=exc.rolled_back,
+                failure_reason=exc.failure_reason,
+            ),
             rolled_back=exc.rolled_back,
         ) from exc
     except CheckPreparationError as exc:
@@ -451,7 +481,11 @@ async def _process_round(
             dependencies, instance, game_key, on_reset=on_reset,
         )
         raise RoundProcessingError(
-            _round_failure_result(instance, rolled_back=rolled_back),
+            _round_failure_result(
+                instance,
+                rolled_back=rolled_back,
+                failure_reason=classify_round_failure(exc),
+            ),
             rolled_back=rolled_back,
         ) from exc
     if run_changed is not None and run_changed():
@@ -524,22 +558,42 @@ def _round_message(instance: "GameInstance", texts: dict[str, str]) -> str:
     return localized_text(getattr(instance, "language", ""), texts, fallback=texts["zh-CN"])
 
 
-def _round_failure_result(instance: "GameInstance", *, rolled_back: bool) -> TurnResult:
+_ROLLED_BACK_FAILURE_KEYS: dict[str, str] = {
+    "output_truncated": f"{_NS}.failure_output_truncated",
+    "story_format": f"{_NS}.failure_story_format",
+    "quality_gate": f"{_NS}.failure_quality_gate",
+    "llm_timeout": f"{_NS}.failure_llm_timeout",
+    "llm_rate_limit": f"{_NS}.failure_llm_rate_limit",
+    "llm_auth": f"{_NS}.failure_llm_auth",
+    "llm_network": f"{_NS}.failure_llm_network",
+}
+
+
+def _round_failure_result(
+    instance: "GameInstance",
+    *,
+    rolled_back: bool,
+    failure_reason: str = "",
+) -> TurnResult:
     """叙事/判定失败：区分"已回滚可重试"和"提交点之后失败"。
 
     两种情况的客户端动作不同——前者可以改行动重试，后者必须刷新查看结果，
     所以不能共用同一句文案和同一个 error_code。
     """
     if rolled_back:
-        message = _round_message(instance, {
-            "zh-CN": "剧情生成失败，本轮已退回行动阶段，可修改行动后重试",
-            "en": "Narration generation failed. This round was rolled back to the action phase; "
-                  "revise your actions and try again.",
-            "ja": "物語の生成に失敗しました。このターンは行動フェーズに戻りました。"
-                  "行動を修正して再試行してください。",
-            "de": "Die Erzählungsgenerierung ist fehlgeschlagen. Diese Runde wurde in die Aktionsphase "
-                  "zurückgesetzt; überarbeite deine Aktionen und versuche es erneut.",
-        })
+        reason_key = _ROLLED_BACK_FAILURE_KEYS.get(failure_reason)
+        if reason_key:
+            message = t(reason_key, getattr(instance, "language", "") or None)
+        else:
+            message = _round_message(instance, {
+                "zh-CN": "剧情生成失败，本轮已退回行动阶段，可修改行动后重试",
+                "en": "Narration generation failed. This round was rolled back to the action phase; "
+                      "revise your actions and try again.",
+                "ja": "物語の生成に失敗しました。このターンは行動フェーズに戻りました。"
+                      "行動を修正して再試行してください。",
+                "de": "Die Erzählungsgenerierung ist fehlgeschlagen. Diese Runde wurde in die Aktionsphase "
+                      "zurückgesetzt; überarbeite deine Aktionen und versuche es erneut.",
+            })
         error_code = "ROUND_PROCESSING_FAILED"
     else:
         message = _round_message(instance, {
@@ -550,13 +604,16 @@ def _round_failure_result(instance: "GameInstance", *, rolled_back: bool) -> Tur
                   "Seite, um das Ergebnis zu sehen.",
         })
         error_code = "ROUND_POST_COMMIT_FAILED"
-    return _result({
+    payload: dict[str, Any] = {
         "ok": False,
         "error_code": error_code,
         "error": message,
         "phase": "error",
         "rolled_back": rolled_back,
-    }, 502)
+    }
+    if failure_reason:
+        payload["failure_reason"] = failure_reason
+    return _result(payload, 502)
 
 
 def _round_rollback_failed_result(instance: "GameInstance") -> TurnResult:
@@ -647,7 +704,7 @@ async def _rollback_failed_round(
     try:
         rolled_back = bool(await instance.abort_round_processing())
         if rolled_back and on_reset is not None:
-            await on_reset()
+            await invoke_on_reset(on_reset, "rollback")
         await dependencies.save_instance(instance)
     except Exception:
         logger.exception("回滚失败回合状态异常: game=%s", game_key)
@@ -657,13 +714,16 @@ async def _rollback_failed_round(
 def _check_model_result(instance: "GameInstance", exc: CheckPreparationError) -> TurnResult:
     """Translate the failure after the action queue has been restored."""
     if isinstance(exc, InvalidCheckPlan):
+        language = getattr(instance, "language", "") or None
+        details = [str(item)[:240] for item in getattr(exc, "details", ()) if str(item).strip()][:8]
+        message = t(f"{_NS}.invalid_check_plan", language)
+        if details:
+            message = f"{message} {t(f'{_NS}.invalid_check_plan_details', language, details='；'.join(details))}"
         return _result({
             "ok": False,
             "error_code": "ROUND_PROCESSING_FAILED",
-            "error": _round_message(instance, {
-                "zh-CN": "独立检定模型未返回有效检定方案，本轮已退回行动阶段，可以重试。",
-                "en": "The dedicated check model returned an invalid plan. The round was rolled back; try again.",
-            }),
+            "error": message,
+            "error_details": details,
             "advanced": False,
             "rolled_back": True,
             "phase": "error",

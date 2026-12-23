@@ -1,0 +1,12 @@
+{
+  "locale_schema_version": 1,
+  "locale": "en",
+  "target": {
+    "kind": "item",
+    "id": "chain_mail_plus_1"
+  },
+  "fields": {
+    "name": "Chain Mail +1",
+    "description": "Chain Mail +1: magic heavy armor with AC 16 plus a +1 bonus (17 total); requires Strength 13 and imposes Disadvantage on Stealth checks; no attunement required."
+  }
+}

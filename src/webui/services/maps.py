@@ -20,6 +20,8 @@ from src.webui.map_presets import builtin_map_preset
 from src.content_modules.projection import ContentProjectionService
 from src.engine.participant_view import Viewer
 from src.engine import module_hooks
+from src.engine.module_state import ModuleStateError
+from src.engine.modules import tactical_scene
 
 from src.knowledge.visibility import entry_visible_to_viewer
 from src.localization.messages import t
@@ -82,16 +84,7 @@ def get_map_locations(
         visibility_hint = "" if locations else "no_visible_locations"
 
     selection = _saved_background_selection(dependencies, instance)
-    definitions = assets.get("maps", [])
-    if selection["kind"] == "plugin":
-        active_definition = select_plugin_map(definitions, selection.get("map_id", ""))
-    else:
-        world = _world_template(dependencies, str(instance.world_id or ""))
-        active_definition = select_map_definition(
-            str(instance.world_id or ""),
-            definitions,
-            str(world.get("default_map") or ""),
-        )
+    active_definition = active_map_definition(dependencies, instance, assets)
     apply_map_presentation(locations, active_definition, assets)
 
     current_scene = str(module_hooks.narrative_view(instance)["scene"] or "")
@@ -173,12 +166,33 @@ async def update_map_background(
     }
 
 
+def _scene_background_uses_map_asset(instance: Any, asset_id: str) -> bool:
+    try:
+        scenes = tactical_scene.scenes(instance)
+    except ModuleStateError:
+        return False
+    if not isinstance(scenes, dict):
+        return False
+    for scene in scenes.values():
+        if not isinstance(scene, dict):
+            continue
+        background = scene.get("background")
+        if not isinstance(background, dict):
+            continue
+        if (
+            str(background.get("asset_id") or "") == asset_id
+            and str(background.get("source_path") or "").startswith("map-backgrounds/")
+        ):
+            return True
+    return False
+
+
 def map_background_asset(
     dependencies: MapDependencies,
     game_key: str,
     asset_id: str,
 ) -> Path | None:
-    """Resolve only the upload currently selected by this game."""
+    """Resolve this game's selected map upload or a tactical scene backdrop."""
     instance = dependencies.get_instance(
         dependencies.parse_game_key(game_key)
     )
@@ -191,6 +205,8 @@ def map_background_asset(
     except ValueError:
         return None
     if selection.get("kind") not in {"upload", "generated"} or selection.get("asset_id") != asset_id:
+        if _scene_background_uses_map_asset(instance, asset_id):
+            return dependencies.map_background_file(asset_id)
         return None
     if selection.get("kind") == "generated":
         return dependencies.generated_image_file(asset_id)
@@ -328,3 +344,30 @@ def _content_map_assets(
     world_id: str,
 ) -> dict[str, list[dict[str, Any]]]:
     return dependencies.list_map_assets(world_id)
+
+
+def active_map_definition(
+    dependencies: MapDependencies,
+    instance: Any,
+    assets: dict[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any] | None:
+    """The definition this game is currently showing, or ``None``.
+
+    Split out of :func:`get_map_locations` so the travel service selects the
+    same map the panel draws.  Two selectors would eventually disagree -- one
+    picking the saved background map, the other the world default -- and the
+    party would walk a graph nobody can see.
+    """
+
+    if assets is None:
+        assets = _content_map_assets(dependencies, str(instance.world_id or ""))
+    definitions = assets.get("maps", [])
+    selection = _saved_background_selection(dependencies, instance)
+    if selection["kind"] == "plugin":
+        return select_plugin_map(definitions, selection.get("map_id", ""))
+    world = _world_template(dependencies, str(instance.world_id or ""))
+    return select_map_definition(
+        str(instance.world_id or ""),
+        definitions,
+        str(world.get("default_map") or ""),
+    )

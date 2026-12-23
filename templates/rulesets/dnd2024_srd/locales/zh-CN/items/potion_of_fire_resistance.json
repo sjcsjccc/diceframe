@@ -1,0 +1,12 @@
+{
+  "locale_schema_version": 1,
+  "locale": "zh-CN",
+  "target": {
+    "kind": "item",
+    "id": "potion_of_fire_resistance"
+  },
+  "fields": {
+    "name": "火焰抗性药水",
+    "description": "火焰抗性药水：以附赠动作饮用，获得火焰伤害抗性，持续 1 小时。"
+  }
+}

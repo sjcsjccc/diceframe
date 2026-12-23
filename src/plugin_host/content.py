@@ -24,8 +24,8 @@ from .theme_contract import sanitize_theme_copy, sanitize_theme_layout
 from src.localization.messages import t
 
 
-LATEST_THEME_SCHEMA_VERSION = 3
-SUPPORTED_THEME_SCHEMA_VERSIONS = frozenset({2, LATEST_THEME_SCHEMA_VERSION})
+LATEST_THEME_SCHEMA_VERSION = 4
+SUPPORTED_THEME_SCHEMA_VERSIONS = frozenset({2, 3, LATEST_THEME_SCHEMA_VERSION})
 MAX_THEME_STYLES = 8
 MAX_THEME_ASSETS = 64
 THEME_V3_TOKEN_NAME_PATTERN = re.compile(r"^--[a-zA-Z0-9][\w-]*$")
@@ -216,11 +216,19 @@ class PluginContentCatalog:
                     self.logger.warning("Ignoring duplicate plugin theme id: %s (%s)", theme_id, item.path)
                     continue
                 seen_ids.add(theme_id)
+                raw_target_ui = str(data.get("target_ui") or "").strip().lower()
+                if raw_target_ui in {"v2", "v3"}:
+                    target_ui = raw_target_ui
+                elif schema_version >= 4:
+                    target_ui = "v3"
+                else:
+                    target_ui = "v2"
                 theme = {
                     "id": theme_id,
                     "name": str(data.get("name") or item.title or theme_id),
                     "description": str(data.get("description") or item.description or ""),
                     "schema_version": schema_version,
+                    "target_ui": target_ui,
                     "plugin_id": item.plugin_id,
                     "plugin_name": item.plugin_name,
                     "tokens": self._sanitize_theme_tokens(data, schema_version),
@@ -687,26 +695,42 @@ class PluginContentCatalog:
             "assets": list(runtime.prebuilt_ui.get("assets", [])),
         }
 
-    def read_docs(self, runtime: Any) -> dict[str, Any]:
+    def read_docs(self, runtime: Any, *, locale: str = "") -> dict[str, Any]:
         """读取插件 README/说明文档内容（manifest docs 指向的 .md/.pdf 文件）。
 
-        只允许读取插件目录内的文件，拒绝路径越界。
+        只允许读取插件目录内的文件，拒绝路径越界。若调用方传入 locale，
+        在同目录存在对应语言变体（如 README_CN.md <-> README_EN.md）时优先读取。
         """
         docs_rel = str(runtime.manifest.get("docs") or "").strip()
         if not docs_rel:
             return {"ok": False, "error": t("plugin_host.host.docs_not_provided"), "found": False}
-        kind = "pdf" if docs_rel.lower().endswith(".pdf") else "markdown"
+        loc = str(locale or "").strip().lower()
+        selected_rel = docs_rel
+        if loc and docs_rel.lower().endswith(".md"):
+            is_zh = loc.startswith("zh")
+            alt_rel = ""
+            if not is_zh and docs_rel.endswith("_CN.md"):
+                alt_rel = f"{docs_rel[:-6]}_EN.md"
+            elif is_zh and docs_rel.endswith("_EN.md"):
+                alt_rel = f"{docs_rel[:-6]}_CN.md"
+            if alt_rel:
+                try:
+                    read_document(runtime.directory, alt_rel, kind="markdown")
+                    selected_rel = alt_rel
+                except DocumentReadError:
+                    selected_rel = docs_rel
+        kind = "pdf" if selected_rel.lower().endswith(".pdf") else "markdown"
         try:
-            content = read_document(runtime.directory, docs_rel, kind=kind)
+            content = read_document(runtime.directory, selected_rel, kind=kind)
         except DocumentReadError as exc:
             return {"ok": False, "error": str(exc), "found": False}
         if isinstance(content, bytes):
             return {
-                "ok": True, "found": True, "name": docs_rel,
+                "ok": True, "found": True, "name": selected_rel,
                 "kind": kind, "encoding": "base64",
                 "content": base64.b64encode(content).decode("ascii"),
             }
-        return {"ok": True, "found": True, "name": docs_rel, "kind": kind, "content": content}
+        return {"ok": True, "found": True, "name": selected_rel, "kind": kind, "content": content}
 
     def list_rulebooks(self, plugin_id: str, runtime: Any, *, viewer_is_gm: bool = False) -> dict[str, Any]:
         """Project declared rulebook metadata without exposing GM entries."""

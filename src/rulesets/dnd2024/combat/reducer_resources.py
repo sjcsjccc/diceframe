@@ -5,10 +5,19 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
-from src.rulesets.dnd2024.character.attunement import (
-    AttunementError,
-    canonical_item_ref,
+from src.rulesets.dnd2024.character.item_targets import (
+    ItemTargetError,
+    item_definition_id,
+    mint_canonical_instance,
+    remove_destroyed_from_canonical,
+    resolve_item_event_target,
 )
+from src.rulesets.dnd2024.character.pact_weapon import (
+    clear_pact_weapon,
+    record_conjured_pact_weapon,
+    record_pact_weapon_bond,
+)
+from src.rulesets.dnd2024.character.species_rules import SpeciesTraitResolver
 from src.rulesets.dnd2024.features.models import ClassFeatureError
 from src.rulesets.dnd2024.features.resources import (
     feature_usage_count,
@@ -22,6 +31,7 @@ from ..items.charges import (
     spend_charges,
     validate_charges_declaration,
 )
+from .pact_conjure import validate_conjure_event_ref
 from .primitives import FEATURE_STATE_KEYS
 from .primitives import actor_kind as _actor_kind
 from .reducer_common import (
@@ -35,16 +45,23 @@ from .reducer_common import (
 MAX_TEMPORARY_SLOT_LEVEL = 9
 
 _ITEM_EVENT_FIELDS = {
-    "dnd2024.item.consumed": frozenset({"type", "actor_id", "item_ref", "amount"}),
-    "dnd2024.item.activated": frozenset({"type", "actor_id", "item_ref", "target_id", "cost"}),
-    "dnd2024.item.charge_spent": frozenset({"type", "actor_id", "item_ref", "amount"}),
+    "dnd2024.item.consumed": frozenset({
+        "type", "actor_id", "item_ref", "instance_id", "amount",
+    }),
+    "dnd2024.item.activated": frozenset({
+        "type", "actor_id", "item_ref", "instance_id", "target_id", "cost",
+    }),
+    "dnd2024.item.charge_spent": frozenset({
+        "type", "actor_id", "item_ref", "instance_id", "amount",
+    }),
     "dnd2024.item.charge_roll": frozenset({
-        "type", "actor_id", "item_ref", "declared", "roll", "threshold", "waived",
+        "type", "actor_id", "item_ref", "instance_id", "declared", "roll",
+        "threshold", "waived",
     }),
     "dnd2024.item.destroy_check": frozenset({
-        "type", "actor_id", "item_ref", "roll", "threshold", "destroyed",
+        "type", "actor_id", "item_ref", "instance_id", "roll", "threshold", "destroyed",
     }),
-    "dnd2024.item.destroyed": frozenset({"type", "actor_id", "item_ref"}),
+    "dnd2024.item.destroyed": frozenset({"type", "actor_id", "item_ref", "instance_id"}),
 }
 
 
@@ -76,27 +93,12 @@ def _reduce_item_event(
             raise EventBatchError("only player/companion items can be destroyed")
         character = canonical_actor_character(snapshot, kind, raw_id)
         try:
-            destroyed_ref = canonical_item_ref(event["item_ref"])
-        except AttunementError as exc:
+            # 只移除目标实例：同款但身份不同的另一件物品不受影响。
+            remove_destroyed_from_canonical(
+                character, event.get("item_ref"), event.get("instance_id"),
+            )
+        except ItemTargetError as exc:
             raise EventBatchError(str(exc)) from None
-        # 只按 ref 移除：同名但身份不同的另一件物品不受影响。
-        equipment = character.get("equipment")
-        if isinstance(equipment, dict):
-            refs = equipment.get("item_refs")
-            if isinstance(refs, list):
-                equipment["item_refs"] = [
-                    ref for ref in refs if ref != destroyed_ref
-                ]
-            item_state = equipment.get("item_state")
-            if isinstance(item_state, dict):
-                item_state.pop(destroyed_ref, None)
-        attunement = character.get("attunement")
-        if isinstance(attunement, dict):
-            bound = attunement.get("refs")
-            if isinstance(bound, list):
-                attunement["refs"] = [
-                    ref for ref in bound if ref != destroyed_ref
-                ]
         return
     if event_type != "dnd2024.item.charge_spent":
         # 数量扣减由 apply_batch 通过 live backpack 权威接口落账；
@@ -107,18 +109,18 @@ def _reduce_item_event(
         raise EventBatchError("only player/companion items hold charges")
     character = canonical_actor_character(snapshot, kind, raw_id)
     try:
-        item_ref = canonical_item_ref(event["item_ref"])
-    except AttunementError as exc:
-        raise EventBatchError(str(exc)) from None
-    item = ctx.bundle.get("item", item_ref.removeprefix("item:"))
-    try:
+        item_ref, instance_id = resolve_item_event_target(
+            character, event.get("item_ref"), event.get("instance_id"),
+        )
+        item = ctx.bundle.get("item", item_definition_id(item_ref))
         maximum = validate_charges_declaration(item)
-    except ChargesError as exc:
+    except (ItemTargetError, ChargesError) as exc:
         raise EventBatchError(str(exc)) from None
     if maximum is None:
         raise EventBatchError("item has no charges")
+    state_key = instance_id or item_ref
     item_state = (character.get("equipment") or {}).get("item_state")
-    charges = item_state.get(item_ref) if isinstance(item_state, dict) else None
+    charges = item_state.get(state_key) if isinstance(item_state, dict) else None
     entry = charges.get("charges") if isinstance(charges, dict) else None
     current = entry.get("current") if isinstance(entry, dict) else None
     amount = event["amount"]
@@ -136,14 +138,22 @@ def _reduce_enemy_action_used(
     # 直到持有者回合开始时掷回；per_day 动作扣次数，用尽即不可用。
     combat = snapshot["ruleset_state"]["combat"]
     actor_id = str(event["actor_id"])
-    _kind, enemy_id = _actor_kind(actor_id)
-    enemy = combat.get("enemies", {}).get(enemy_id)
-    if not isinstance(enemy, dict):
-        raise EventBatchError("action usage needs an enemy actor")
+    kind, enemy_id = _actor_kind(actor_id)
+    if kind == "summon":
+        # 召唤物的 stat block 动作（如 Multiattack 里的 Breath Weapon）同样
+        # 记账；账挂在 `party.summons` 记录的 `usage` 上，不建敌人条目。
+        party = snapshot["ruleset_state"].get("party") or {}
+        holder = (party.get("summons") or {}).get(enemy_id)
+        if not isinstance(holder, dict):
+            raise EventBatchError("action usage needs a summon record")
+    else:
+        holder = combat.get("enemies", {}).get(enemy_id)
+        if not isinstance(holder, dict):
+            raise EventBatchError("action usage needs an enemy actor")
     action_id = str(event["action_id"])
     limits = event.get("usage_limits")
     limits = limits if isinstance(limits, dict) else {}
-    row = enemy.setdefault("usage", {}).setdefault(
+    row = holder.setdefault("usage", {}).setdefault(
         action_id, {"used": 0, "available": True},
     )
     row["used"] = int(row.get("used", 0) or 0) + 1
@@ -332,7 +342,8 @@ def _reduce_class_resource_restored(
 
 
 def _reduce_class_resource_spent(
-    snapshot: dict[str, Any], event: dict[str, Any], _ctx: ReduceContext,
+    snapshot: dict[str, Any], event: dict[str, Any], _ctx: ReduceContext | None,
+    *, bundle: Any = None,
 ) -> None:
     # 职业资源永远写在既有的 canonical resources.class 结构里，
     # 不新增第二套资源表，也不允许扣成负数。
@@ -340,6 +351,48 @@ def _reduce_class_resource_spent(
     if kind not in {"player", "companion"}:
         raise EventBatchError("only player/companion class resources are canonical")
     character = canonical_actor_character(snapshot, kind, raw_id)
+    resource_id = str(event.get("resource_id") or "")
+    species_state = (character.get("resources") or {}).get("species")
+    resolved_bundle = bundle if bundle is not None else getattr(_ctx, "bundle", None)
+    species_rows = (
+        SpeciesTraitResolver(resolved_bundle).resources(character)
+        if resolved_bundle is not None else []
+    )
+    declared_species = {
+        str(row.get("resource_id") or "")
+        for row in species_rows
+    }
+    if resource_id in declared_species:
+        # 物种池必须已经由创建/升级/休息或协调初始化：缺失时 fail closed，
+        # 绝不落到自由施放/职业资源分支去猜另一套账本。
+        entry = (
+            species_state.get(resource_id)
+            if isinstance(species_state, dict) else None
+        )
+        if not isinstance(entry, dict):
+            raise EventBatchError(
+                f"species resource is not initialized: {resource_id}"
+            )
+        amount = int(event.get("amount", 1) or 1)
+        if amount < 1:
+            raise EventBatchError("spent amount must be positive")
+        current = int(entry.get("current", 0) or 0)
+        if current < amount:
+            raise EventBatchError(f"not enough species resource: {resource_id}")
+        entry["current"] = current - amount
+        return
+    if isinstance(species_state, dict) and resource_id in species_state:
+        entry = species_state.get(resource_id)
+        if not isinstance(entry, dict):
+            raise EventBatchError(f"species resource is not initialized: {resource_id}")
+        amount = int(event.get("amount", 1) or 1)
+        if amount < 1:
+            raise EventBatchError("spent amount must be positive")
+        current = int(entry.get("current", 0) or 0)
+        if current < amount:
+            raise EventBatchError(f"not enough species resource: {resource_id}")
+        entry["current"] = current - amount
+        return
     try:
         apply_free_cast_cost(character, event)
     except ValueError as exc:
@@ -451,6 +504,48 @@ def _reduce_spell_slot_spent(
         combat["economy"]["slot_spell_cast"] = True
 
 
+def _reduce_hit_die_spent(
+    snapshot: dict[str, Any], event: dict[str, Any], _ctx: ReduceContext,
+) -> None:
+    """Spend one Hit Point Die (S0-HT1; e.g. Lifedrinker's hit-trigger heal).
+
+    Canonical, not a combat-local counter: Hit Dice outlive the encounter and
+    are restored by rests.  The event carries the before/after counts so the
+    ledger itself refuses a replay or a forged jump.
+    """
+
+    kind, raw_id = _actor_kind(str(event["actor_id"]))
+    if kind not in {"player", "companion"}:
+        raise EventBatchError("only player/companion hit dice are canonical")
+    character = canonical_actor_character(snapshot, kind, raw_id)
+    resources = character.setdefault("resources", {})
+    hit_dice = resources.get("hit_dice")
+    if not isinstance(hit_dice, dict):
+        raise EventBatchError("hit dice are not initialized")
+    die = str(event.get("die") or "")
+    sides = int(die[1:]) if die.startswith("d") and die[1:].isdigit() else 0
+    if sides <= 0:
+        raise EventBatchError("hit die is invalid")
+    current = int(hit_dice.get(die, 0) or 0)
+    before = event.get("before_count")
+    if (
+        current < 1
+        or isinstance(before, bool) or not isinstance(before, int)
+        or before != current
+    ):
+        raise EventBatchError("hit die is already spent")
+    after = event.get("after_count")
+    if (
+        isinstance(after, bool) or not isinstance(after, int)
+        or after != current - 1
+    ):
+        raise EventBatchError("hit die spend must decrement by one")
+    roll = event.get("roll")
+    if isinstance(roll, bool) or not isinstance(roll, int) or not 1 <= roll <= sides:
+        raise EventBatchError("hit die roll is out of range")
+    hit_dice[die] = after
+
+
 def _reduce_font_slot_spent(
     snapshot: dict[str, Any], event: dict[str, Any], _ctx: ReduceContext,
 ) -> None:
@@ -525,7 +620,111 @@ def _reduce_free_cast_spent(
         raise EventBatchError(str(exc)) from exc
 
 
+def _reduce_hit_die_spent(
+    snapshot: dict[str, Any], event: dict[str, Any], _ctx: ReduceContext,
+) -> None:
+    """Spend one canonical Hit Point Die in combat (S0-F34d hit-choice heal).
+
+    The count check makes a replay or a forged event fail closed: the batch's
+    ``before_count`` must be the live count, and one event spends exactly one
+    die.  Anything else raises and ``apply_batch`` rolls the whole batch back.
+    """
+
+    kind, raw_id = _actor_kind(str(event["actor_id"]))
+    if kind not in {"player", "companion"}:
+        raise EventBatchError("only player/companion Hit Point Dice are canonical")
+    resources = canonical_actor_character(snapshot, kind, raw_id)["resources"]
+    hit_dice = resources.get("hit_dice")
+    if not isinstance(hit_dice, dict):
+        raise EventBatchError("character hit dice are missing")
+    die = str(event.get("die") or "")
+    if die not in hit_dice:
+        raise EventBatchError(f"character has no {die} Hit Point Die")
+    current = int(hit_dice[die] or 0)
+    before = event.get("before_count")
+    after = event.get("after_count")
+    if isinstance(before, bool) or not isinstance(before, int) or before != current:
+        raise EventBatchError("Hit Point Die count does not match the spend")
+    if isinstance(after, bool) or not isinstance(after, int) or after != before - 1 or after < 0:
+        raise EventBatchError("a Hit Point Die spend must consume exactly one die")
+    roll = event.get("roll")
+    sides = int(die[1:]) if die[:1] == "d" and die[1:].isdigit() else 0
+    if (
+        isinstance(roll, bool)
+        or not isinstance(roll, int)
+        or sides <= 0
+        or not 1 <= roll <= sides
+    ):
+        raise EventBatchError("Hit Point Die roll is invalid")
+    hit_dice[die] = after
+
+
+def _reduce_pact_weapon_bound(
+    snapshot: dict[str, Any], event: dict[str, Any], _ctx: ReduceContext,
+) -> None:
+    """Write the bond onto the canonical character.
+
+    Canonical, not the live sheet: the bond outlives a rest and a level up, and
+    the combat reducer is already writing canonical actors.  The ref is checked
+    here as well as at intent time because a replayed ledger is a second way in.
+    """
+
+    kind, raw_id = _actor_kind(str(event["actor_id"]))
+    if kind != "player":
+        raise EventBatchError("only a player can bond a pact weapon")
+    try:
+        ref, instance_id = resolve_item_event_target(
+            canonical_actor_character(snapshot, kind, raw_id),
+            event.get("item_ref"), event.get("instance_id"),
+        )
+    except ItemTargetError as exc:
+        raise EventBatchError(str(exc)) from None
+    if not ref.startswith("item:"):
+        raise EventBatchError("a pact weapon bond needs a canonical item ref")
+    record_pact_weapon_bond(
+        canonical_actor_character(snapshot, kind, raw_id), instance_id, ref,
+    )
+
+
+def _reduce_pact_weapon_conjured(
+    snapshot: dict[str, Any], event: dict[str, Any], ctx: ReduceContext,
+) -> None:
+    """Mint the conjured weapon's identity and record its bond (S0-F34e).
+
+    The ref is re-checked against the bundle's weapon table because a replayed
+    ledger is a second way in; the instance id comes from the canonical counter
+    so replaying the same persisted state produces the same id.
+    """
+
+    kind, raw_id = _actor_kind(str(event["actor_id"]))
+    if kind != "player":
+        raise EventBatchError("only a player can conjure a pact weapon")
+    ref, error = validate_conjure_event_ref(ctx.bundle, event.get("item_ref"))
+    if error:
+        raise EventBatchError(error)
+    character = canonical_actor_character(snapshot, kind, raw_id)
+    try:
+        instance_id = mint_canonical_instance(character)
+    except ItemTargetError as exc:
+        raise EventBatchError(str(exc)) from None
+    record_conjured_pact_weapon(character, instance_id, ref)
+
+
+def _reduce_pact_weapon_ended(
+    snapshot: dict[str, Any], event: dict[str, Any], _ctx: ReduceContext,
+) -> None:
+    """Drop the bond.  Idempotent: an audit event for an already-clear bond is a no-op."""
+
+    kind, raw_id = _actor_kind(str(event["actor_id"]))
+    if kind not in {"player", "companion"}:
+        return
+    clear_pact_weapon(canonical_actor_character(snapshot, kind, raw_id))
+
+
 RESOURCE_HANDLERS: dict[str, EventHandler] = {
+    "dnd2024.pact_weapon.bound": _reduce_pact_weapon_bound,
+    "dnd2024.pact_weapon.conjured": _reduce_pact_weapon_conjured,
+    "dnd2024.pact_weapon.ended": _reduce_pact_weapon_ended,
     "dnd2024.heroic_inspiration.changed": _reduce_heroic_inspiration_changed,
     **{event_type: _reduce_item_event for event_type in _ITEM_EVENT_FIELDS},
     "dnd2024.action.used": _reduce_enemy_action_used,
@@ -541,9 +740,11 @@ RESOURCE_HANDLERS: dict[str, EventHandler] = {
     "dnd2024.bardic.consumed": _reduce_bardic_consumed,
     "dnd2024.class_resource.refunded": _reduce_class_resource_refunded,
     "dnd2024.class_resource.refilled": _reduce_class_resource_refilled,
+    "dnd2024.hit_die.spent": _reduce_hit_die_spent,
     "dnd2024.spell.slot_spent": _reduce_spell_slot_spent,
     "dnd2024.spell.font_slot_spent": _reduce_font_slot_spent,
     "dnd2024.spell.font_slot_created": _reduce_font_slot_created,
     "dnd2024.feat_spell.free_cast_spent": _reduce_feat_spell_free_cast_spent,
     "dnd2024.free_cast.spent": _reduce_free_cast_spent,
+    "dnd2024.hit_die.spent": _reduce_hit_die_spent,
 }

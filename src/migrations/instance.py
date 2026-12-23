@@ -458,6 +458,8 @@ def _migrate_v21_to_v22(payload: dict[str, Any]) -> dict[str, Any]:
             "private_log": private_log if isinstance(private_log, dict) else {},
             "table_talk": table_talk if isinstance(table_talk, list) else [],
             "appeal_counts": {},
+            "utterances": [],
+            "next_seq": 1,
         }
     payload["modules"] = modules
     payload["instance_schema_version"] = 22
@@ -860,6 +862,8 @@ def _migrate_v37_to_v38(payload: dict[str, Any]) -> dict[str, Any]:
             "max_players": 6,
             "player_access_open": True,
             "bot_bind_token": "",
+            "bot_bound_group_id": "",
+            "bot_bound_at": "",
             "room_password_hash": "",
             "room_tokens": [],
             "seat_credentials": {},

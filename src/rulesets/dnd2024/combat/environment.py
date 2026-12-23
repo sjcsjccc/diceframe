@@ -11,13 +11,25 @@ from src.rulesets.dnd2024.features.resources import long_effect_active
 
 from .check_modes import condition_flags
 from .cover import cover_row
+from .spatial import (
+    SpatialError,
+    door_overrides,
+    first_blocking_wall,
+    is_grid,
+    position_of,
+)
 from .obscurement import (
+    GRID_PROJECTION,
     best_obscurement,
+    cell_obscurement,
     effective_level,
     obscurement_row,
     zone_contains,
+    zone_is_darkness,
+    zone_projection,
 )
 from .primitives import SMITE_OF_PROTECTION_CONDITION, world_minutes
+from .zone_walls import combat_zone_walls
 
 if TYPE_CHECKING:
     from src.rulesets.dnd2024.combat.catalog import Dnd2024CombatCatalog
@@ -53,29 +65,75 @@ def zone_cover_level(
     return level
 
 
+def _grid_seat(
+    combat: Mapping[str, Any], actor_id: str,
+) -> tuple[tuple[int, int], Mapping[str, Any] | None] | None:
+    """The actor's cell and footprint on a grid board, or ``None`` off it.
+
+    Theater combat has no cells, and a grid combat queried before placement
+    has no seat yet.  Neither is an error -- ``query_obscurement_row`` is
+    asked about creatures the map has never heard of.
+    """
+
+    board = combat.get("board")
+    if not actor_id or not isinstance(board, Mapping) or not is_grid(combat):
+        return None
+    try:
+        position = position_of(combat, actor_id)
+    except SpatialError:
+        return None
+    cell = (int(position.get("x") or 0), int(position.get("y") or 0))
+    footprint = position.get("footprint")
+    return cell, footprint if isinstance(footprint, Mapping) else None
+
+
 def query_obscurement_row(
     combat: Mapping[str, Any], actor_id: str,
 ) -> dict[str, Any]:
     """Pure obscurement query: level, its two effects, and where it came from."""
 
     levels: list[str] = []
+    non_dark: list[str] = []
     sources: list[str] = []
     declared = (combat.get("obscurement") or {}).get(str(actor_id))
     if isinstance(declared, dict):
         level = str(declared.get("level") or "none")
         if level != "none":
             levels.append(level)
+            # A declaration cannot prove it is Darkness; fail closed.
+            non_dark.append(level)
             sources.append(str(declared.get("source") or "gm"))
+    seat = _grid_seat(combat, str(actor_id))
     for zone_id, zone in sorted((combat.get("zones") or {}).items()):
         if not isinstance(zone, dict):
             continue
+        # A grid combat's own zones are answered by ``cell_obscurement`` below,
+        # together with lamps and the map marks; asking them twice would list
+        # the same source twice.  Zones on the other projection still answer
+        # through the one-dimensional position the theater rules use.
+        if seat is not None and zone_projection(zone) == GRID_PROJECTION:
+            continue
         if not zone_contains(combat, zone, str(actor_id)):
             continue
-        levels.append(str(zone.get("level") or "none"))
+        level = str(zone.get("level") or "none")
+        levels.append(level)
+        if not zone_is_darkness(zone):
+            non_dark.append(level)
         sources.append(f"zone:{zone_id}")
+    # Light, zones and the map's marks share one per-cell answer; the exit
+    # takes the worst of that and whatever a declaration already said.
+    if seat is not None:
+        cell = cell_obscurement(combat, seat[0], footprint=seat[1])
+        if cell.level != "none" or cell.sources:
+            levels.append(cell.level)
+            non_dark.append(cell.non_dark_level)
+            sources.extend(cell.sources)
     if not levels:
-        return obscurement_row("none")
-    return obscurement_row(best_obscurement(levels), sources)
+        return {**obscurement_row("none"), "non_dark_level": "none"}
+    return {
+        **obscurement_row(best_obscurement(levels), sources),
+        "non_dark_level": best_obscurement(non_dark),
+    }
 
 
 def query_effective_obscurement(
@@ -100,8 +158,12 @@ def query_effective_obscurement(
         magical=magical,
         senses=observer_senses,
         distance_ft=distance_ft,
+        non_dark_level=str(row["non_dark_level"]),
     )
-    resolved = obscurement_row(level, row["sources"])
+    resolved = {
+        **obscurement_row(level, row["sources"]),
+        "non_dark_level": row["non_dark_level"],
+    }
     resolved["bypass"] = bypass
     return resolved
 
@@ -229,6 +291,51 @@ def query_saving_throw_aura_bonus(
     return {"bonus": best.pop("bonus"), "sources": [best]}
 
 
+def wall_cover_row(
+    combat: Mapping[str, Any], observer_id: str, target_id: str,
+) -> dict[str, Any] | None:
+    """Total cover, when a sight-blocking wall breaks the line between two actors.
+
+    Cover is a relation, not a property: the same crate protects a goblin from
+    the archer and not from the rogue that walked around it.  A wall is the one
+    cover source the map itself can settle, so answering it needs both ends of
+    the line -- which is why this takes an observer, and why every consumer
+    that could name one does.
+
+    Only ``total`` can come out of a flat map.  Half and three-quarters are
+    "how much of the body the obstacle hides", which a line either crosses or
+    does not, so the geometry is only ever asked the question it can answer.
+    Total is also the top of the ladder, so there is nothing above it to
+    compare against: no merging with the declared or aura sources is needed.
+
+    ``None`` means "no wall decides this", and the caller keeps asking.
+    A grid actor with no position raises instead: that is a broken board, and
+    answering "no cover" for it would be the same fail-open this slice exists
+    to close.
+    """
+
+    if not observer_id or not target_id:
+        return None
+    if not is_grid(combat):
+        # Theater combat has no geometry to stand behind.
+        return None
+    board = combat.get("board")
+    if not isinstance(board, Mapping):
+        return None
+    wall = first_blocking_wall(
+        board,
+        position_of(combat, observer_id),
+        position_of(combat, target_id),
+        channel="sight",
+        doors=door_overrides(combat),
+        extra_walls=combat_zone_walls(combat),
+    )
+    if wall is None:
+        return None
+    wall_id = str(wall.get("id") or "")
+    return cover_row("total", [f"wall:{wall_id}" if wall_id else "wall:segment"])
+
+
 def query_cover_record(
     combat: dict[str, Any],
     target: Mapping[str, Any],
@@ -242,6 +349,10 @@ def query_cover_record(
     Precedence: declared cover > zone cover > Smite of Protection aura > none.
     Takes pre-built aura snapshots instead of querying actor views, so no
     ``cover -> actor_view -> cover`` recursion cycle can occur.
+
+    Walls are not here on purpose: this query has no observer, and cover from a
+    wall is a relation between two creatures.  It is settled one level up, in
+    ``CombatEnvironmentMixin._cover_record``, which knows who is looking.
     """
 
     target_id = str(target.get("actor_id") or "")
@@ -421,11 +532,30 @@ class CombatEnvironmentMixin:
 
     def _cover_record(
         self, instance: Any, combat: dict[str, Any], target: dict[str, Any],
+        *, observer_id: str = "",
     ) -> dict[str, Any]:
-        """The best cover this creature has right now: declared, zone, or aura."""
+        """The best cover this creature has right now.
+
+        ``observer_id`` is who is looking.  Cover is directional, so a caller
+        that knows who is attacking passes it and hears about walls; a caller
+        that does not (``cover_level``, the Hide precondition) keeps the
+        declared/zone/aura answers it has always had.
+
+        Precedence: wall geometry > declared cover > zone cover > Smite of
+        Protection aura > none.  A wall outranks a declaration on purpose: the
+        declaration branch below says no *derived* source may quietly overrule
+        the table, and a wall is not derived, it is the map.  A GM who wants a
+        wall-hidden target to be attackable opens the door or moves the wall --
+        declaring half cover is not a way to shoot through stone.
+        """
 
         target_id = str(target.get("actor_id") or "")
         side = str(target.get("side") or "")
+        wall = wall_cover_row(combat, observer_id, target_id)
+        if wall is not None:
+            # Total is the top of the ladder: nothing below it can improve the
+            # answer, so the auras are not even projected.
+            return wall
         declared = (combat.get("cover") or {}).get(target_id)
         needs_auras = (
             not isinstance(declared, dict)
@@ -445,13 +575,14 @@ class CombatEnvironmentMixin:
     def _cover_save_bonus(
         self, instance: Any, combat: dict[str, Any], target: dict[str, Any],
         ability: str, *, axis: tuple[str, str] = ("horizontal", ""),
+        observer_id: str = "",
     ) -> dict[str, Any]:
         """Cover's contribution to one saving throw, which is Dex-only."""
 
         if str(ability or "") != "dex" or axis[0] == "ignored":
             return {"bonus": 0, "sources": [], "level": "none"}
         return query_cover_save_bonus(
-            self._cover_record(instance, combat, target),
+            self._cover_record(instance, combat, target, observer_id=observer_id),
             ability,
             axis=axis,
         )

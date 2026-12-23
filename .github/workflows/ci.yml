@@ -51,6 +51,9 @@ jobs:
       - name: Lint with ruff
         run: python -m ruff check src/
 
+      - name: Audit frontend-v3 API route contracts
+        run: python scripts/audit_v3_api_contracts.py
+
       - name: Type check with mypy
         # 按 pyproject [tool.mypy].files 限定范围（当前 5 个已通过文件），
         # 不加路径参数。全量 src/ 有历史类型债，用 files 白名单渐进扩展。
@@ -252,6 +255,40 @@ jobs:
         run: npm run test
 
       - name: Build frontend
+        run: npm run build
+
+  frontend-v3:
+    name: Frontend V3 checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        working-directory: frontend-v3
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend-v3/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Run V3 full gate (typecheck, lint, test, locales, audit:ui)
+        run: npm run check
+
+      - name: Build frontend-v3
         run: npm run build
 
   browser-smoke:

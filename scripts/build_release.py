@@ -25,9 +25,10 @@ if str(ROOT) not in sys.path:
 from src.template_catalog import is_user_template_file
 
 try:
-    from . import build_assistant_knowledge
+    from . import build_assistant_knowledge, build_ui_bundle
 except ImportError:  # Direct execution: python scripts/build_release.py
     import build_assistant_knowledge
+    import build_ui_bundle
 
 DIST_DIR = ROOT / "dist"
 BUILD_ROOT = DIST_DIR / "_release_build"
@@ -62,8 +63,15 @@ ROOT_DIRS = [
     "prompts",
     "scripts",
     "src",
+    "static-shared",
     "templates",
 ]
+
+#: Runtime subset of tools/ needed by the in-product adventure importer.
+RUNTIME_IMPORTER_SCRIPTS = (
+    "scripts/package_plugin.py",
+    "scripts/validate_content_module.py",
+)
 
 FRONTEND_FILES = [
     ".npmrc",
@@ -77,7 +85,19 @@ FRONTEND_FILES = [
 ]
 
 FRONTEND_DIRS = [
-    "public",
+    "src",
+]
+
+FRONTEND_V3_FILES = [
+    "index.html",
+    "package-lock.json",
+    "package.json",
+    "tsconfig.json",
+    "vite.config.ts",
+    "vitest.config.ts",
+]
+
+FRONTEND_V3_DIRS = [
     "src",
 ]
 
@@ -255,6 +275,7 @@ def prepare_package_tree(package_dir: Path, *, include_cloudflared: bool = False
         copy_file(ROOT / rel, package_dir / rel)
     for rel in ROOT_DIRS:
         copy_tree(ROOT / rel, package_dir / rel)
+    copy_tree(ROOT / "tools" / "df_import", package_dir / "tools" / "df_import")
 
     frontend_dir = package_dir / "frontend-v2"
     frontend_dir.mkdir(parents=True, exist_ok=True)
@@ -262,6 +283,13 @@ def prepare_package_tree(package_dir: Path, *, include_cloudflared: bool = False
         copy_file(ROOT / "frontend-v2" / rel, frontend_dir / rel)
     for rel in FRONTEND_DIRS:
         copy_tree(ROOT / "frontend-v2" / rel, frontend_dir / rel)
+
+    frontend_v3_dir = package_dir / "frontend-v3"
+    frontend_v3_dir.mkdir(parents=True, exist_ok=True)
+    for rel in FRONTEND_V3_FILES:
+        copy_file(ROOT / "frontend-v3" / rel, frontend_v3_dir / rel)
+    for rel in FRONTEND_V3_DIRS:
+        copy_tree(ROOT / "frontend-v3" / rel, frontend_v3_dir / rel)
 
     build_assistant_knowledge.build(package_dir / "src" / "webui" / "assistant_knowledge_index.json")
 
@@ -276,14 +304,23 @@ def prepare_runtime_app_tree(app_dir: Path) -> None:
         shutil.rmtree(app_dir)
     app_dir.mkdir(parents=True)
     copy_file(ROOT / "web_server.py", app_dir / "web_server.py")
-    for rel in ("legal", "plugins", "prompts", "src", "templates"):
+    for rel in ("legal", "plugins", "prompts", "src", "static-shared", "templates"):
         copy_tree(ROOT / rel, app_dir / rel)
+    for rel in RUNTIME_IMPORTER_SCRIPTS:
+        copy_file(ROOT / rel, app_dir / rel)
+    copy_tree(ROOT / "tools" / "df_import", app_dir / "tools" / "df_import")
     frontend_dir = app_dir / "frontend-v2"
     frontend_dir.mkdir(parents=True, exist_ok=True)
     for rel in FRONTEND_FILES:
         copy_file(ROOT / "frontend-v2" / rel, frontend_dir / rel)
     for rel in FRONTEND_DIRS:
         copy_tree(ROOT / "frontend-v2" / rel, frontend_dir / rel)
+    frontend_v3_dir = app_dir / "frontend-v3"
+    frontend_v3_dir.mkdir(parents=True, exist_ok=True)
+    for rel in FRONTEND_V3_FILES:
+        copy_file(ROOT / "frontend-v3" / rel, frontend_v3_dir / rel)
+    for rel in FRONTEND_V3_DIRS:
+        copy_tree(ROOT / "frontend-v3" / rel, frontend_v3_dir / rel)
     build_assistant_knowledge.build(
         app_dir / "src" / "webui" / "assistant_knowledge_index.json"
     )
@@ -291,14 +328,24 @@ def prepare_runtime_app_tree(app_dir: Path) -> None:
 
 def build_frontend(package_dir: Path) -> None:
     frontend_dir = package_dir / "frontend-v2"
+    frontend_v3_dir = package_dir / "frontend-v3"
     npm = shutil.which("npm.cmd") or shutil.which("npm")
     if not npm:
         raise RuntimeError("npm not found. Install Node.js 20.19+ or 22.12+ before building a release.")
+    # Build frozen V2 snapshot (/legacy/ fallback + shared public assets)
     run([npm, "ci"], frontend_dir)
     run([npm, "run", "build"], frontend_dir)
     shutil.rmtree(frontend_dir / "node_modules", ignore_errors=True)
     for tsbuild in frontend_dir.glob("*.tsbuildinfo"):
         tsbuild.unlink(missing_ok=True)
+    # Build primary default V3 UI (served at / and hot-updatable via ADR-0018)
+    if (frontend_v3_dir / "package.json").is_file():
+        run([npm, "ci", "--legacy-peer-deps"], frontend_v3_dir)
+        run([npm, "run", "build"], frontend_v3_dir)
+        shutil.rmtree(frontend_v3_dir / "node_modules", ignore_errors=True)
+        for tsbuild in frontend_v3_dir.glob("*.tsbuildinfo"):
+            tsbuild.unlink(missing_ok=True)
+        build_ui_bundle.write_builtin_manifest(package_dir / "static-v3")
 
 
 def make_zip(package_dir: Path, output_zip: Path) -> None:
@@ -334,29 +381,39 @@ def validate_zip(output_zip: Path) -> None:
         raise RuntimeError("Release zip is missing static-v2/index.html")
     if not any("/static-v2/assets/" in name and name.endswith(".js") for name in names):
         raise RuntimeError("Release zip is missing built frontend assets")
+    if not any(name.endswith("/static-v3/index.html") for name in names):
+        raise RuntimeError("Release zip is missing static-v3/index.html")
+    if not any(name.endswith("/static-v3/ui-manifest.json") for name in names):
+        raise RuntimeError("Release zip is missing static-v3/ui-manifest.json")
+    if not any("/static-v3/assets/" in name and name.endswith(".js") for name in names):
+        raise RuntimeError("Release zip is missing built frontend-v3 assets")
+    if not any(name.endswith("/static-shared/favicon.svg") for name in names):
+        raise RuntimeError("Release zip is missing static-shared/favicon.svg")
     for relative in REQUIRED_RUNTIME_SOURCE_FILES:
         if not any(name.endswith("/" + relative) for name in names):
             raise RuntimeError(f"Release zip is missing {relative}")
-    validate_avatar_payload(infos, require_source=True)
-    validate_background_payload(infos, require_source=True)
+    validate_avatar_payload(infos, require_source=False)
+    validate_background_payload(infos, require_source=False)
 
 
 def validate_avatar_payload(infos: list[zipfile.ZipInfo], *, require_source: bool) -> None:
+    _ = require_source
     normalized = [(info, info.filename.replace("\\", "/")) for info in infos]
-    built = [info for info, name in normalized if "/static-v2/avatars/v3/" in name and name.endswith(".jpg")]
-    source = [info for info, name in normalized if "/frontend-v2/public/avatars/v3/" in name and name.endswith(".jpg")]
+    shared = [info for info, name in normalized if "/static-shared/avatars/v3/" in name and name.endswith(".jpg")]
+    duplicated = [
+        name for _, name in normalized
+        if ("/static-v2/avatars/" in name or "/static-v3/avatars/" in name)
+    ]
     legacy_png = [name for _, name in normalized if "/avatars/" in name and name.lower().endswith(".png")]
     if legacy_png:
         raise RuntimeError("Release zip contains legacy PNG portrait atlases")
-    if len(built) != EXPECTED_BUILTIN_AVATAR_ATLASES:
+    if duplicated:
+        raise RuntimeError("Release zip duplicates shared avatars inside static-v2/static-v3")
+    if len(shared) != EXPECTED_BUILTIN_AVATAR_ATLASES:
         raise RuntimeError(
-            f"Release zip must contain {EXPECTED_BUILTIN_AVATAR_ATLASES} built v3 portrait images, got {len(built)}"
+            f"Release zip must contain {EXPECTED_BUILTIN_AVATAR_ATLASES} shared v3 portrait images, got {len(shared)}"
         )
-    if require_source and len(source) != EXPECTED_BUILTIN_AVATAR_ATLASES:
-        raise RuntimeError(
-            f"Source release must contain {EXPECTED_BUILTIN_AVATAR_ATLASES} source v3 portrait images, got {len(source)}"
-        )
-    compressed_size = sum(info.compress_size for info in built + source)
+    compressed_size = sum(info.compress_size for info in shared)
     if compressed_size > MAX_BUILTIN_AVATAR_COMPRESSED_BYTES:
         raise RuntimeError(
             f"Built-in portrait payload is too large: {compressed_size} bytes; optimize assets before publishing"
@@ -364,28 +421,20 @@ def validate_avatar_payload(infos: list[zipfile.ZipInfo], *, require_source: boo
 
 
 def validate_background_payload(infos: list[zipfile.ZipInfo], *, require_source: bool) -> None:
+    _ = require_source
     normalized = [info.filename.replace("\\", "/") for info in infos]
-    built = {
+    shared = {
         name.rsplit("/", 1)[-1]
         for name in normalized
-        if "/static-v2/ui/" in name
+        if "/static-shared/ui/" in name
     }
-    missing_built = BUILTIN_BACKGROUND_FILES - built
-    if missing_built:
+    missing_shared = BUILTIN_BACKGROUND_FILES - shared
+    if missing_shared:
         raise RuntimeError(
-            "Release zip is missing built-in UI backgrounds: " + ", ".join(sorted(missing_built))
+            "Release zip is missing built-in UI backgrounds: " + ", ".join(sorted(missing_shared))
         )
-    if require_source:
-        source = {
-            name.rsplit("/", 1)[-1]
-            for name in normalized
-            if "/frontend-v2/public/ui/" in name
-        }
-        missing_source = BUILTIN_BACKGROUND_FILES - source
-        if missing_source:
-            raise RuntimeError(
-                "Source release is missing built-in UI backgrounds: " + ", ".join(sorted(missing_source))
-            )
+    if any("/static-v2/town-assets/" in name or "/static-v3/town-assets/" in name for name in normalized):
+        raise RuntimeError("Release zip duplicates shared town-assets inside static-v2/static-v3")
 
 
 def parse_args() -> argparse.Namespace:

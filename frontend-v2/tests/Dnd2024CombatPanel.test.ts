@@ -6,7 +6,7 @@ import { ApiError } from '../src/api/client'
 import { i18n } from '../src/i18n'
 
 const mocks = vi.hoisted(() => ({
-  fetch: vi.fn(), submit: vi.fn(), decide: vi.fn(), plan: vi.fn(), api: vi.fn(),
+  fetch: vi.fn(), submit: vi.fn(), preview: vi.fn(), decide: vi.fn(), plan: vi.fn(), api: vi.fn(),
   locale: 'en',
 }))
 
@@ -19,6 +19,7 @@ vi.mock('../src/api/client', async importOriginal => ({
 vi.mock('../src/features/rulesets/dnd2024/api', () => ({
   fetchRulesetAvailableActions: mocks.fetch,
   submitRulesetIntent: mocks.submit,
+  previewRulesetCast: mocks.preview,
   resolveRulesetDecision: mocks.decide,
   planRulesetTemporaryEncounter: mocks.plan,
 }))
@@ -98,10 +99,14 @@ function itemResponse() {
       { item_ref: 'item:potion_of_healing', name: 'Potion of Healing', cost: 'action', target: 'self' },
       { item_ref: 'item:wand_of_healing', name: 'Wand of Healing', cost: 'bonus_action', target: 'ally' },
     ],
+    // ``side`` 是服务端每行都发的字段（``combat/view.py::_all_targets``）：
+    // 面板用它把 ``creature`` 物品的候选表收窄回队友，"ally 物品不提供敌人"。
     targets: [{
-      actor_id: 'player:gm', kind: 'player', name: 'Guardian', hp: 8, max_hp: 12, position: 0,
+      actor_id: 'player:gm', kind: 'player', side: 'party', name: 'Guardian',
+      hp: 8, max_hp: 12, position: 0,
     }, {
-      actor_id: 'player:ally', kind: 'player', name: 'Briar', hp: 0, max_hp: 12, position: 0,
+      actor_id: 'player:ally', kind: 'player', side: 'party', name: 'Briar',
+      hp: 0, max_hp: 12, position: 0,
     }],
   })
   return result
@@ -116,6 +121,46 @@ function explorationItemResponse() {
       { item_ref: 'item:potion_of_healing', name: 'Potion of Healing', cost: 'action', target: 'self' },
     ],
   })
+  return result
+}
+
+function spellItemResponse() {
+  const result = response('active') as any
+  result.available_actions.push({
+    type: 'activate_item', label: 'Use an item', actor_id: 'player:gm', expected_version: 1,
+    items: [{
+      item_ref: 'item:staff_of_the_magi', name: 'Staff of the Magi', cost: 'action',
+      target: 'creature',
+      // 服务端只投影"现在能点"的两条；其余 17 条按条数进入 `spells_pending`。
+      // 与服务端投影同形：只有数据声明的档位才带 `slot_level`，这两条没有。
+      spells: [
+        { spell: 'invisibility', name: 'Invisibility', charge_cost: 2 },
+        { spell: 'dispel_magic', name: 'Dispel Magic', charge_cost: 3 },
+      ],
+      spells_pending: 17,
+    }],
+    targets: [{
+      actor_id: 'player:gm', kind: 'player', side: 'party', name: 'Guardian',
+      hp: 8, max_hp: 12, position: 0,
+    }, {
+      actor_id: 'player:ally', kind: 'player', side: 'party', name: 'Briar',
+      hp: 12, max_hp: 12, position: 5,
+    }],
+  })
+  return result
+}
+
+function tieredStaffResponse() {
+  const result = spellItemResponse() as any
+  const action = result.available_actions.find((row: any) => row.type === 'activate_item')
+  action.items = [{
+    item_ref: 'item:staff_of_healing', name: 'Staff of Healing', cost: 'action',
+    target: 'creature',
+    spells: [1, 2, 3, 4].map(level => ({
+      spell: 'cure_wounds', name: 'Cure Wounds', charge_cost: level, slot_level: level,
+    })),
+    spells_pending: 2,
+  }]
   return result
 }
 
@@ -167,6 +212,7 @@ describe('D&D 2024 combat panel', () => {
     i18n.global.locale.value = 'en'
     mocks.fetch.mockReset().mockResolvedValue(response('none'))
     mocks.submit.mockReset().mockResolvedValue(response('active'))
+    mocks.preview.mockReset().mockResolvedValue({ ok: true, preview: true, version: 1, result: { affected: [] } })
     mocks.decide.mockReset().mockResolvedValue(response('active'))
     mocks.plan.mockReset().mockResolvedValue({ ok: false, error: 'unavailable' })
     mocks.api.mockReset().mockRejectedValue(new Error('offline'))
@@ -306,32 +352,83 @@ describe('D&D 2024 combat panel', () => {
     wrapper.unmount()
   })
 
-  it('offers the free use and exact hit target while a melee-hit decision is pending', async () => {
+  it('renders hit trigger rows with their picks and submits the chosen trigger', async () => {
     mocks.locale = 'zh-CN'
     const data = response('active') as any
-    const decision = { decision_id: 'hit:1', kind: 'melee_hit_spell', assigned_to: 'gm', options: ['decline'] }
+    const decision = {
+      decision_id: 'hit:1', kind: 'hit_trigger', assigned_to: 'gm', options: ['choice', 'done'],
+      triggers: [
+        {
+          trigger_id: 'feature:lifedrinker', source: 'feature', feature_id: 'feature:lifedrinker',
+          cost: { slot: '', resources: [], timing: '' }, damage_dice: '1d6',
+          damage_types: ['necrotic', 'psychic'], once_per_turn: true,
+          condition: { code: 'poisoned', optional: true },
+          heal: { die: 'hit_die', add_ability: 'constitution', minimum: 1 }, hit_die: 'd10', hit_dice_available: 2,
+        },
+        {
+          trigger_id: 'spell:divine_smite', source: 'spell', spell_ref: 'spell:divine_smite', name: '至圣斩',
+          cost: { slot: 'bonus_action', resources: [{ spell_slot: 'choice', available_levels: [0, 1] }], timing: '' },
+          casting_time: 'Bonus Action', level: 1, damage_type: 'radiant', available_slot_levels: [0, 1], default_slot_level: 0,
+        },
+      ],
+    }
     data.gameplay.combat.pending_decisions = [decision]
-    const targets = data.gameplay.combat.actors
-    data.available_actions = [
-      { type: 'decision.resolve', expected_version: 1, decisions: [decision] },
-      { type: 'cast_spell', expected_version: 1, actor_id: 'player:gm', targets: [...targets, { ...targets[1], actor_id: 'enemy:other', name: 'Other' }], spells: [
-        { spell_ref: 'spell:divine_smite', name: '至圣斩', level: 1, mode: 'triggered_damage', casting_time: 'Bonus Action', available_slot_levels: [0, 1], trigger_target_id: 'enemy:goblin-1' },
-      ] },
-    ]
+    data.available_actions = [{ type: 'decision.resolve', expected_version: 1, decisions: [decision] }]
     mocks.fetch.mockResolvedValue(data)
     const wrapper = mount(Dnd2024CombatPanel, { props: { gameKey: 'web|combat|bot', actorId: 'gm', isGm: true } })
     await flushPromises()
-    expect(wrapper.get('.decision-card').text()).toContain('不追加法术，结算攻击')
-    expect(wrapper.get('.decision-card').findAll('button')).toHaveLength(1)
-    const card = wrapper.get('[data-testid=combat-spell-card]')
-    expect(card.text()).toContain('免费施放（长休恢复）')
-    expect(card.findAll('select').at(-1)?.findAll('option')).toHaveLength(1)
-    await stageFromDock(wrapper)
-    await wrapper.get('.confirm-card .combat-primary').trigger('click')
+    const card = wrapper.get('.decision-card')
+    expect(card.text()).toContain('命中后触发')
+    expect(wrapper.find('.action-dock').exists()).toBe(false)
+    const featureRow = card.get('[data-trigger-id="feature:lifedrinker"]')
+    expect(featureRow.text()).toContain('1d6')
+    expect(featureRow.findAll('select')).toHaveLength(1)
+    expect((featureRow.get('select').element as HTMLSelectElement).value).toBe('necrotic')
+    const boxes = featureRow.findAll('input[type="checkbox"]')
+    expect(boxes).toHaveLength(2)
+    await featureRow.get('select').setValue('psychic')
+    await boxes[0].setValue(true)
+    await boxes[1].setValue(true)
+    await featureRow.get('button.combat-primary').trigger('click')
     await flushPromises()
-    expect(mocks.submit).toHaveBeenCalledOnce()
-    expect(mocks.submit.mock.calls[0][1]).toMatchObject({ type: 'cast_spell', spell_ref: 'spell:divine_smite', actor_id: 'player:gm', target_id: 'enemy:goblin-1', slot_level: 0 })
-    expect(mocks.submit.mock.calls[0][1]).not.toHaveProperty('damage')
+    expect(mocks.decide).toHaveBeenCalledOnce()
+    expect(mocks.decide.mock.calls[0][2]).toMatchObject({
+      option: 'choice',
+      trigger: { trigger_id: 'feature:lifedrinker', damage_type: 'psychic', condition: true, heal: true },
+    })
+    expect(mocks.decide.mock.calls[0][2].trigger).not.toHaveProperty('slot_level')
+    wrapper.unmount()
+  })
+
+  it('lets a slot-costing trigger pick a slot level and resolves the window without a trigger', async () => {
+    mocks.locale = 'zh-CN'
+    const data = response('active') as any
+    const decision = {
+      decision_id: 'hit:1', kind: 'hit_trigger', assigned_to: 'gm', options: ['choice', 'done'],
+      triggers: [{
+        trigger_id: 'spell:divine_smite', source: 'spell', spell_ref: 'spell:divine_smite', name: '至圣斩',
+        cost: { slot: 'bonus_action', resources: [{ spell_slot: 'choice', available_levels: [0, 1] }], timing: '' },
+        casting_time: 'Bonus Action', level: 1, damage_type: 'radiant', available_slot_levels: [0, 1], default_slot_level: 0,
+      }],
+    }
+    data.gameplay.combat.pending_decisions = [decision]
+    data.available_actions = [{ type: 'decision.resolve', expected_version: 1, decisions: [decision] }]
+    mocks.fetch.mockResolvedValue(data)
+    const wrapper = mount(Dnd2024CombatPanel, { props: { gameKey: 'web|combat|bot', actorId: 'gm', isGm: true } })
+    await flushPromises()
+    const card = wrapper.get('.decision-card')
+    const spellRow = card.get('[data-trigger-id="spell:divine_smite"]')
+    expect(spellRow.text()).toContain('至圣斩')
+    const select = spellRow.get('select')
+    expect(select.findAll('option').map(option => option.text())).toEqual(['免费', '1'])
+    expect((select.element as HTMLSelectElement).value).toBe('0')
+    await select.setValue('1')
+    await spellRow.get('button.combat-primary').trigger('click')
+    await flushPromises()
+    expect(mocks.decide.mock.calls[0][2]).toMatchObject({
+      option: 'choice', trigger: { trigger_id: 'spell:divine_smite', slot_level: 1 },
+    })
+    expect(mocks.decide.mock.calls[0][2].trigger).not.toHaveProperty('damage_type')
     wrapper.unmount()
   })
 
@@ -562,6 +659,131 @@ describe('D&D 2024 combat panel', () => {
     wrapper.unmount()
   })
 
+  it('submits two repeated beams for a level-five eldritch blast projection', async () => {
+    const data = response('active') as any
+    const goblin = data.gameplay.combat.actors[1]
+    const targets = [
+      ...data.gameplay.combat.actors,
+      { ...goblin, actor_id: 'enemy:goblin-2', name: 'Goblin 2' },
+    ]
+    data.available_actions.push({ type: 'cast_spell', expected_version: 1, actor_id: 'player:gm',
+      targets,
+      spells: [{
+        spell_ref: 'spell:eldritch_blast', name: 'Eldritch Blast', level: 0, mode: 'spell_attack',
+        casting_time: 'Action', available_slot_levels: [0],
+        target_side: 'enemy', target_count: 2, upcast_target_count: 0, repeat_targets: true,
+      }],
+    })
+    mocks.fetch.mockResolvedValue(data)
+    mocks.submit.mockResolvedValue(data)
+    const wrapper = mount(Dnd2024CombatPanel, { props: { gameKey: 'web|combat|bot', actorId: 'gm', isGm: true } })
+    await flushPromises()
+    const card = await openTile(wrapper, 'spell')
+    const countSelect = card.findAll('select')[1]!
+    // 面板只允许投影给的束数：2 束可选，3 束不在选项里。
+    expect(countSelect.findAll('option').map(option => option.text())).toEqual(['1', '2'])
+    await countSelect.setValue('2')
+    await flushPromises()
+    expect(card.findAll('select')).toHaveLength(4)
+    await card.findAll('select')[2]!.setValue('enemy:goblin-1')
+    await card.findAll('select')[3]!.setValue('enemy:goblin-1')
+    await flushPromises()
+    await stageFromDock(wrapper)
+    await wrapper.get('.confirm-card .combat-primary').trigger('click')
+    await flushPromises()
+    const sent = mocks.submit.mock.calls[0][1]
+    expect(sent).toMatchObject({
+      type: 'cast_spell', target_ids: ['enemy:goblin-1', 'enemy:goblin-1'],
+    })
+    expect(sent).not.toHaveProperty('target_id')
+    wrapper.unmount()
+  })
+
+  it('submits three repeated beams for a level-eleven eldritch blast projection', async () => {
+    const data = response('active') as any
+    const goblin = data.gameplay.combat.actors[1]
+    const targets = [
+      ...data.gameplay.combat.actors,
+      { ...goblin, actor_id: 'enemy:goblin-2', name: 'Goblin 2' },
+    ]
+    data.available_actions.push({ type: 'cast_spell', expected_version: 1, actor_id: 'player:gm',
+      targets,
+      spells: [{
+        spell_ref: 'spell:eldritch_blast', name: 'Eldritch Blast', level: 0, mode: 'spell_attack',
+        casting_time: 'Action', available_slot_levels: [0],
+        target_side: 'enemy', target_count: 3, upcast_target_count: 0, repeat_targets: true,
+      }],
+    })
+    mocks.fetch.mockResolvedValue(data)
+    mocks.submit.mockResolvedValue(data)
+    const wrapper = mount(Dnd2024CombatPanel, { props: { gameKey: 'web|combat|bot', actorId: 'gm', isGm: true } })
+    await flushPromises()
+    const card = await openTile(wrapper, 'spell')
+    const countSelect = card.findAll('select')[1]!
+    expect(countSelect.findAll('option').map(option => option.text())).toEqual(['1', '2', '3'])
+    await countSelect.setValue('3')
+    await flushPromises()
+    expect(card.findAll('select')).toHaveLength(5)
+    for (const index of [2, 3, 4]) {
+      await card.findAll('select')[index]!.setValue('enemy:goblin-1')
+    }
+    await flushPromises()
+    await stageFromDock(wrapper)
+    await wrapper.get('.confirm-card .combat-primary').trigger('click')
+    await flushPromises()
+    const sent = mocks.submit.mock.calls[0][1]
+    expect(sent).toMatchObject({
+      type: 'cast_spell',
+      target_ids: ['enemy:goblin-1', 'enemy:goblin-1', 'enemy:goblin-1'],
+    })
+    expect(sent).not.toHaveProperty('target_id')
+    wrapper.unmount()
+  })
+
+  it('allows repeated targets for magic missile and grows the dart count when upcast', async () => {
+    const data = response('active') as any
+    const goblin = data.gameplay.combat.actors[1]
+    const targets = [
+      ...data.gameplay.combat.actors,
+      { ...goblin, actor_id: 'enemy:goblin-2', name: 'Goblin 2' },
+    ]
+    data.available_actions.push({ type: 'cast_spell', expected_version: 1, actor_id: 'player:gm',
+      targets,
+      spells: [{
+        spell_ref: 'spell:magic_missile', name: 'Magic Missile', level: 1, mode: 'automatic_damage',
+        casting_time: 'Action', available_slot_levels: [1, 2],
+        target_side: 'enemy', target_count: 3, upcast_target_count: 1, repeat_targets: true,
+      }],
+    })
+    mocks.fetch.mockResolvedValue(data)
+    mocks.submit.mockResolvedValue(data)
+    const wrapper = mount(Dnd2024CombatPanel, { props: { gameKey: 'web|combat|bot', actorId: 'gm', isGm: true } })
+    await flushPromises()
+    const card = await openTile(wrapper, 'spell')
+    expect(card.findAll('select')[2]!.findAll('option')).toHaveLength(3)
+    await card.findAll('select')[1]!.setValue('2')
+    await flushPromises()
+    expect(card.findAll('select')[2]!.findAll('option')).toHaveLength(4)
+    await card.findAll('select')[1]!.setValue('1')
+    await flushPromises()
+    await card.findAll('select')[2]!.setValue('3')
+    await flushPromises()
+    const dartSelects = card.findAll('select').slice(3)
+    expect(dartSelects).toHaveLength(3)
+    for (const select of dartSelects) {
+      await select.setValue('enemy:goblin-1')
+      await flushPromises()
+    }
+    await stageFromDock(wrapper)
+    await wrapper.get('.confirm-card .combat-primary').trigger('click')
+    await flushPromises()
+    const sent = mocks.submit.mock.calls[0][1]
+    expect(sent).toMatchObject({ type: 'cast_spell' })
+    expect(sent.target_ids).toEqual(['enemy:goblin-1', 'enemy:goblin-1', 'enemy:goblin-1'])
+    expect(sent).not.toHaveProperty('target_id')
+    wrapper.unmount()
+  })
+
   it('requires and submits a resistance choice', async () => {
     const data = response('active') as any
     data.available_actions.push({ type: 'cast_spell', expected_version: 1, actor_id: 'player:gm',
@@ -594,7 +816,7 @@ describe('D&D 2024 combat panel', () => {
       targets: data.gameplay.combat.actors,
       spells: [{
         spell_ref: 'spell:misty_step', name: 'Misty Step', level: 2, mode: 'teleport',
-        casting_time: 'Bonus Action', available_slot_levels: [2],
+        casting_time: 'Bonus Action', available_slot_levels: [2], range: 30,
         target_scope: 'self', target_side: 'ally', target_count: 1,
       }],
     })
@@ -604,6 +826,8 @@ describe('D&D 2024 combat panel', () => {
     await flushPromises()
     await wrapper.get('#dock-tab-bonus').trigger('click')
     const card = await openTile(wrapper, 'spell')
+    expect(wrapper.find('[data-testid="teleport-companions"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="teleport-failed-arrival"]').exists()).toBe(false)
     expect(wrapper.get('.dock-confirm').attributes('disabled')).toBeDefined()
     await card.get('input[type=number]').setValue('25')
     expect(wrapper.get('.dock-confirm').attributes('disabled')).toBeUndefined()
@@ -613,6 +837,93 @@ describe('D&D 2024 combat panel', () => {
     expect(mocks.submit.mock.calls[0][1]).toMatchObject({
       type: 'cast_spell', target_id: 'player:gm', teleport_distance: 25,
     })
+    expect(mocks.submit.mock.calls[0][1]).not.toHaveProperty('target_cell')
+    expect(mocks.submit.mock.calls[0][1]).not.toHaveProperty('teleport_passengers')
+    wrapper.unmount()
+  })
+
+  function teleportTheaterResponse(spell: Record<string, unknown>): any {
+    const data = response('active') as any
+    data.available_actions.push({
+      type: 'cast_spell', expected_version: 1, actor_id: 'player:gm', targets: [
+        { actor_id: 'player:gm', kind: 'player', side: 'party', name: 'Guardian', hp: 12, max_hp: 12, position: 0 },
+        { actor_id: 'player:ally', kind: 'player', side: 'party', name: 'Ally', hp: 12, max_hp: 12, position: 5 },
+        { actor_id: 'enemy:goblin-1', kind: 'enemy', side: 'enemy', name: 'Goblin', hp: 7, max_hp: 7, position: 10 },
+      ],
+      spells: [spell],
+    })
+    return data
+  }
+
+  it('keeps the theater distance input and carries companions without a failed-arrival warning', async () => {
+    const door = {
+      spell_ref: 'spell:dimension_door', name: 'Dimension Door', level: 4, mode: 'teleport',
+      casting_time: 'Action', range: 500, range_base: 500, available_slot_levels: [4],
+      target_scope: 'self', target_side: 'ally', target_count: 1,
+      companions: { max: 1, within_ft: 5, arrival_ft: 5 },
+      failed_arrival: { damage: '4d6', damage_type: 'force' },
+      teleport_companions: ['player:ally'],
+    }
+    const data = teleportTheaterResponse(door)
+    mocks.fetch.mockResolvedValue(data)
+    mocks.submit.mockResolvedValue(data)
+    const wrapper = mount(Dnd2024CombatPanel, { props: { gameKey: 'web|combat|bot', actorId: 'gm', isGm: true } })
+    await flushPromises()
+    const card = await openTile(wrapper, 'spell')
+    expect(wrapper.find('[data-testid="combat-teleport-controls"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="teleport-distance-input"]').exists()).toBe(true)
+    expect(wrapper.get('.teleport-hint').text()).toContain('500')
+    // 一维战场没有占格冲突：失败落点警示不能亮。
+    expect(wrapper.find('[data-testid="teleport-failed-arrival"]').exists()).toBe(false)
+    expect(card.find('[data-testid="teleport-companions"]').exists()).toBe(true)
+
+    const distance = card.get('[data-testid="teleport-distance-input"]')
+    await distance.setValue('0')
+    expect(wrapper.get('.dock-confirm').attributes('disabled')).toBeDefined()
+    await distance.setValue('501')
+    expect(wrapper.get('.dock-confirm').attributes('disabled')).toBeDefined()
+    await distance.setValue('-30')
+    expect(wrapper.get('.dock-confirm').attributes('disabled')).toBeUndefined()
+
+    const select = card.get('[data-testid="teleport-companion-select"]')
+    expect(select.findAll('option').map(option => option.attributes('value'))).toEqual(['', 'player:ally'])
+    await select.setValue('player:ally')
+    await card.get('[data-testid="teleport-add-companion"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="teleport-passenger"]').attributes('data-passenger')).toBe('player:ally')
+    // Theatre has no landing cell for companions.
+    expect(wrapper.find('[data-testid="teleport-pick-passenger-cell"]').exists()).toBe(false)
+    expect(wrapper.get('.dock-confirm').attributes('disabled')).toBeUndefined()
+
+    await stageFromDock(wrapper)
+    await wrapper.get('.confirm-card .combat-primary').trigger('click')
+    await flushPromises()
+    const sent = mocks.submit.mock.calls[0][1] as Record<string, unknown>
+    expect(sent).toMatchObject({
+      type: 'cast_spell', teleport_distance: -30,
+      teleport_passengers: [{ actor_id: 'player:ally' }],
+    })
+    expect(typeof (sent.teleport_passengers as Array<Record<string, unknown>>)[0]!.target_cell).toBe('undefined')
+    expect(sent).not.toHaveProperty('target_cell')
+    wrapper.unmount()
+  })
+
+  it('bounds the theater distance by range_base rather than the printed range', async () => {
+    const data = teleportTheaterResponse({
+      spell_ref: 'spell:dimension_door', name: 'Dimension Door', level: 4, mode: 'teleport',
+      casting_time: 'Action', range: 60, range_base: 30, available_slot_levels: [4],
+      target_scope: 'self', target_side: 'ally', target_count: 1,
+    })
+    mocks.fetch.mockResolvedValue(data)
+    const wrapper = mount(Dnd2024CombatPanel, { props: { gameKey: 'web|combat|bot', actorId: 'gm', isGm: true } })
+    await flushPromises()
+    const card = await openTile(wrapper, 'spell')
+    expect(wrapper.get('.teleport-hint').text()).toContain('30')
+    const distance = card.get('[data-testid="teleport-distance-input"]')
+    await distance.setValue('45')
+    expect(wrapper.get('.dock-confirm').attributes('disabled')).toBeDefined()
+    await distance.setValue('30')
+    expect(wrapper.get('.dock-confirm').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
 
@@ -701,6 +1012,63 @@ describe('D&D 2024 combat panel', () => {
     unavailable.unmount()
   })
 
+  it('submits the chosen spell for a staff and states how many are still pending', async () => {
+    mocks.fetch.mockResolvedValue(spellItemResponse())
+    const wrapper = mount(Dnd2024CombatPanel, {
+      props: { gameKey: 'web|combat|bot', actorId: 'gm', isGm: true },
+    })
+    await flushPromises()
+    const card = await openTile(wrapper, 'item')
+    // 三个下拉：物品、落点、法术。少一个就说明"选不了法术"或"选不了目标"。
+    const selects = card.findAll('select')
+    expect(selects).toHaveLength(3)
+    const options = selects[2]!.findAll('option')
+    expect(options).toHaveLength(2)
+    expect(options[1]!.text()).toContain('Dispel Magic')
+    expect(options[1]!.text()).toContain('charges')
+    // 只投影了 2 条、却还剩 17 条：这件事必须写在界面上，否则法杖看起来
+    // 只有两个法术，与实物不符。
+    expect(card.text()).toContain('17')
+    expect(card.text()).toContain('not automated yet')
+
+    await selects[2]!.setValue('dispel_magic@0')
+    await selects[1]!.setValue('player:ally')
+    await stageFromDock(wrapper)
+    await wrapper.get('.confirm-card .combat-primary').trigger('click')
+    await flushPromises()
+
+    expect(mocks.submit.mock.calls[0][1]).toMatchObject({
+      type: 'activate_item', actor_id: 'player:gm',
+      item_ref: 'item:staff_of_the_magi', spell: 'dispel_magic', target_id: 'player:ally',
+    })
+    wrapper.unmount()
+  })
+
+  it('submits the chosen tier for a staff that prices a spell by level', async () => {
+    mocks.fetch.mockResolvedValue(tieredStaffResponse())
+    const wrapper = mount(Dnd2024CombatPanel, {
+      props: { gameKey: 'web|combat|gm', actorId: 'gm', isGm: true },
+    })
+    await flushPromises()
+    const card = await openTile(wrapper, 'item')
+    const options = card.findAll('select')[2]!.findAll('option')
+    // 同一个法术四条：四行必须各自可辨，否则玩家点不到"四环那一发"。
+    expect(options).toHaveLength(4)
+    expect(options[3]!.text()).toContain('4 lvl')
+    expect(options[3]!.text()).toContain('4 charges')
+
+    await card.findAll('select')[2]!.setValue('cure_wounds@4')
+    await stageFromDock(wrapper)
+    await wrapper.get('.confirm-card .combat-primary').trigger('click')
+    await flushPromises()
+
+    expect(mocks.submit.mock.calls[0][1]).toMatchObject({
+      type: 'activate_item', item_ref: 'item:staff_of_healing',
+      spell: 'cure_wounds', slot_level: 4, target_id: 'player:gm',
+    })
+    wrapper.unmount()
+  })
+
   it('submits a self item using only the server-declared ref', async () => {
     mocks.fetch.mockResolvedValue(itemResponse())
     const wrapper = mount(Dnd2024CombatPanel, {
@@ -745,6 +1113,140 @@ describe('D&D 2024 combat panel', () => {
     for (const key of ['hp', 'healing', 'charges', 'current', 'quantity', 'consumed']) {
       expect(payload).not.toHaveProperty(key)
     }
+    wrapper.unmount()
+  })
+
+  it('shows the creature target list and submits the chosen enemy for the wand', async () => {
+    const result = itemResponse()
+    const activate: any = result.available_actions.find((action: any) => action.type === 'activate_item')
+    activate.items.push({
+      item_ref: 'item:wand_of_magic_missiles', name: 'Wand of Magic Missiles',
+      cost: 'action', target: 'creature',
+    })
+    activate.targets.push({
+      actor_id: 'enemy:goblin-1', kind: 'enemy', side: 'enemy', name: 'Goblin',
+      hp: 18, max_hp: 18, position: 5,
+    })
+    mocks.fetch.mockResolvedValue(result)
+    const wrapper = mount(Dnd2024CombatPanel, {
+      props: { gameKey: 'web|combat|bot', actorId: 'gm', isGm: true },
+    })
+    await flushPromises()
+    const card = await openTile(wrapper, 'item')
+    await card.findAll('select')[0]!.setValue('item:wand_of_magic_missiles')
+    const targetSelect = card.findAll('select')[1]!
+    expect(targetSelect.findAll('option').map(option => option.attributes('value')))
+      .toEqual(['player:gm', 'player:ally', 'enemy:goblin-1'])
+    await targetSelect.setValue('enemy:goblin-1')
+    await stageFromDock(wrapper)
+    await wrapper.get('.confirm-card .combat-primary').trigger('click')
+    await flushPromises()
+    const payload = mocks.submit.mock.calls[0][1]
+    expect(payload).toMatchObject({
+      type: 'activate_item', actor_id: 'player:gm',
+      item_ref: 'item:wand_of_magic_missiles', target_id: 'enemy:goblin-1',
+    })
+    for (const key of ['hp', 'healing', 'damage', 'charges', 'current', 'quantity', 'consumed']) {
+      expect(payload).not.toHaveProperty(key)
+    }
+    wrapper.unmount()
+  })
+
+  it('keeps enemies out of an ally item target list', async () => {
+    const result = itemResponse()
+    const activate: any = result.available_actions.find((action: any) => action.type === 'activate_item')
+    activate.targets.push({
+      actor_id: 'enemy:goblin-1', kind: 'enemy', side: 'enemy', name: 'Goblin',
+      hp: 18, max_hp: 18, position: 5,
+    })
+    mocks.fetch.mockResolvedValue(result)
+    const wrapper = mount(Dnd2024CombatPanel, {
+      props: { gameKey: 'web|combat|bot', actorId: 'gm', isGm: true },
+    })
+    await flushPromises()
+    await wrapper.get('#dock-tab-bonus').trigger('click')
+    const card = await openTile(wrapper, 'item')
+    await card.findAll('select')[0]!.setValue('item:wand_of_healing')
+    expect(card.findAll('select')[1]!.findAll('option').map(option => option.attributes('value')))
+      .toEqual(['player:gm', 'player:ally'])
+    wrapper.unmount()
+  })
+
+  it('disables a creature item with no target candidates and never sends a targetless payload', async () => {
+    const result = itemResponse()
+    const activate: any = result.available_actions.find((action: any) => action.type === 'activate_item')
+    activate.items.push({
+      item_ref: 'item:wand_of_magic_missiles', name: 'Wand of Magic Missiles',
+      cost: 'action', target: 'creature',
+    })
+    activate.targets = []
+    mocks.fetch.mockResolvedValue(result)
+    const wrapper = mount(Dnd2024CombatPanel, {
+      props: { gameKey: 'web|combat|bot', actorId: 'gm', isGm: true },
+    })
+    await flushPromises()
+    const card = await openTile(wrapper, 'item')
+    await card.findAll('select')[0]!.setValue('item:wand_of_magic_missiles')
+    expect(card.find('select').exists()).toBe(true)
+    const confirm = wrapper.get('.dock-confirm')
+    expect(confirm.attributes('disabled')).toBeDefined()
+    await confirm.trigger('click')
+    await flushPromises()
+    expect(mocks.submit).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('keeps two instances of one item as distinct options and submits the addressed target', async () => {
+    const result = itemResponse()
+    const activate: any = result.available_actions.find((action: any) => action.type === 'activate_item')
+    activate.items = [1, 2].map(index => ({
+      item_ref: 'item:potion_of_healing',
+      item_target: `item:potion_of_healing@inst-${index}`,
+      instance_id: `inst-${index}`,
+      name: `Potion of Healing ${index}`,
+      cost: 'action', target: 'self',
+    }))
+    mocks.fetch.mockResolvedValue(result)
+    const wrapper = mount(Dnd2024CombatPanel, {
+      props: { gameKey: 'web|combat|bot', actorId: 'gm', isGm: true },
+    })
+    await flushPromises()
+    const card = await openTile(wrapper, 'item')
+    expect(card.findAll('select')[0]!.findAll('option').map(option => option.attributes('value')))
+      .toEqual(['item:potion_of_healing@inst-1', 'item:potion_of_healing@inst-2'])
+    await card.findAll('select')[0]!.setValue('item:potion_of_healing@inst-2')
+    await stageFromDock(wrapper)
+    await wrapper.get('.confirm-card .combat-primary').trigger('click')
+    await flushPromises()
+    expect(mocks.submit.mock.calls[0][1]).toMatchObject({
+      type: 'activate_item', actor_id: 'player:gm',
+      item_ref: 'item:potion_of_healing@inst-2',
+    })
+    wrapper.unmount()
+  })
+
+  it('submits an addressed exploration item from the existing dock', async () => {
+    const result = explorationItemResponse()
+    const activate: any = result.available_actions.find(
+      (action: any) => action.type === 'exploration.activate_item',
+    )
+    activate.items = [{
+      item_ref: 'item:potion_of_healing', item_target: 'item:potion_of_healing@inst-3',
+      instance_id: 'inst-3', name: 'Potion of Healing', cost: 'action', target: 'self',
+    }]
+    mocks.fetch.mockResolvedValue(result)
+    const wrapper = mount(Dnd2024CombatPanel, {
+      props: { gameKey: 'web|combat|bot', actorId: 'gm', isGm: true },
+    })
+    await flushPromises()
+    await openTile(wrapper, 'explore_item')
+    await stageFromDock(wrapper)
+    await wrapper.get('.confirm-card .combat-primary').trigger('click')
+    await flushPromises()
+    expect(mocks.submit.mock.calls[0][1]).toMatchObject({
+      type: 'exploration.activate_item', actor_id: 'player:gm',
+      item_ref: 'item:potion_of_healing@inst-3',
+    })
     wrapper.unmount()
   })
 
@@ -1588,9 +2090,17 @@ describe('D&D 2024 combat panel', () => {
     wrapper.unmount()
   })
 
-  it('floats the deferred hit damage once the melee-hit decision is declined', async () => {
+  it('floats the deferred hit damage once the hit trigger window is resolved without a trigger', async () => {
+    mocks.locale = 'zh-CN'
     const data = response('active') as any
-    const decision = { decision_id: 'hit:1', kind: 'melee_hit_spell', assigned_to: 'gm', options: ['decline'] }
+    const decision = {
+      decision_id: 'hit:1', kind: 'hit_trigger', assigned_to: 'gm', options: ['choice', 'done'],
+      triggers: [{
+        trigger_id: 'spell:divine_smite', source: 'spell', spell_ref: 'spell:divine_smite', name: '至圣斩',
+        cost: { slot: '', resources: [], timing: '' }, casting_time: 'Bonus Action', level: 1,
+        damage_type: 'radiant', available_slot_levels: [1], default_slot_level: 1,
+      }],
+    }
     data.gameplay.combat.pending_decisions = [decision]
     data.available_actions = [{ type: 'decision.resolve', expected_version: 1, decisions: [decision] }, ...data.available_actions]
     mocks.fetch.mockResolvedValue(data)
@@ -1602,12 +2112,15 @@ describe('D&D 2024 combat panel', () => {
     })
     const wrapper = mount(Dnd2024CombatPanel, { props: { gameKey: 'web|combat|bot', actorId: 'gm', isGm: true } })
     await flushPromises()
-    expect(wrapper.get('#dock-tab-bonus').attributes('aria-selected')).toBe('true')
-
-    await wrapper.get('.decision-card button').trigger('click')
+    expect(wrapper.find('.action-dock').exists()).toBe(false)
+    const done = wrapper.get('.decision-card').findAll('button').at(-1)!
+    expect(done.text()).toBe('不选用，结算攻击')
+    await done.trigger('click')
     await flushPromises()
 
     expect(mocks.decide).toHaveBeenCalledOnce()
+    expect(mocks.decide.mock.calls[0][2]).toMatchObject({ option: 'done' })
+    expect(mocks.decide.mock.calls[0][2]).not.toHaveProperty('trigger')
     expect(wrapper.get('.battle-token[data-actor-id="enemy:goblin-1"] .floater').text()).toBe('-6')
     expect(wrapper.get('#dock-tab-action').attributes('aria-selected')).toBe('true')
     wrapper.unmount()
@@ -2048,7 +2561,7 @@ interface CapabilityFixture {
   label: string
   costs: Array<Record<string, unknown>>
   requiresTarget?: boolean
-  payload?: { kind: 'form' | 'slot_level' | 'uses'; field: string; options: unknown[] }
+  payload?: { kind: 'form' | 'slot_level' | 'uses' | 'item' | 'weapon'; field: string; options: unknown[] }
   targetKind?: string
   originLimitFt?: number
 }
@@ -2134,6 +2647,7 @@ describe('D&D 2024 combat panel class capabilities', () => {
     mocks.locale = 'en'
     mocks.fetch.mockReset().mockResolvedValue(response('none'))
     mocks.submit.mockReset().mockResolvedValue(response('active'))
+    mocks.preview.mockReset().mockResolvedValue({ ok: true, preview: true, version: 1, result: { affected: [] } })
     mocks.decide.mockReset().mockResolvedValue(response('active'))
     mocks.plan.mockReset().mockResolvedValue({ ok: false, error: 'unavailable' })
     mocks.api.mockReset().mockRejectedValue(new Error('offline'))
@@ -2254,6 +2768,102 @@ describe('D&D 2024 combat panel class capabilities', () => {
 
     expect(mocks.submit.mock.calls[0][1]).toMatchObject({
       type: 'class_capability', capability_id: 'wild_resurgence_to_use', slot_level: 2,
+    })
+    wrapper.unmount()
+  })
+
+  it('submits the chosen item ref and never rounds it into a number', async () => {
+    const wrapper = await mountMonk(monkResponse({
+      focus: 2,
+      capabilities: [{
+        id: 'pact_weapon_bind', label: 'Pact Weapon',
+        costs: capabilityCosts(false), requiresTarget: false,
+        payload: { kind: 'item', field: 'item_ref', options: ['dagger', 'longsword'] },
+      }],
+    }))
+
+    await (await capabilityButtons(wrapper))[0]!.trigger('click')
+    const select = wrapper.get('[data-testid=capability-payload-item]')
+    expect((select.element as HTMLSelectElement).value).toBe('dagger')
+    await select.setValue('longsword')
+    await stageFromDock(wrapper)
+    await wrapper.get('.confirm-card .combat-primary').trigger('click')
+    await flushPromises()
+
+    expect(mocks.submit.mock.calls[0][1]).toMatchObject({
+      type: 'class_capability', capability_id: 'pact_weapon_bind', item_ref: 'longsword',
+    })
+    wrapper.unmount()
+  })
+
+  it('keeps two pact-weapon instances distinct and submits the addressed target', async () => {
+    const wrapper = await mountMonk(monkResponse({
+      focus: 2,
+      capabilities: [{
+        id: 'pact_weapon_bind', label: 'Pact Weapon',
+        costs: capabilityCosts(false), requiresTarget: false,
+        payload: {
+          kind: 'item', field: 'item_ref',
+          options: [
+            {
+              item_ref: 'item:dagger', item_target: 'item:dagger@inst-1',
+              instance_id: 'inst-1', name: 'Dagger A',
+            },
+            {
+              item_ref: 'item:dagger', item_target: 'item:dagger@inst-2',
+              instance_id: 'inst-2', name: 'Dagger B',
+            },
+          ],
+        },
+      }],
+    }))
+
+    await (await capabilityButtons(wrapper))[0]!.trigger('click')
+    const select = wrapper.get('[data-testid=capability-payload-item]')
+    expect(select.findAll('option').map(option => option.attributes('value')))
+      .toEqual(['item:dagger@inst-1', 'item:dagger@inst-2'])
+    expect(select.findAll('option').map(option => option.text())).toEqual([
+      'Dagger A', 'Dagger B',
+    ])
+    await select.setValue('item:dagger@inst-2')
+    await stageFromDock(wrapper)
+    await wrapper.get('.confirm-card .combat-primary').trigger('click')
+    await flushPromises()
+
+    expect(mocks.submit.mock.calls[0][1]).toMatchObject({
+      type: 'class_capability', capability_id: 'pact_weapon_bind',
+      item_ref: 'item:dagger@inst-2',
+    })
+    wrapper.unmount()
+  })
+
+  it('renders weapon type names and submits the chosen item_ref string', async () => {
+    const wrapper = await mountMonk(monkResponse({
+      focus: 2,
+      capabilities: [{
+        id: 'pact_weapon_conjure', label: 'Conjure Pact Weapon',
+        costs: capabilityCosts(false), requiresTarget: false,
+        payload: {
+          kind: 'weapon', field: 'weapon_ref',
+          options: [
+            { item_ref: 'item:dagger', name: 'Dagger' },
+            { item_ref: 'item:longsword', name: 'Longsword' },
+          ],
+        },
+      }],
+    }))
+
+    await (await capabilityButtons(wrapper))[0]!.trigger('click')
+    const select = wrapper.get('[data-testid=capability-payload-weapon]')
+    expect(select.findAll('option').map(row => row.text())).toEqual(['Dagger', 'Longsword'])
+    expect((select.element as HTMLSelectElement).value).toBe('item:dagger')
+    await select.setValue('item:longsword')
+    await stageFromDock(wrapper)
+    await wrapper.get('.confirm-card .combat-primary').trigger('click')
+    await flushPromises()
+
+    expect(mocks.submit.mock.calls[0][1]).toMatchObject({
+      type: 'class_capability', capability_id: 'pact_weapon_conjure', weapon_ref: 'item:longsword',
     })
     wrapper.unmount()
   })
@@ -2384,6 +2994,7 @@ describe('D&D 2024 combat decisions and declarations', () => {
     i18n.global.locale.value = 'zh-CN'
     mocks.fetch.mockReset().mockResolvedValue(response('none'))
     mocks.submit.mockReset().mockResolvedValue(response('active'))
+    mocks.preview.mockReset().mockResolvedValue({ ok: true, preview: true, version: 1, result: { affected: [] } })
     mocks.decide.mockReset().mockResolvedValue(response('active'))
     mocks.plan.mockReset().mockResolvedValue({ ok: false, error: 'unavailable' })
     mocks.api.mockReset().mockRejectedValue(new Error('offline'))
@@ -2423,7 +3034,7 @@ describe('D&D 2024 combat decisions and declarations', () => {
   it('renders a damage window with its held damage and submits decline', async () => {
     const data = response('active') as any
     data.gameplay.combat.actors[0].class_resources = [
-      { id: 'bardic_inspiration', name: '诗人激励', current: 2, maximum: 3 },
+      { id: 'bardic_inspiration', name: '吟游诗人激励', current: 2, maximum: 3 },
     ]
     const decision = {
       decision_id: 'damage-window:cutting_words_damage:intent:player:gm', kind: 'damage_window',
@@ -2440,7 +3051,7 @@ describe('D&D 2024 combat decisions and declarations', () => {
     expect(card.text()).toContain('伤害结果窗口')
     expect(card.text()).toContain('语出惊人 · 伤害')
     expect(card.text()).toContain('12')
-    expect(card.text()).toContain('诗人激励 2 / 3')
+    expect(card.text()).toContain('吟游诗人激励 2 / 3')
     expect(card.text()).toContain('d8')
     const decline = card.findAll('button').find(item => item.text() === '放弃')!
     await decline.trigger('click')
@@ -2634,6 +3245,41 @@ describe('D&D 2024 combat decisions and declarations', () => {
     expect(box.disabled).toBe(true)
     // 服务端下发的名字优先于前端兜底文案。
     expect(attack.text()).toContain('摔绊')
+    wrapper.unmount()
+  })
+
+  it('explains in combat which table rules the build reverted', async () => {
+    const data = response('active') as any
+    data.gameplay.campaign = {
+      rules_options: [{
+        key: 'dnd2024.combat.flanking.mode', kind: 'choice',
+        value: 'off', default: 'off',
+        values: ['off', 'adjacent_ally', 'opposite_sides'],
+        supported: ['off', 'adjacent_ally'], origin: 'own', degraded: true,
+      }],
+    }
+    const wrapper = await mountPanel(data)
+    await flushPromises()
+    // 提示要出现在规则生效的地方：玩家在战斗里就该知道桌规回退了。
+    const notice = wrapper.get('.combat-rules-degraded')
+    // 本 describe 跑 zh-CN，文案走 combatCopy 的中文分支。
+    expect(notice.text()).toContain('1 条桌规')
+    wrapper.unmount()
+  })
+
+  it('stays quiet when every table rule is honoured', async () => {
+    const data = response('active') as any
+    data.gameplay.campaign = {
+      rules_options: [{
+        key: 'dnd2024.combat.flanking.mode', kind: 'choice',
+        value: 'adjacent_ally', default: 'off',
+        values: ['off', 'adjacent_ally'], supported: ['off', 'adjacent_ally'],
+        origin: 'own', degraded: false,
+      }],
+    }
+    const wrapper = await mountPanel(data)
+    await flushPromises()
+    expect(wrapper.find('.combat-rules-degraded').exists()).toBe(false)
     wrapper.unmount()
   })
 })

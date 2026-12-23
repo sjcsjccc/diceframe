@@ -9,8 +9,8 @@
 
 DiceFrame is a self-hostable **AI tabletop RPG engine** supporting **D&D / CoC / custom rules** with a **multiplayer Web UI**.
 
-![A play round: type an action, reveal an automatic dice check, and receive the GM reply](docs/assets/diceframe-play-round.gif)
-*Real Web UI; demonstration game with scripted check results and GM replies.*
+![A play round in light mode: type an action and receive the GM reply](docs/assets/diceframe-play-round.gif)
+*A play round in the new light-mode interface.*
 
 ## Features
 
@@ -27,7 +27,7 @@ DiceFrame is a self-hostable **AI tabletop RPG engine** supporting **D&D / CoC /
 <summary>Windows portable</summary>
 
 Download the installer `DiceFrame-vX.Y.Z-windows-setup.exe` (no administrator rights needed) or the portable `DiceFrame-vX.Y.Z-windows-portable.zip` (extract it and run `DiceFrame.exe`) from [Releases](https://github.com/diceframe/diceframe/releases/latest).
-Add a provider under **Manage → Settings → Model API**, then assign the main model under **Model Routing**. [Installation details](docs/en/install.md#windows-portable) · [First game](docs/en/content-and-play.md#first-game)
+Add a provider under **System → Settings → Model API**, then assign the main model under **Model Routing**. [Installation details](docs/en/install.md#windows-portable) · [First game](docs/en/content-and-play.md#first-game)
 
 </details>
 <details>
@@ -52,7 +52,7 @@ Requires Python 3.10+, Node.js 20.19+ or 22.12+, and an OpenAI-compatible Chat C
 
 ```bash
 git clone https://github.com/diceframe/diceframe.git
-cd diceframe/frontend-v2
+cd diceframe/frontend-v3
 npm ci && npm run build
 cd ..
 pip install -r requirements.txt
@@ -80,5 +80,12 @@ Open <http://localhost:18000>, then configure your provider and model in Setting
 | Plugin development | [Plugin development](https://github.com/diceframe/diceframe-content/blob/main/docs/en/plugin-development.md) | [插件开发](https://github.com/diceframe/diceframe-content/blob/main/docs/zh/plugin-development.md) |
 | Plugin index and review | [Plugin registry](https://github.com/diceframe/diceframe-content/blob/main/docs/en/plugin-registry.md) | [插件索引与审核](https://github.com/diceframe/diceframe-content/blob/main/docs/zh/plugin-registry.md) |
 | Bot Bridge core | [Bot Bridge Core](https://github.com/diceframe/diceframe-content/blob/main/docs/en/bot-bridge-core.md) | [Bot Bridge 核心](https://github.com/diceframe/diceframe-content/blob/main/docs/zh/bot-bridge-core.md) |
+
+## Acknowledgments
+
+- Thanks to every contributor, and to the players whose feedback shaped DiceFrame.
+- Core maintainers and sponsors are honored in the **Special Tribute** section of the [Honors Wall](https://diceframe.com/en/honors).
+- DiceFrame Worlds (`/town`) stands on open-source libraries and genre pioneers — full attribution and the clean-room statement live in [Worlds Credits](docs/town/CREDITS.md).
+- DiceFrame is [AGPL-3.0](LICENSE); bundled third-party plugin assets keep their own LICENSE / NOTICE files.
 
 [Documentation](docs/README.md) · [Website](https://diceframe.com) · [Issues](https://github.com/diceframe/diceframe/issues) · [Contributing](CONTRIBUTING.md) · [AGPL-3.0](LICENSE)

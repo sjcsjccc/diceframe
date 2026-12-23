@@ -49,6 +49,7 @@ from src.webui.bootstrap import (
     WebUIBootstrap,
 )
 from src.webui.access_control import WebAccessControl
+from src.webui.startup_presentation import format_ready_banner, maybe_open_webui_browser
 from src.web_transport.lifecycle import run_with_graceful_shutdown
 from src.web_transport.listeners import (
     build_listener_plan,
@@ -347,6 +348,11 @@ async def _serve(loop: asyncio.AbstractEventLoop) -> bool:
         if not started:
             raise OSError(failures[0] if failures else "没有可用的监听地址")
         await _align_internal_api(started)
+        ready_urls = _started_webui_urls(started)
+        auto_opened = maybe_open_webui_browser(ready_urls)
+        banner = format_ready_banner(ready_urls, auto_opened=auto_opened)
+        if banner:
+            print(banner, flush=True)
         stop_event = asyncio.Event()
         try:
             loop.add_signal_handler(signal.SIGINT, stop_event.set)
@@ -359,6 +365,17 @@ async def _serve(loop: asyncio.AbstractEventLoop) -> bool:
     finally:
         await runner.cleanup()
     return _restart_requested()
+
+
+def _started_webui_urls(started: list) -> list[str]:
+    urls: list[str] = []
+    seen: set[str] = set()
+    for item in started or LISTENER_PLAN:
+        url = str(item.url()).strip()
+        if url and url not in seen:
+            seen.add(url)
+            urls.append(url)
+    return urls
 
 
 def _restart_requested() -> bool:
@@ -397,11 +414,11 @@ async def _align_internal_api(started: list) -> None:
 
 if __name__ == "__main__":
     runtime_log_path = configure_runtime_logging(CONFIG_FILE.parent)
-    logger.info("运行日志写入 %s（保留 %s 天）", runtime_log_path, RETENTION_DAYS)
+    logger.info("Runtime log file: %s (retention: %s days)", runtime_log_path, RETENTION_DAYS)
     if TRANSPORT.degraded_error:
         logger.critical("%s", TRANSPORT.degraded_error)
     if not is_llm_config_ready(STATE):
-        print("请在 WebUI 的 AI 服务商与模型配置中设置主模型。")
+        print("Configure a primary AI model in WebUI Settings -> AI Providers & Models.")
     runtime_loop = asyncio.new_event_loop()
     install_runtime_exception_handler(runtime_loop)
     serve_task = runtime_loop.create_task(_serve(runtime_loop))

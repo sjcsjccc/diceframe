@@ -1,0 +1,496 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import {
+  ChevronDown,
+  ChevronUp,
+  Compass,
+  Dices,
+  Eye,
+  MessageCircleQuestion,
+  MessageSquare,
+  Mic,
+  MicOff,
+  MoreHorizontal,
+  Send,
+  Settings2,
+  Shield,
+  Sparkles,
+  Swords,
+  Wrench,
+  X,
+} from 'lucide-vue-next'
+import DfButton from '@/components/ui/DfButton.vue'
+import DfPopover from '@/components/ui/DfPopover.vue'
+import type { TableSurfaceProjection } from '@/api/types'
+import { rulesetsApi } from '@/features/rulesets/api'
+import { errorMessage } from '@/api/client'
+import ActionRecoveryBanner from '@/features/play/recovery/ActionRecoveryBanner.vue'
+import {
+  classifyRecoveryCode,
+  useActionRecovery,
+  type ActionRecoveryIdentity,
+  type ActionRecoveryRecord,
+} from '@/features/play/recovery/useActionRecovery'
+import PlayPreviewBanner from './PlayPreviewBanner.vue'
+import { useAppLocale } from '@/lib/i18n'
+import { useVoiceInput } from '@/lib/voice'
+import { useToastStore } from '@/stores/useToastStore'
+
+export interface ActionSubmitResult {
+  ok: boolean
+  code?: string
+  message?: string
+}
+
+const props = withDefaults(defineProps<{
+  gameKey: string
+  runId?: string
+  actorId?: string
+  roundNumber?: number
+  quickActions: Array<string | { label: string; text?: string; action?: string }>
+  actionDeck?: NonNullable<TableSurfaceProjection['action_deck']>
+  skills?: Array<{ name: string; value?: number }>
+  directorArmed?: boolean
+  directorText?: string
+  gmTitle: string
+  isGm?: boolean
+  isPreview?: boolean
+  delegate?: boolean
+  paused?: boolean
+  submitting?: boolean
+  boardOpen?: boolean
+  showCombatBtn?: boolean
+  combatActive?: boolean
+  combatStateVersion?: number
+  submitHandler?: (text: string, selectedSkill?: string) => Promise<ActionSubmitResult>
+}>(), {
+  isGm: false,
+  isPreview: false,
+  delegate: false,
+  combatStateVersion: 0,
+})
+
+const emit = defineEmits<{
+  submit: [text: string, selectedSkill?: string]
+  refresh: []
+  'clear-director': []
+  'free-roll': []
+  'ask-gm': []
+  'open-director': []
+  'open-ruleset': []
+  'open-preferences': []
+  'toggle-delegate': []
+}>()
+
+const FIRST_TURN_KEY = 'diceframe:onboarding:first-turn:v1'
+const { t } = useAppLocale()
+const toast = useToastStore()
+const draft = ref('')
+const selectedSkill = ref('')
+const showSuggestions = ref(true)
+const toolsOpen = ref(false)
+const localBusy = ref(false)
+const firstTurnDone = ref(false)
+try { firstTurnDone.value = localStorage.getItem(FIRST_TURN_KEY) === 'done' } catch { /* ignore */ }
+const showFirstTurnTip = computed(() =>
+  !firstTurnDone.value && !readOnlyPreview.value && !props.combatActive && Number(props.roundNumber || 1) <= 1,
+)
+function dismissFirstTurnTip() {
+  firstTurnDone.value = true
+  try { localStorage.setItem(FIRST_TURN_KEY, 'done') } catch { /* ignore */ }
+}
+const textareaRef = ref<HTMLTextAreaElement | null>(null)
+
+const recoveryIdentity = computed<ActionRecoveryIdentity>(() => ({
+  gameKey: props.gameKey || '',
+  runId: String(props.runId || 'default'),
+  actorId: String(props.actorId || 'viewer'),
+  round: Math.max(0, Number(props.roundNumber || 0)),
+}))
+
+const { snapshot, save: saveRecovery, read: readRecovery, clear: clearRecovery } = useActionRecovery(recoveryIdentity)
+const recovery = computed(() => snapshot.value?.recovery || null)
+const requiresRefresh = computed(() => recovery.value?.kind === 'refresh')
+const readOnlyPreview = computed(() => Boolean(props.isPreview && !props.delegate))
+const isBusy = computed(() => Boolean(props.submitting || localBusy.value))
+const inputDisabled = computed(() => readOnlyPreview.value || isBusy.value || requiresRefresh.value)
+
+const voice = useVoiceInput((transcript) => {
+  draft.value = draft.value.trim() ? `${draft.value.trim()} ${transcript}` : transcript
+})
+
+function draftStorageKey(key: string): string {
+  return `df_v3_action_draft_${key}`
+}
+
+watch(
+  () => [props.gameKey, props.actorId, props.roundNumber] as const,
+  ([key]) => {
+    if (!key) {
+      draft.value = ''
+      return
+    }
+    const snap = readRecovery()
+    if (snap?.draft) {
+      draft.value = snap.draft
+      return
+    }
+    try {
+      draft.value = localStorage.getItem(draftStorageKey(key)) || ''
+    } catch {
+      draft.value = ''
+    }
+  },
+  { immediate: true },
+)
+
+watch(draft, (val) => {
+  if (!props.gameKey) return
+  try {
+    if (val) localStorage.setItem(draftStorageKey(props.gameKey), val)
+    else localStorage.removeItem(draftStorageKey(props.gameKey))
+  } catch { /* ignore */ }
+  if (recovery.value) {
+    saveRecovery(val, recovery.value)
+  }
+})
+
+interface HandCardItem {
+  id: string
+  label: string
+  text: string
+  skillKey: string
+  meta: string
+  tone: string
+  icon?: unknown
+}
+
+const handCards = computed<HandCardItem[]>(() => {
+  if (props.actionDeck?.length) {
+    return props.actionDeck.map(card => ({
+      id: card.id,
+      label: card.title,
+      text: card.composer_prefill?.text || card.title,
+      skillKey: card.composer_prefill?.skill_key || '',
+      meta: [card.formula_hint, card.cost_label].filter(Boolean).join(' · '),
+      tone: card.tone || 'default',
+    }))
+  }
+  const quick = (props.quickActions || [])
+    .map((item, idx) =>
+      typeof item === 'string'
+        ? { id: `q-${idx}`, label: item, text: item, skillKey: '', meta: '', tone: 'default' }
+        : { id: `q-${idx}`, label: item.label, text: item.text || item.action || item.label, skillKey: '', meta: '', tone: 'default' },
+    )
+    .filter(item => item.label)
+  if (quick.length) return quick
+
+  return [
+    { id: 'def-1', label: t('quickActObserve'), text: t('defaultActObserve'), skillKey: '', meta: '', tone: 'default', icon: Eye },
+    { id: 'def-2', label: t('quickActExplore'), text: t('defaultActInspect'), skillKey: '', meta: '', tone: 'default', icon: Compass },
+    { id: 'def-3', label: t('quickActTalk'), text: t('defaultActTalk'), skillKey: '', meta: '', tone: 'default', icon: MessageSquare },
+    { id: 'def-4', label: t('quickActPrepare'), text: t('defaultActRest'), skillKey: '', meta: '', tone: 'default', icon: Shield },
+  ]
+})
+
+function clearDraftAndRecovery() {
+  draft.value = ''
+  selectedSkill.value = ''
+  clearRecovery()
+  if (props.gameKey) {
+    try { localStorage.removeItem(draftStorageKey(props.gameKey)) } catch { /* ignore */ }
+  }
+}
+
+async function send() {
+  const val = draft.value.trim()
+  if (!val || inputDisabled.value) return
+
+  // P1-08: Combat mode submits authoritative `combat.message` intent
+  if (props.combatActive) {
+    localBusy.value = true
+    try {
+      await rulesetsApi.submitIntent(props.gameKey, {
+        intent_id: globalThis.crypto?.randomUUID?.() || `combat-msg-${Date.now()}`,
+        type: 'combat.message',
+        expected_version: props.combatStateVersion,
+        text: val,
+      })
+      clearDraftAndRecovery()
+      emit('refresh')
+    } catch (err) {
+      toast.error(errorMessage(err))
+    } finally {
+      localBusy.value = false
+    }
+    return
+  }
+
+  // P0-12: NEVER clear draft synchronously; clear ONLY after confirmed success!
+  if (props.submitHandler) {
+    localBusy.value = true
+    clearRecovery()
+    try {
+      const result = await props.submitHandler(val, selectedSkill.value || undefined)
+      if (result.ok) {
+        dismissFirstTurnTip()
+        clearDraftAndRecovery()
+      } else {
+        const code = classifyRecoveryCode(result.code)
+        const rec: ActionRecoveryRecord = {
+          code,
+          message: result.message || t('requestFailed'),
+          kind: code === 'ROUND_PROCESSING_FAILED' || code === 'UNKNOWN' ? 'editable' : 'refresh',
+          createdAt: Date.now(),
+        }
+        saveRecovery(val, rec)
+      }
+    } finally {
+      localBusy.value = false
+    }
+    return
+  }
+
+  dismissFirstTurnTip()
+  emit('submit', val, selectedSkill.value || undefined)
+}
+
+function handleRecoveryRefresh() {
+  clearRecovery()
+  emit('refresh')
+}
+
+function focusInput() {
+  textareaRef.value?.focus()
+}
+
+function useCard(text: string, skillKey = '') {
+  if (inputDisabled.value) return
+  if (skillKey) selectedSkill.value = skillKey
+  if (!draft.value.trim()) draft.value = text
+  else if (!draft.value.includes(text)) draft.value = `${draft.value.trim()}；${text}`
+}
+
+function onKeydown(e: KeyboardEvent) {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault()
+    void send()
+  }
+}
+</script>
+
+<template>
+  <div data-guide-target="play-composer" class="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--glass-bg-strong)] backdrop-blur-xl px-4 md:px-6 py-3">
+    <div class="mx-auto w-full max-w-[840px] space-y-2.5">
+      <!-- Director Steer Armed Banner (GM-visible) -->
+      <div
+        v-if="isGm && directorArmed"
+        class="rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 flex items-center justify-between gap-2 text-xs text-[var(--accent-strong)]"
+      >
+        <span class="inline-flex items-center gap-1.5 min-w-0 truncate">
+          <Compass class="h-3.5 w-3.5 shrink-0" />
+          <strong class="shrink-0">{{ t('directorSteerActive') }}</strong>
+          <span v-if="directorText" class="text-[var(--text-secondary)] truncate">· {{ directorText }}</span>
+        </span>
+        <button
+          type="button"
+          class="shrink-0 inline-flex items-center gap-1 text-[11px] hover:underline cursor-pointer"
+          @click="emit('clear-director')"
+        >
+          <X class="h-3 w-3" />
+          <span>{{ t('directorClear') }}</span>
+        </button>
+      </div>
+
+      <!-- High-Frequency Turn Controls Bar (P0-10 clean toolbar) -->
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <div class="flex items-center gap-2">
+          <span
+            v-if="combatActive"
+            class="h-7 px-2.5 rounded-lg border border-[var(--danger)]/45 bg-[var(--danger-soft)] text-[11px] font-bold text-[var(--danger)] inline-flex items-center gap-1.5"
+          >
+            <Swords class="h-3.5 w-3.5" />
+            <span>{{ t('combatModeTitle') }}</span>
+          </span>
+          <button
+            v-else
+            type="button"
+            class="h-8 px-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent-border)] inline-flex items-center gap-1 cursor-pointer"
+            @click="showSuggestions = !showSuggestions"
+          >
+            <span>{{ t('quickActions') }}</span>
+            <ChevronUp v-if="showSuggestions" class="h-3.5 w-3.5" />
+            <ChevronDown v-else class="h-3.5 w-3.5" />
+          </button>
+          <select
+            v-if="skills?.length && !combatActive"
+            v-model="selectedSkill"
+            class="h-8 max-w-[160px] rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2 text-xs text-[var(--text-secondary)] outline-none focus:border-[var(--accent-border)]"
+          >
+            <option value="">{{ t('selectedSkillAuto') }}</option>
+            <option v-for="sk in skills" :key="sk.name" :value="sk.name">
+              {{ sk.name }}{{ sk.value !== undefined ? ` (${sk.value})` : '' }}
+            </option>
+          </select>
+          <span v-if="paused" class="text-xs text-[var(--warning)] font-medium">
+            {{ t('gamePausedHint') }}
+          </span>
+        </div>
+
+        <div class="flex items-center gap-1.5">
+          <button
+            v-if="showCombatBtn && !combatActive"
+            type="button"
+            class="h-8 px-3 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] text-xs font-semibold text-[var(--accent-strong)] hover:brightness-110 inline-flex items-center gap-1.5 cursor-pointer"
+            @click="emit('open-ruleset')"
+          >
+            <Swords class="h-3.5 w-3.5" />
+            <span>{{ t('combatToolsBtn') }}</span>
+          </button>
+          <button
+            type="button"
+            class="h-8 px-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent-border)] inline-flex items-center gap-1.5 cursor-pointer"
+            @click="emit('free-roll')"
+          >
+            <Dices class="h-3.5 w-3.5 text-[var(--accent-strong)]" />
+            <span>{{ t('freeRoll') }}</span>
+          </button>
+          <button
+            type="button"
+            class="h-8 px-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent-border)] inline-flex items-center gap-1.5 cursor-pointer"
+            @click="emit('ask-gm')"
+          >
+            <MessageCircleQuestion class="h-3.5 w-3.5 text-[var(--accent-strong)]" />
+            <span>{{ t('askGmWithTitle', { title: gmTitle }) }}</span>
+          </button>
+          <button
+            v-if="isGm"
+            type="button"
+            class="hidden sm:inline-flex h-8 px-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent-border)] items-center gap-1.5 cursor-pointer"
+            @click="emit('open-director')"
+          >
+            <Compass class="h-3.5 w-3.5 text-[var(--accent-strong)]" />
+            <span>{{ t('directorSteer') }}</span>
+          </button>
+
+          <DfPopover v-model:open="toolsOpen" side="top" align="end" content-class="w-48 space-y-0.5">
+            <template #trigger>
+              <button
+                type="button"
+                class="h-8 px-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent-border)] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Wrench class="h-3.5 w-3.5" />
+                <MoreHorizontal class="h-3 w-3" />
+              </button>
+            </template>
+            <button type="button" class="w-full flex items-center gap-2 px-2.5 h-8 rounded-lg text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer" @click="toolsOpen = false; emit('open-ruleset')">
+              <Swords class="h-3.5 w-3.5 text-[var(--accent-strong)]" />
+              <span>{{ t('playRulesetTools') }}</span>
+            </button>
+            <button v-if="isGm" type="button" class="sm:hidden w-full flex items-center gap-2 px-2.5 h-8 rounded-lg text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer" @click="toolsOpen = false; emit('open-director')">
+              <Compass class="h-3.5 w-3.5 text-[var(--accent-strong)]" />
+              <span>{{ t('directorSteer') }}</span>
+            </button>
+            <button type="button" class="w-full flex items-center gap-2 px-2.5 h-8 rounded-lg text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer" @click="toolsOpen = false; emit('open-preferences')">
+              <Settings2 class="h-3.5 w-3.5 text-[var(--accent-strong)]" />
+              <span>{{ t('tabSessionPrefs') }}</span>
+            </button>
+          </DfPopover>
+        </div>
+      </div>
+
+      <!-- Slot for Lane E's Authoritative Combat Action Toolbar -->
+      <slot v-if="combatActive" name="combat-toolbar" />
+
+      <!-- Non-blocking First-Turn Newcomer Tip (auto-dismissed permanently on first message) -->
+      <div
+        v-if="showFirstTurnTip"
+        data-testid="first-turn-tip"
+        class="rounded-xl border border-[var(--accent-border)]/70 bg-[var(--accent-soft)]/35 px-3 py-1.5 flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)]"
+      >
+        <span class="inline-flex items-center gap-1.5 min-w-0">
+          <Sparkles class="h-3.5 w-3.5 text-[var(--accent-strong)] shrink-0" />
+          <span class="truncate">{{ t('firstTurnQuickTip') }}</span>
+        </span>
+        <button
+          type="button"
+          class="shrink-0 h-5 w-5 rounded-md grid place-items-center text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+          :title="t('close')"
+          @click="dismissFirstTurnTip"
+        >
+          <X class="h-3 w-3" />
+        </button>
+      </div>
+
+      <!-- Single-Row Action Hand Deck / Quick Suggestions -->
+      <div
+        v-if="!combatActive && showSuggestions && handCards.length"
+        class="flex items-center gap-1.5 overflow-x-auto pb-0.5"
+      >
+        <button
+          v-for="item in handCards"
+          :key="item.id"
+          type="button"
+          :disabled="inputDisabled"
+          class="shrink-0 h-7 px-3 rounded-full border text-xs transition-colors inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          :class="item.tone === 'danger' || item.tone === 'combat'
+            ? 'border-[color-mix(in_srgb,var(--danger)_40%,transparent)] bg-[var(--danger-soft)] text-[var(--danger)]'
+            : item.tone === 'magic' || item.tone === 'accent'
+              ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-strong)]'
+              : 'border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--accent-strong)]'"
+          @click="useCard(item.text, item.skillKey)"
+        >
+          <component :is="item.icon" v-if="item.icon" class="h-3 w-3 text-[var(--accent-strong)] shrink-0" />
+          <span>{{ item.label }}</span>
+          <span v-if="item.meta" class="font-mono text-[10.5px] opacity-80">{{ item.meta }}</span>
+        </button>
+      </div>
+
+      <!-- Owner Preview / Delegate Seat Banner (P0-11) -->
+      <PlayPreviewBanner v-if="isPreview" :delegate="delegate" @toggle-delegate="emit('toggle-delegate')" />
+
+      <!-- Action Recovery Banner (P0-12) -->
+      <ActionRecoveryBanner
+        v-if="recovery"
+        :message="recovery.message"
+        :requires-refresh="requiresRefresh"
+        @refresh="handleRecoveryRefresh"
+        @focus="focusInput"
+      />
+
+      <p v-if="voice.error.value" class="text-[11px] text-[var(--danger)] px-1">{{ voice.error.value }}</p>
+
+      <!-- Textarea + Voice Mic + Send Button -->
+      <div class="flex items-end gap-2 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface-2)]/90 p-2 sm:p-2.5 focus-within:border-[var(--accent-strong)] focus-within:ring-2 focus-within:ring-[var(--accent-soft)] transition-all">
+        <textarea
+          ref="textareaRef"
+          v-model="draft"
+          rows="2"
+          :disabled="inputDisabled"
+          :placeholder="combatActive ? t('combatModePlaceholder') : (showFirstTurnTip ? t('firstTurnActionPlaceholder') : t('actionInputPlaceholder'))"
+          class="flex-1 min-w-0 min-h-[44px] bg-transparent px-1.5 py-1 text-[13.5px] sm:text-[14px] leading-snug text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none resize-none max-h-36 disabled:opacity-60"
+          @keydown="onKeydown"
+        />
+        <button
+          type="button"
+          :disabled="inputDisabled && !voice.recording.value"
+          :title="voice.recording.value ? t('voiceInputStop') : t('voiceInputStart')"
+          class="h-10 px-2.5 rounded-xl border transition-colors inline-flex items-center gap-1 text-xs cursor-pointer shrink-0 disabled:opacity-50"
+          :class="voice.recording.value
+            ? 'border-[var(--danger)] bg-[var(--danger-soft)] text-[var(--danger)]'
+            : 'border-[var(--border-subtle)] bg-[var(--bg-surface-1)] text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--accent-strong)]'"
+          @click="voice.toggle()"
+        >
+          <MicOff v-if="voice.recording.value" class="h-4 w-4" />
+          <Mic v-else class="h-4 w-4" />
+          <span v-if="voice.recording.value" class="font-mono tabular-nums">{{ voice.seconds.value }}s</span>
+          <span v-else-if="voice.transcribing.value">{{ t('voiceTranscribing') }}</span>
+        </button>
+        <DfButton variant="primary" size="md" :loading="isBusy" :disabled="!draft.trim() || inputDisabled" @click="send">
+          <Send class="h-4 w-4" />
+          <span>{{ combatActive ? t('send') : t('actAction') }}</span>
+        </DfButton>
+      </div>
+    </div>
+  </div>
+</template>

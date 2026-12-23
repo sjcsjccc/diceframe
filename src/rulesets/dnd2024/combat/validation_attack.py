@@ -7,7 +7,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 from ..character.attunement import AttunementError, canonical_item_ref, inventory_ref_counts, owned_ref_counts
+from ..character.item_targets import item_definition_id
+from ..items.composition import resolve_weapon_profile
 from ..features.attack_declarations import light_extra_attack_source
+from .equipment_view import equipped_base_ref, weapon_identity
 from .weapon_masteries import WEAPON_MASTERY_FEATURE_ID, cleave_grant, nick_active
 from ..features.attack_declarations import (
     BRUTAL_STRIKE, CUNNING_STRIKE_EFFECTS_KEY, LIGHT_EXTRA_ATTACK, STUNNING_STRIKE,
@@ -16,13 +19,16 @@ from ..features.attack_declarations import (
 )
 from .primitives import (
     CombatIntentError,
-    rider_attack_kind,
     save_action_target_size_error,
     size_at_most_step,
     two_handed_weapon_refs,
+    weapon_attack_is_ranged,
     world_minutes,
 )
+from .attack_budget import spend_attack_budget, starts_new_attack_budget
 from .check_modes import effective_speed, marked_target_id
+from .obscurement import zone_speed_halved
+from .environment import wall_cover_row
 from .hands import apply_swap
 
 
@@ -56,6 +62,7 @@ class CombatValidationAttackMixin:
         ) -> None:
             ...
         _validate_sacred_weapon: Any
+        _validate_pact_weapon_damage: Any
         _declared_action: Any
         _multiattack_parts: Any
         _attack_check_mode: Any
@@ -88,8 +95,22 @@ class CombatValidationAttackMixin:
         ):
             raise CombatIntentError("a shield in the other hand blocks two-handed use")
 
-    def _is_weapon_ref(self, ref: str) -> bool:
-        return str(ref).removeprefix("item:") in self.catalog.weapons
+    def _is_weapon_ref(
+        self, ref: str, actor: dict[str, Any] | None = None,
+    ) -> bool:
+        return self._weapon_profile(actor, ref) is not None
+
+    def _weapon_profile(self, actor: dict[str, Any] | None, ref: str) -> Any:
+        """The weapon profile a carried ref names (layers resolve to base)."""
+
+        if item_definition_id(ref) in self.catalog.weapons:
+            return self.catalog.weapons[item_definition_id(ref)]
+        base_item = equipped_base_ref(actor or {}, ref)
+        if not base_item:
+            return None
+        return resolve_weapon_profile(
+            self.bundle, self.catalog.weapons, ref, base_item,
+        )
 
     def _two_handed_refs(self, actor: dict[str, Any]) -> set[str]:
         """Carried refs whose weapon needs both hands (mounted exception aside)."""
@@ -112,17 +133,48 @@ class CombatValidationAttackMixin:
         if actor["kind"] not in {"player", "companion"}:
             raise CombatIntentError("weapon_swap is not available to this actor")
         carried = {str(ref) for ref in actor.get("equipment_refs") or []}
+        addressed: dict[str, list[str]] = {}
+        for entry in actor.get("equipment_items") or []:
+            if not isinstance(entry, dict):
+                continue
+            base = str(entry.get("item_ref") or "")
+            instance_id = str(entry.get("instance_id") or "")
+            if base and instance_id:
+                addressed.setdefault(base, []).append(f"{base}@{instance_id}")
+        for refs in addressed.values():
+            carried.update(refs)
+
+        def resolve_swap_ref(value: str) -> str:
+            if not value or "@" in value:
+                return value
+            options = addressed.get(value) or []
+            if len(options) == 1:
+                return options[0]
+            if len(options) > 1:
+                raise CombatIntentError(
+                    f"{value} has {len(options)} instances; declare {value}@inst-<n>"
+                )
+            return value
+
+        normalized = swap
         if isinstance(swap, dict):
             draw = str(swap.get("draw") or "")
             stow = str(swap.get("stow") or "")
-            if draw and draw not in carried:
-                raise CombatIntentError("weapon to draw is not carried")
-            if stow and not self._is_weapon_ref(stow):
-                raise CombatIntentError(
-                    "only a weapon can be stowed as part of an attack"
-                )
+            if draw:
+                draw = resolve_swap_ref(draw)
+                if draw not in carried:
+                    raise CombatIntentError("weapon to draw is not carried")
+            if stow:
+                stow = resolve_swap_ref(stow)
+                if not self._is_weapon_ref(stow, actor):
+                    raise CombatIntentError(
+                        "only a weapon can be stowed as part of an attack"
+                    )
+            normalized = {**swap, **({"draw": draw} if swap.get("draw") else {}),
+                          **({"stow": stow} if swap.get("stow") else {})}
         hands, error = apply_swap(
-            actor.get("hands"), swap, two_handed_refs=self._two_handed_refs(actor),
+            actor.get("hands"), normalized,
+            two_handed_refs=self._two_handed_refs(actor),
         )
         if error:
             raise CombatIntentError(error)
@@ -146,15 +198,59 @@ class CombatValidationAttackMixin:
                 ref = str(hands.get(side) or "")
                 if not ref or ref == weapon_ref:
                     continue
-                item = self.bundle.get("item", ref.removeprefix("item:")) or {}
+                item = self.bundle.get("item", item_definition_id(ref)) or {}
                 if item.get("item_type") == "shield":
                     return True
             return False
         for ref in actor.get("equipment_refs") or []:
-            item = self.bundle.get("item", str(ref).removeprefix("item:")) or {}
+            item = self.bundle.get("item", item_definition_id(str(ref))) or {}
             if item.get("item_type") == "shield":
                 return True
         return False
+
+    def _validate_pact_attack_budget(
+        self, combat: dict[str, Any], actor: dict[str, Any], intent: dict[str, Any],
+        weapon: dict[str, Any],
+    ) -> None:
+        """Thirsting Blade's extra attacks may only be paid with the pact weapon.
+
+        "You gain the Extra Attack feature for your pact weapon only": once the
+        bonded weapon has opened this action's budget, the attacks left in it
+        belong to that weapon, and switching to another one would spend them on
+        a weapon the invocation never covered.
+
+        Only attacks that pay the Attack action are checked -- an opportunity
+        attack, a granted strike and the bonus-action Light attack are not part
+        of this budget at all, which is what ``spends_attack_action`` says.  The
+        three attack intents that are also not the Attack action's own attacks
+        (the Light extra attack, Cleave, Horde Breaker's second attack) are named
+        here so a fourth one cannot silently inherit the restriction.
+
+        An attack made with a non-pact weapon while the action is still unspent
+        opens a *new* budget and gets the class table's number, so there is
+        nothing to refuse: the restriction exists only inside an open budget.
+        """
+
+        if actor["kind"] not in {"player", "companion"} or weapon.get("pact_weapon"):
+            return
+        if (
+            declaration_value(intent, LIGHT_EXTRA_ATTACK)
+            or intent.get("cleave_from")
+            or intent.get("second_target_of")
+        ):
+            return
+        economy = combat.get("economy") or {}
+        # 与 reducer_economy 同一判据：这一次攻击开新额度，当且仅当它不由
+        # ``action`` 付款（Action Surge 先花 surge_action；Bonus Action 的
+        # 攻击不在这份预算里），或者上一个 Attack action 的额度已经用完。
+        # 只看 ``action > 0 or surge_action > 0`` 会把"surge_action 还在、
+        # 旧额度也还在"误判成必开新额度，而 reducer 那里会去扣旧额度。
+        if starts_new_attack_budget(economy, self._spend_action_resource(combat, verb="attack")):
+            return
+        if spend_attack_budget(economy, pact_weapon=False) is None:
+            raise CombatIntentError(
+                "the attacks left in this action are for your pact weapon only"
+            )
 
     def _validate_loading(
         self, combat: dict[str, Any], actor: dict[str, Any], intent: dict[str, Any],
@@ -174,7 +270,7 @@ class CombatValidationAttackMixin:
             return
         resource = (
             "bonus_action" if declaration_value(intent, LIGHT_EXTRA_ATTACK)
-            else self._spend_action_resource(combat)
+            else self._spend_action_resource(combat, verb="attack")
         )
         record = (combat.get("loading_shots") or {}).get(str(actor["actor_id"]))
         if not isinstance(record, dict):
@@ -244,7 +340,7 @@ class CombatValidationAttackMixin:
                 raise CombatIntentError(
                     "the Dual Wielder extra attack needs the feat"
                 )
-            catalog_weapon = self.catalog.weapons.get(ref.removeprefix("item:")) or {}
+            catalog_weapon = self._weapon_profile(actor, ref) or {}
             if bool(catalog_weapon.get("ranged")) or bool(catalog_weapon.get("two_handed")):
                 raise CombatIntentError(
                     "a Dual Wielder's extra attack must use a melee weapon "
@@ -264,13 +360,16 @@ class CombatValidationAttackMixin:
             )
         # 参照点是"触发这次追加的那次攻击所用的武器"。同一把武器不能给自己做
         # 参照（无论本回合用它打过几次），非 Light 武器也不是合法参照 —— 两条
-        # 都由这一个过滤表达，不做集合比较、不取末项。
+        # 都由这一个过滤表达，不做集合比较、不取末项。比较按武器定义 id：同款
+        # 两个实例仍是"同一把武器"；通用附魔层按基座定义比（同层的短剑 +1 与
+        # 弯刀 +1 是两把武器，不能都坍缩成附魔层自己的 id）。
         enabling = [
             str(used)
             for used in record.get("weapon_refs") or []
-            if str(used) != ref
+            if weapon_identity(actor, self.bundle, str(used))
+            != weapon_identity(actor, self.bundle, ref)
             and bool(
-                (self.catalog.weapons.get(str(used).removeprefix("item:")) or {}).get("light")
+                (self._weapon_profile(actor, str(used)) or {}).get("light")
             )
         ]
         if not enabling:
@@ -465,6 +564,7 @@ class CombatValidationAttackMixin:
 
     def _validate_attack(
         self, instance: Any, combat: dict[str, Any], intent: dict[str, Any], actor: dict[str, Any],
+        *, spends_attack_action: bool = True,
     ) -> None:
         character = self._feature_character(actor)
         error = validate_uses(self.features, character, intent, "attack")
@@ -477,6 +577,10 @@ class CombatValidationAttackMixin:
         target_side = str(target.get("side") or "")
         if target_side == actor_side or target["hp"] <= 0:
             raise CombatIntentError("attack target must be a living hostile actor")
+        if wall_cover_row(combat, str(actor["actor_id"]), target_id) is not None:
+            # Total cover is not "+5 AC", it is "cannot be targeted directly";
+            # the ladder in `cover.py` says so and this is that half of it.
+            raise CombatIntentError("a wall blocks the line to that target")
         conditions = self._effective_conditions(instance, combat, actor)
         if target_id in self._restriction_sources(conditions, "cannot_attack_source"):
             raise CombatIntentError(
@@ -514,6 +618,9 @@ class CombatValidationAttackMixin:
         self._validate_loading(combat, actor, intent, weapon)
         self._validate_lucky_spend(instance, intent, actor)
         self._validate_sacred_weapon(intent, actor, weapon, combat)
+        self._validate_pact_weapon_damage(intent, actor, weapon)
+        if spends_attack_action:
+            self._validate_pact_attack_budget(combat, actor, intent, weapon)
         distance = self._distance(combat, actor["actor_id"], target_id)
         normal_range = int(weapon.get("thrown_range") or weapon.get("range", 5))
         long_range = int(weapon.get("long_range") or normal_range)
@@ -539,6 +646,7 @@ class CombatValidationAttackMixin:
                 speed=effective_speed(
                     self.catalog.conditions, actor.get("conditions") or {},
                     max(0, int(actor.get("speed", 0) or 0)),
+                    zone_halved=zone_speed_halved(combat, str(actor["actor_id"])),
                 ),
             )
             if error:
@@ -561,6 +669,8 @@ class CombatValidationAttackMixin:
         target = self._actor_view(instance, combat, target_id)
         if str(target.get("side") or "") == str(actor.get("side") or "") or target["hp"] <= 0:
             raise CombatIntentError("attack target must be a living hostile actor")
+        if wall_cover_row(combat, str(actor["actor_id"]), target_id) is not None:
+            raise CombatIntentError("a wall blocks the line to that target")
         # 字段闭集：`second_target_of` 是 Horde Breaker 的免费第二击通道，
         # 让它出现在 Multiattack 上等于白送一次动作；其余字段（换手、双手、
         # Lucky）都只属于玩家武器意图。
@@ -686,6 +796,7 @@ class CombatValidationAttackMixin:
                     ability=self.attack_ability(actor, weapon),
                     declared_reckless=bool(reckless),
                     spend_luck=bool(intent.get("spend_luck")),
+                    melee=not weapon_attack_is_ranged(weapon, distance),
                 )
                 if any(
                     str(row.get("mode") or "") == "disadvantage"
@@ -774,14 +885,18 @@ class CombatValidationAttackMixin:
         must fail the intent, not quietly produce a plain hit.
         """
 
+        if "rider_damage_type" in intent:
+            # S0-HT1：命中附伤改为命中后窗口里的触发选项，预声明键不再接受。
+            raise CombatIntentError(
+                "rider_damage_type is no longer accepted; choose hit triggers in the hit trigger window"
+            )
         unarmed_type = intent.get("unarmed_damage_type")
-        rider_type = intent.get("rider_damage_type")
         stunning = declaration_value(intent, STUNNING_STRIKE)
         if intent.get("open_hand_choice") is not None:
             raise CombatIntentError(
                 "open hand technique applies only to Flurry of Blows attacks"
             )
-        if unarmed_type is None and rider_type is None and stunning is None:
+        if unarmed_type is None and stunning is None:
             return
         weapon = self._declared_attack(actor, intent)
         if weapon is None:
@@ -799,32 +914,6 @@ class CombatValidationAttackMixin:
             if unarmed_type not in allowed:
                 raise CombatIntentError(
                     "the declared unarmed damage type is not available"
-                )
-
-        if rider_type is not None:
-            allowed_types: set[str] = set()
-            kind = rider_attack_kind(weapon)
-            for feature_id in ("divine_strike", "primal_strike"):
-                if not self.features.has_feature(character, feature_id):
-                    continue
-                kinds = {
-                    str(value) for value in self.features.feature_value(
-                        character, feature_id, "attack_kinds", [],
-                    ) or []
-                }
-                if kind not in kinds and not (
-                    kind != "unarmed_strike" and "weapon" in kinds
-                ):
-                    # 这一击不在该 rider 的 attack_kinds 里：声明它就是声明了一件
-                    # 结算期会静默丢掉的事，必须当场拒绝。
-                    continue
-                values = self.features.feature_value(
-                    character, feature_id, "damage_types", [],
-                ) or []
-                allowed_types.update(str(value) for value in values)
-            if rider_type not in allowed_types:
-                raise CombatIntentError(
-                    "the declared rider damage type is not available"
                 )
 
         if stunning is not None:

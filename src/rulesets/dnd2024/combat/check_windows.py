@@ -46,11 +46,13 @@ from .action_adapter import roll_damage_node_with_trace
 from .check_modes import mode_from_sources
 from .effect_items import ORDER_HIDE, EffectSource, render_effect
 from .primitives import (
+    SPECIES_RETALIATION_KEY,
     CombatIntentError,
     actor_kind,
     canonical as _canonical,
     player_actor as _player_actor,
 )
+from .species_effects import carry_species_retaliation
 
 
 CHECK_WINDOW_DECISION = "check_window"
@@ -1233,6 +1235,13 @@ class CombatCheckWindowsMixin:
 
         settlement = deepcopy(decision.get("settlement") or {})
         code = str(decision["window_code"])
+        escape_condition = (
+            str(settlement.get("condition") or "")
+            if str(settlement.get("kind") or "") == "escape" else ""
+        )
+        if escape_condition:
+            check["condition"] = escape_condition
+            check["source_actor_id"] = str(settlement.get("source_actor_id") or "")
         events.append(check)
         if spent and not check.get("success") and code in {
             "peerless_skill_check", "tactical_mind",
@@ -1272,16 +1281,24 @@ class CombatCheckWindowsMixin:
             events.append({"type": "dnd2024.decision.pending", **next_window})
             return events
         if check.get("success") and str(settlement.get("kind") or "") == "hide":
-            # Hide 的隐匿规则：条件码、时长与"攻击/施法即暴露"都是机制，
+            # Hide 的隐匿规则：条件码、时长与"攻击/造成伤害/施法即暴露"都是机制，
             # 所以在代码里构造 item；事件仍由同一个渲染器拼。
             events.extend(render_effect(
                 {"condition": {"code": "invisible"},
                  "lifetime": {"duration": "combat",
-                              "ends_on": ["attack_roll", "spell_cast"]}},
+                              "ends_on": ["attack_roll", "damage_dealt", "spell_cast"]}},
                 target_id=str(decision["actor_id"]),
                 source_actor_id=str(decision["actor_id"]),
                 source=EffectSource(order=ORDER_HIDE),
             ))
+        if escape_condition and check.get("success"):
+            # Escape 的后果与直通路径一致：成功的挣脱移除该条件。窗口只改变
+            # 检定掷骰的结局，不改变成功之后发生什么事。
+            events.append({
+                "type": "condition.removed",
+                "target_id": str(decision["actor_id"]),
+                "condition": escape_condition,
+            })
         return events
 
     def _check_total(self, check: dict[str, Any], natural: int) -> int:
@@ -1296,6 +1313,7 @@ class CombatCheckWindowsMixin:
             int(natural)
             + int(check.get("modifier", 0) or 0)
             + int(check.get("check_bonus", 0) or 0)
+            + int(check.get("saving_throw_bonus", 0) or 0)
             + int(check.get("aura_bonus", 0) or 0)
             + int(check.get("window_bonus", 0) or 0)
             - int(check.get("check_penalty", 0) or 0)
@@ -1731,8 +1749,9 @@ class CombatCheckWindowsMixin:
             })
         remaining = [tuple(row) for row in settlement.get("remaining") or []]
         if remaining:
+            # `_save_repeat_events`，不是不存在的 `_repeat_save_events`。
             events.extend(
-                self._repeat_save_events(
+                self._save_repeat_events(
                     instance, combat, actor_id, rng, pending=remaining,
                 )
             )
@@ -1775,6 +1794,7 @@ class CombatCheckWindowsMixin:
         next_decision = decision.get("next_decision")
         if isinstance(next_decision, dict):
             next_decision = deepcopy(next_decision)
+            carry_species_retaliation(decision, next_decision)
             if spent:
                 held = next_decision.get("damage_event")
                 if isinstance(held, dict):
@@ -1791,6 +1811,7 @@ class CombatCheckWindowsMixin:
         events.extend(self._resolve_committed_hit(
             instance, combat, str(decision["attacker_id"]), target, damage_event,
             int(damage_event["amount"]), rng,
+            deferred_retaliation=decision.get(SPECIES_RETALIATION_KEY),
         ))
         return events
 
@@ -1854,14 +1875,31 @@ class CombatCheckWindowsMixin:
                 })
         next_decision = decision.get("next_decision")
         if isinstance(next_decision, dict):
+            next_decision = deepcopy(next_decision)
+            carry_species_retaliation(decision, next_decision)
+            held = next_decision.get("damage_event")
+            if isinstance(held, dict):
+                # 后面的命中触发窗口持有同一份伤害：重掷结果（以及记账）必须
+                # 在它提交前写进去，否则 Savage 的重掷会被提交路径丢掉。
+                held["amount"] = int(damage_event["amount"])
+                held["delta"] = -int(damage_event["amount"])
+                if "rolls" in damage_event:
+                    held["rolls"] = list(damage_event["rolls"])
+                for key in (
+                    "damage_rerolls", "damage_reroll_picked",
+                    "damage_reroll_source", "feature_uses",
+                ):
+                    if key in damage_event:
+                        held[key] = deepcopy(damage_event[key])
             events.append({
-                "type": "dnd2024.decision.pending", **deepcopy(next_decision),
+                "type": "dnd2024.decision.pending", **next_decision,
             })
             return events
         target = self._actor_view(instance, combat, str(decision["target_id"]))
         events.extend(self._resolve_committed_hit(
             instance, combat, str(decision["actor_id"]), target, damage_event,
             int(damage_event["amount"]), rng,
+            deferred_retaliation=decision.get(SPECIES_RETALIATION_KEY),
         ))
         return events
 

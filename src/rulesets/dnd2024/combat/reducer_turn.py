@@ -128,6 +128,9 @@ def _reduce_combat_started(
         "mark_damage_history": [],
         "mounted": deepcopy(event.get("mounted") or {}),
     }
+    surprise = event.get("surprise")
+    if isinstance(surprise, dict):
+        state["combat"]["surprise"] = deepcopy(surprise)
     if str(event.get("position_mode") or "") == spatial.POSITION_MODE_GRID:
         # 加法字段：旧事件没有 board，仍按 theater 重放，绝不猜二维。
         try:
@@ -161,11 +164,14 @@ def _reduce_combat_ended(
         canonical = companion.get("ruleset_character") if isinstance(companion, dict) else None
         if isinstance(canonical, dict):
             party.append(canonical)
+    for record in ((state.get("party") or {}).get("summons") or {}).values():
+        if isinstance(record, dict):
+            party.append(record)
     for character in party:
         conditions = character.get("conditions") or {}
         for condition_id in [
             key for key, value in conditions.items()
-            # 持久狂怒是"10 分钟"而不是"到战斗结束"：结束一场战斗
+            # 持久狂暴是"10 分钟"而不是"到战斗结束"：结束一场战斗
             # 不在官方提前结束条件里，仍在期限内的它必须留下来。
             if not (
                 isinstance(value, dict)
@@ -219,17 +225,9 @@ def _reduce_turn_advanced(
     )
     combat["round"] = int(event["round"])
     combat["turn_index"] = int(event["turn_index"])
-    zones = combat.get("zones") or {}
-    for zone_id, zone in list(zones.items()):
-        rounds = int(zone.get("rounds_left", 0) or 0)
-        if rounds <= 0:
-            continue
-        left = rounds - 1
-        if left <= 0:
-            zones.pop(zone_id, None)
-            combat.setdefault("expired_zones", []).append(zone_id)
-        else:
-            zone["rounds_left"] = left
+    # 区域寿命不在这里扣：`turn.advanced` 每人一次，而时长单位是轮。区域存
+    # `expires_at_round` / `expires_at_minute`，由 `_zone_expiry_events` 到点
+    # 发 `zone.removed`（见 `spells.duration.zone_deadlines`）。
     combat["economy"] = deepcopy(event["economy"])
     # 换回合：整份 economy 被新的替换，``capabilities_used`` 里的
     # "本回合一次"标记随之消失，不需要单独的清理。

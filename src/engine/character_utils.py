@@ -372,11 +372,43 @@ def record_death_save_failures(
     return "recorded"
 
 
+def _character_hp(character_sheet: dict) -> int | float | None:
+    """Canonical HP first, then the legacy display copy; None when absent."""
+    canonical = character_sheet.get("ruleset_character")
+    if isinstance(canonical, dict):
+        resources = canonical.get("resources")
+        if isinstance(resources, dict) and "hp" in resources:
+            hp = resources.get("hp")
+            if isinstance(hp, dict):
+                hp = hp.get("current")
+            if isinstance(hp, (int, float)) and not isinstance(hp, bool):
+                return hp
+    resources = character_sheet.get("resources")
+    if isinstance(resources, dict):
+        hp = resources.get("hp")
+        if isinstance(hp, dict):
+            hp = hp.get("current")
+        if isinstance(hp, (int, float)) and not isinstance(hp, bool):
+            return hp
+    hp = character_sheet.get("hp")
+    if isinstance(hp, (int, float)) and not isinstance(hp, bool):
+        return hp
+    return None
+
+
 def is_conscious(character_sheet: dict) -> bool:
-    """角色是否能行动：未死亡且未昏迷（稳定者仍昏迷，不能行动）。"""
-    return not character_sheet.get("deceased") and str(
-        character_sheet.get("status") or ""
-    ) not in {"downed", "stable"}
+    """角色是否能行动：未死亡、未昏迷（稳定者仍昏迷），且 HP 大于 0。
+
+    显示层的 ``deceased`` / ``status`` 与 HP（优先 canonical
+    ``ruleset_character.resources.hp``，其次旧显示副本）任一表明失能即视为
+    不能行动：旧存档或写回顺序曾让 ``status`` 停在 ``active`` 而 HP 已是 0。
+    """
+    if character_sheet.get("deceased"):
+        return False
+    if str(character_sheet.get("status") or "") in {"downed", "stable"}:
+        return False
+    hp = _character_hp(character_sheet)
+    return hp is None or hp > 0
 
 
 def apply_death_save(character_sheet: dict, roll_value: int, round_number: int | None = None) -> str:
@@ -497,10 +529,12 @@ def roll_attributes(
     """随机生成一组属性值，总和尽可能接近 total，并尊重每个属性的上下限。
 
     规则为每个属性都声明了掷骰式（如 CoC 7e 的 3d6×5）时按掷骰式生成，
-    不再凑总和：这是规则书的随机建卡方式。
+    但结果仍受 total 上限约束：骰式可能掷出超过规则总预算的点数，直接交给
+    校验层会被判成「属性点超出上限」，导致默认角色/新手开局随机失败。
     """
     if specs and all(a.get("roll") for a in specs if a.get("key")):
         rolled: dict[str, int] = {}
+        lows_by_key: dict[str, int] = {}
         for spec in specs:
             if not spec.get("key"):
                 continue
@@ -508,8 +542,37 @@ def roll_attributes(
             if value is None:
                 break
             low, high = int(spec.get("min", value)), int(spec.get("max", value))
-            rolled[str(spec["key"])] = max(low, min(high, value))
+            key = str(spec["key"])
+            lows_by_key[key] = low
+            rolled[key] = max(low, min(high, value))
         else:
+            keyed = [str(spec["key"]) for spec in specs if spec.get("key")]
+            highs_by_key = {
+                str(spec["key"]): int(spec.get("max", rolled[str(spec["key"])]))
+                for spec in specs if spec.get("key")
+            }
+            min_total = sum(lows_by_key.values())
+            max_total = sum(highs_by_key.values())
+            target = max(min_total, min(int(total), max_total))
+            excess = sum(rolled.values()) - target
+            while excess > 0:
+                candidates = [
+                    key for key in keyed
+                    if rolled[key] > lows_by_key[key]
+                ]
+                if not candidates:
+                    break
+                key = random.choice(candidates)
+                room = rolled[key] - lows_by_key[key]
+                if (
+                    room >= 5 and excess >= 5
+                    and rolled[key] % 5 == 0 and lows_by_key[key] % 5 == 0
+                ):
+                    step = 5
+                else:
+                    step = min(room, excess)
+                rolled[key] -= step
+                excess -= step
             return rolled
     if specs:
         keys = [str(a.get("key")) for a in specs if a.get("key")]

@@ -73,9 +73,47 @@ export function useCapabilityDock(options: CapabilityDockOptions) {
   function capabilityPayloadOptions(): Array<number | string> {
     const payload = selectedCapability.value?.payload
     if (!payload) return []
-    return payload.kind === 'form'
-      ? (payload.options as Array<{ ref?: string }>).map(row => String(row.ref || ''))
-      : (payload.options as number[]).map(row => Number(row))
+    if (payload.kind === 'form') {
+      return (payload.options as Array<{ ref?: string }>).map(row => String(row.ref || ''))
+    }
+    if (payload.kind === 'item' || payload.kind === 'weapon') {
+      return capabilityItemOptions().map(option => option.target)
+    }
+    return (payload.options as number[]).map(row => Number(row))
+  }
+
+  interface CapabilityItemOption {
+    target: string
+    label: string
+  }
+
+  // 服务端按实例投影 item 载荷（item_ref / item_target / name），weapon 载荷
+  // 按武器种类投影（item_ref / name）；旧的裸字符串选项仍按原样读取，但选项值
+  // 一律提交寻址串，两件同款靠它区分。
+  function capabilityItemOptions(): CapabilityItemOption[] {
+    const payload = selectedCapability.value?.payload
+    if (!payload || (payload.kind !== 'item' && payload.kind !== 'weapon')) return []
+    const rows = payload.options as unknown as Array<
+      string | { item_ref?: string; item_target?: string; name?: string }
+    >
+    return rows
+      .map(row => {
+        if (typeof row === 'string') return { target: row, label: row }
+        const target = String(row.item_target || row.item_ref || '')
+        return { target, label: String(row.name || target) }
+      })
+      .filter(row => row.target)
+  }
+
+  function capabilityPayloadLabel(value: number | string): string {
+    if (selectedCapability.value?.payload?.kind === 'item'
+      || selectedCapability.value?.payload?.kind === 'weapon') {
+      const match = capabilityItemOptions().find(
+        option => option.target === String(value),
+      )
+      if (match) return match.label
+    }
+    return String(value)
   }
 
   /**
@@ -123,7 +161,7 @@ export function useCapabilityDock(options: CapabilityDockOptions) {
     if (declared) {
       const field = String(declared.field || '')
       if (!field) return
-      payload[field] = declared.kind === 'form'
+      payload[field] = declared.kind === 'form' || declared.kind === 'item' || declared.kind === 'weapon'
         ? String(capabilityPayloadChoice.value || '')
         : Number(capabilityPayloadChoice.value)
     }
@@ -153,6 +191,7 @@ export function useCapabilityDock(options: CapabilityDockOptions) {
     capabilityOrigin,
     capabilityCostLabel,
     capabilityPayloadOptions,
+    capabilityPayloadLabel,
     syncCapabilityPayload,
     stageCapability,
     formAssumeAction,

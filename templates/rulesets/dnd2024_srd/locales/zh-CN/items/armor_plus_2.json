@@ -1,0 +1,12 @@
+{
+  "locale_schema_version": 1,
+  "locale": "zh-CN",
+  "target": {
+    "kind": "item",
+    "id": "armor_plus_2"
+  },
+  "fields": {
+    "name": "{base} +2",
+    "description": "护甲附魔 +2：为一件护甲附加 +2 护甲等级加值；无需同调。"
+  }
+}

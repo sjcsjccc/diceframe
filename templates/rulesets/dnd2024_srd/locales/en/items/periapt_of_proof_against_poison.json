@@ -1,0 +1,12 @@
+{
+  "locale_schema_version": 1,
+  "locale": "en",
+  "target": {
+    "kind": "item",
+    "id": "periapt_of_proof_against_poison"
+  },
+  "fields": {
+    "name": "Periapt of Proof against Poison",
+    "description": "Periapt of Proof against Poison: grants immunity to poison damage and the Poisoned condition; requires attunement."
+  }
+}

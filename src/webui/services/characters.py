@@ -21,6 +21,7 @@ from src.engine.character_utils import (
     make_default_character,
     normalize_character_sheet,
     set_hp,
+    wake_character,
 )
 from src.compat.characters import MAX_SKILL_EFFECT_CHARS
 from src.content.worlds import localize_lorebook_entries
@@ -450,7 +451,7 @@ def _format_rule_attr(attr: dict) -> dict:
     key = attr["key"]
     name = attr.get("name") or _ATTR_NAME_ZH.get(key, key)
     name_en = attr.get("name_en") or _ATTR_NAME_EN.get(key, key.upper())
-    return {
+    row = {
         "key": key,
         "name": name,
         "name_en": name_en,
@@ -458,6 +459,10 @@ def _format_rule_attr(attr: dict) -> dict:
         "min": attr.get("min", 3),
         "max": attr.get("max", 18),
     }
+    description = str(attr.get("description") or attr.get("desc") or attr.get("hint") or "").strip()
+    if description:
+        row["description"] = description
+    return row
 
 
 def _fallback_rule_attrs() -> list[dict[str, Any]]:
@@ -984,6 +989,23 @@ async def _update_character_authority(
             cs.pop("roleplay_profile", None)
         else:
             cs["roleplay_profile"] = rp
+    if "profile" in updates:
+        from src.engine.persona_profile import merge_persona_profile
+
+        try:
+            profile = merge_persona_profile(
+                cs.get("profile"), updates.pop("profile"), max_chars=MAX_BIO_CHARS,
+            )
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "error": t("webui.services.characters.invalid_persona_profile", error=str(exc)),
+                "error_code": "invalid_persona_profile",
+            }
+        if profile is None:
+            cs.pop("profile", None)
+        else:
+            cs["profile"] = profile
     explicit_hp_update = (
         "hp" in updates
         or "max_hp" in updates
@@ -1060,6 +1082,10 @@ async def _update_character_authority(
                 new_attrs.get("con", "?"), new_max, cs.get("hp", 0))
         except Exception as exc:
             logger.warning("属性变化后 HP 重算失败: %s", exc)
+    if explicit_hp_update and int(cs.get("hp", 0) or 0) > 0:
+        cs["deceased"] = False
+        cs.pop("death_round", None)
+        wake_character(cs)
     normalize_character_sheet(cs, rule)
     inst.set_character_sheet(user_id, cs)
     await dependencies.games.save_instance(inst)
@@ -1371,6 +1397,8 @@ def grant_reward_to_sheet(sheet: dict[str, Any], reward: dict[str, Any]) -> None
 
     ``item_ref`` 是**不透明身份 metadata**：本层不解释 D&D 规则，只保证它
     随奖励一起落到背包行，让规则集侧能按身份取件（缺失时行为与旧版一致）。
+    ``base_item_ref`` 同样是透传 metadata：通用附魔条目的实例用它与层组合成
+    完整物品。
     """
 
     item_name = str(reward.get("name") or "").strip()
@@ -1381,6 +1409,7 @@ def grant_reward_to_sheet(sheet: dict[str, Any], reward: dict[str, Any]) -> None
         item_name,
         str(reward.get("category") or ""),
         item_ref=str(reward.get("item_ref") or ""),
+        base_item_ref=str(reward.get("base_item_ref") or ""),
     )
 
 
@@ -1878,6 +1907,10 @@ async def _create_player_authority(dependencies: CharacterDependencies, inst: Ga
         "portrait": character.get("portrait", {}),
         "attr_points_max": total_points,
     }
+    # 物品实例计数器随卡走：卡里的行带着 instance_id，计数器必须和它们一起
+    # 进入新角色，否则后续授予铸造的号可能与已有 id 撞车。
+    if "item_instance_sequence" in character:
+        cs["item_instance_sequence"] = character.get("item_instance_sequence", 0)
     raw_voice = character.get("voice_profile")
     if raw_voice:
         try:
@@ -1893,6 +1926,20 @@ async def _create_player_authority(dependencies: CharacterDependencies, inst: Ga
         clean_rp = normalize_roleplay_profile(raw_rp)
         if clean_rp:
             cs["roleplay_profile"] = clean_rp
+    raw_profile = character.get("profile")
+    if raw_profile:
+        from src.engine.persona_profile import validate_persona_profile
+
+        try:
+            clean_profile = validate_persona_profile(raw_profile, max_chars=MAX_BIO_CHARS)
+        except ValueError:
+            return {
+                "ok": False,
+                "error": t("webui.services.characters.invalid_persona_profile"),
+                "error_code": "invalid_persona_profile",
+            }
+        if clean_profile:
+            cs["profile"] = clean_profile
     if professional_character:
         cs["rule_binding"] = deepcopy(character["rule_binding"])
         cs["ruleset_character"] = deepcopy(character["ruleset_character"])

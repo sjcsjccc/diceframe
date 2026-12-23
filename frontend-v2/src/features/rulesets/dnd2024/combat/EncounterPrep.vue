@@ -11,7 +11,8 @@ import {
   SparklesOutline,
 } from '@vicons/ionicons5'
 import { planRulesetTemporaryEncounter } from '@/features/rulesets/dnd2024/api'
-import { fetchActiveTacticalScene, type TacticalSceneProjection } from '@/api/tacticalScene'
+import { api } from '@/api/client'
+import { fetchActiveTacticalScene, prepareEncounterMap, type TacticalSceneProjection } from '@/api/tacticalScene'
 import type {
   JsonObject,
   RulesetGameplayResponse,
@@ -19,6 +20,7 @@ import type {
   RulesetTemporaryEncounterEnemy,
 } from '@/api/types'
 import { useLocale } from '@/composables/useLocale'
+import { useToast } from '@/composables/useToast'
 import Modal from '@/components/ui/Modal.vue'
 import { combatCopy } from './combatCopy'
 import { friendlyCombatError, intentId, localizedTerm as localizedTermFor } from './combatSupport'
@@ -40,6 +42,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ navigate: [target: 'campaign'] }>()
 const { locale, t } = useLocale()
+const toast = useToast()
 const router = (getCurrentInstance()?.appContext.config.globalProperties as { $router?: Router } | undefined)?.$router
 const tacticalSceneTo = computed(() => ({
   path: '/tactical-scene',
@@ -425,6 +428,7 @@ async function confirmAiEncounter(): Promise<void> {
     enemies,
   }
   if (useGridCombat.value && gridSceneStatus.value.ready) payload.position_mode = 'grid'
+  if (!attachSurprise(payload)) return
   const ok = await props.submit(payload)
   if (ok) {
     aiProposal.value = null
@@ -437,10 +441,28 @@ async function confirmAiEncounter(): Promise<void> {
 // 叙事触发的野外遭遇：阵容已经由服务端掷定并校验，确认只做一件事——
 // 用这份阵容进入现有 combat.start。不打 temporary_encounter 标记：那表示
 // "AI 写的 stat block，请重走收紧校验"，而这里的是目录引用。
+//
+// 地图是第二步，而且失败不阻塞开战：野外遭遇的主路径是叙事，棋盘是增强
+// (任务书 §6.6)。准备失败就把 scene_ref 与 position_mode 一起省掉，退回
+// theater；玩家仍然能看到这场战斗，只是没有那张图。
+//
+// 提示走 toast 而不是面板内的一行字：确认之后战斗随即开始，整个面板会被
+// `combat.status === 'active'` 隐藏，写在面板里的提示会跟着消失——那等于没提示。
+async function prepareEncounterMapOrSkip(): Promise<string> {
+  try {
+    return (await prepareEncounterMap(props.gameKey)).scene_id
+  } catch (error) {
+    // 服务端已经把码翻成了本语言的文案（包括"该地形尚未提供战术地图"）。
+    toast.warning(error instanceof Error ? error.message : String(error))
+    return ''
+  }
+}
+
 async function confirmNarrativeEncounter(): Promise<void> {
   const request = gameplay.value?.encounter_request
   const enemies = narrativeRoster.value
   if (!request || !enemies.length) return
+  const sceneRef = await prepareEncounterMapOrSkip()
   const payload: JsonObject = {
     intent_id: intentId(), type: 'combat.start',
     expected_version: gameplay.value?.state_version ?? 0,
@@ -450,8 +472,84 @@ async function confirmNarrativeEncounter(): Promise<void> {
   if (request.encounter_instance_id) {
     payload.encounter_instance_id = request.encounter_instance_id
   }
-  if (useGridCombat.value && gridSceneStatus.value.ready) payload.position_mode = 'grid'
+  if (sceneRef) {
+    // 遭遇图默认不接管 active，所以 gridSceneStatus 看不到它；board 由
+    // scene_ref 显式指出，这就是 M4b 加那个字段的原因。
+    payload.scene_ref = sceneRef
+    payload.position_mode = 'grid'
+  } else if (useGridCombat.value && gridSceneStatus.value.ready) {
+    payload.position_mode = 'grid'
+  }
+  if (!attachSurprise(payload)) return
   await props.submit(payload)
+}
+
+// Surprise declaration (2024 rule): who was caught unaware and the GM's
+// reason.  Each marked actor rolls Initiative with Disadvantage; the engine
+// cancels it against any Advantage and records both sources.
+const surpriseActorIds = ref<string[]>([])
+const surpriseReason = ref('')
+const surprisePlayers = ref<Array<{ uid: string; name: string }>>([])
+
+async function loadSurpriseRoster(): Promise<void> {
+  const key = props.gameKey
+  if (!key || !props.isGm) { surprisePlayers.value = []; return }
+  try {
+    const response = await api<{ players?: Array<{ user_id: string; character_name?: string }> }>(
+      `/games/${encodeURIComponent(key)}/characters`,
+    )
+    if (props.gameKey !== key) return
+    surprisePlayers.value = (response.players || []).map(player => ({
+      uid: String(player.user_id),
+      name: String(player.character_name || player.user_id),
+    }))
+  } catch {
+    surprisePlayers.value = []
+  }
+}
+watch(
+  () => [props.gameKey, props.isGm, combat.value?.status] as const,
+  () => { void loadSurpriseRoster() },
+  { immediate: true },
+)
+
+const surpriseTargets = computed<Array<{ id: string; label: string }>>(() => {
+  const rows: Array<{ id: string; label: string }> = []
+  const seen = new Set<string>()
+  const add = (id: string, label: string): void => {
+    if (!id || id === 'enemy:undefined' || seen.has(id)) return
+    seen.add(id)
+    rows.push({ id, label })
+  }
+  for (const player of surprisePlayers.value) add(`player:${player.uid}`, player.name)
+  for (const enemy of selectedPreset.value?.enemies || []) {
+    const raw = enemy as unknown as { id?: unknown; name?: unknown }
+    if (raw.id) add(`enemy:${String(raw.id)}`, String(raw.name || raw.id))
+  }
+  for (const enemy of narrativeRoster.value) {
+    add(`enemy:${String(enemy.id)}`, String(enemy.name || enemy.id))
+  }
+  for (const enemy of expandDraftEnemies(aiDraft.value)) {
+    add(`enemy:${String(enemy.id)}`, String(enemy.name || enemy.id))
+  }
+  return rows
+})
+
+function toggleSurpriseActor(actorId: string): void {
+  surpriseActorIds.value = surpriseActorIds.value.includes(actorId)
+    ? surpriseActorIds.value.filter(item => item !== actorId)
+    : [...surpriseActorIds.value, actorId]
+}
+
+function attachSurprise(payload: JsonObject): boolean {
+  if (!surpriseActorIds.value.length) return true
+  const reason = surpriseReason.value.trim()
+  if (!reason) {
+    toast.warning(copy.value.surpriseReasonRequired)
+    return false
+  }
+  payload.surprise = { actor_ids: [...surpriseActorIds.value], reason }
+  return true
 }
 
 async function startCombat(): Promise<void> {
@@ -466,6 +564,7 @@ async function startCombat(): Promise<void> {
   // 自由遭遇必须由 GM 明确声明，服务端据此拒绝把通用预设当成剧情绑定。
   if (sandboxFlow.value) payload.mode = 'sandbox'
   if (useGridCombat.value && gridSceneStatus.value.ready) payload.position_mode = 'grid'
+  if (!attachSurprise(payload)) return
   await props.submit(payload)
 }
 
@@ -637,6 +736,30 @@ async function dismissEncounter(): Promise<void> {
       </template>
       <p v-if="!guidedCombatStep && !selectableEncounterPresets.length" class="combat-state">{{ copy.noEncounter }}</p>
       <p v-if="encounterReadiness?.required_count" class="combat-state">{{ copy.startHint }}</p>
+      <div v-if="isGm && surpriseTargets.length" class="surprise-declaration" data-testid="surprise-declaration">
+        <strong>{{ copy.surpriseTitle }}</strong>
+        <small>{{ copy.surpriseHint }}</small>
+        <div class="surprise-targets">
+          <label v-for="target in surpriseTargets" :key="target.id" class="form-check">
+            <input
+              type="checkbox"
+              :checked="surpriseActorIds.includes(target.id)"
+              :disabled="busy"
+              @change="toggleSurpriseActor(target.id)"
+            />
+            <span>{{ target.label }}</span>
+          </label>
+        </div>
+        <label>
+          <span>{{ copy.surpriseReason }}</span>
+          <input
+            v-model="surpriseReason"
+            maxlength="200"
+            :placeholder="copy.surpriseReasonPlaceholder"
+            :disabled="busy"
+          />
+        </label>
+      </div>
       <div
         v-if="guidedCombatStep || requestedCombatPreset || manualEncounterOpen || sandboxDeclared"
         class="grid-start-option"
@@ -901,4 +1024,8 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
   .party-readiness header { align-items: flex-start; flex-direction: column; }
   .story-bridge, .guided-preset { padding: 10px; }
 }
+.surprise-declaration { display: grid; gap: 7px; margin: 10px 0; padding: 10px; border: 1px solid #55464a; border-radius: 10px; background: rgb(39 29 33 / 60%); }
+.surprise-declaration small { color: #b9c3ca; font-size: 12px; }
+.surprise-targets { display: flex; flex-wrap: wrap; gap: 8px; }
+.surprise-targets .form-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
 </style>

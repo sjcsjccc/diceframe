@@ -1,0 +1,13 @@
+{
+  "locale_schema_version": 1,
+  "locale": "zh-CN",
+  "target": {
+    "kind": "item",
+    "id": "potion_of_heroism"
+  },
+  "fields": {
+    "name": "英勇药水",
+    "guided_choice": "玩家：饮用后，手工记录持续 1 小时的祝福术",
+    "description": "英勇药水：以附赠动作给予一名盟友 10 点临时生命值；饮用后需手工记录其持续 1 小时的祝福术效果。"
+  }
+}

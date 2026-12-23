@@ -1,0 +1,12 @@
+{
+  "locale_schema_version": 1,
+  "locale": "en",
+  "target": {
+    "kind": "item",
+    "id": "ring_of_psychic_resistance"
+  },
+  "fields": {
+    "name": "Ring of Psychic Resistance",
+    "description": "Ring of Psychic Resistance: while worn, grants Resistance to psychic damage."
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "locale_schema_version": 1,
+  "locale": "en",
+  "target": {
+    "kind": "item",
+    "id": "potion_of_necrotic_resistance"
+  },
+  "fields": {
+    "name": "Potion of Necrotic Resistance",
+    "description": "Potion of Necrotic Resistance: drink as a Bonus Action to gain Resistance to necrotic damage for 1 hour."
+  }
+}

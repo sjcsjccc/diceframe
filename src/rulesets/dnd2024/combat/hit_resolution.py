@@ -5,17 +5,20 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 from copy import deepcopy
 from src.rulesets.dnd2024.character.builder import ability_modifier
+from src.rulesets.dnd2024.character.species_rules import SpeciesTraitResolver
 from src.engine.player_control import is_ai_controlled
 from src.rulesets.dnd2024.features.resolver import ENEMY_REDUCED_TO_ZERO_HP
 from src.rulesets.dnd2024.features.resources import (
     USAGE_SCOPE_LONG_REST,
     feature_usage_count,
 )
+from .equipment_view import worn_damage_bonus
 from .effect_items import (
     ORDER_APPLICATION,
     ORDER_HURL_THROUGH_HELL,
     ORDER_RIDER,
     EffectSource,
+    declared_condition_codes,
     duration_of,
     gate_of,
     normalize_effect_item,
@@ -38,9 +41,12 @@ from .action_adapter import (
 from .reaction_spells import attack_is_ranged
 from .primitives import (
     SAVAGE_ATTACKER_DECISION,
+    SPECIES_REACTION_HANDLED_KEY,
+    SPECIES_RETALIATION_KEY,
     CombatIntentError,
     actor_kind as _actor_kind,
     attack_damage_parts,
+    attack_kind_matches,
     attack_riders,
     rider_attack_kind,
     rider_condition,
@@ -132,9 +138,15 @@ class CombatHitResolutionMixin:
             intent: dict[str, Any], next_decision: dict[str, Any] | None = None,
             ranged: bool = False,
         ) -> dict[str, Any] | None: ...
-        def _hit_spell_offer(
-            self, instance, combat, actor, weapon, target_id, damage_event, intent
-        ): ...
+        def _hit_trigger_offer(
+            self, instance: Any, combat: dict[str, Any], actor: dict[str, Any],
+            weapon: dict[str, Any], target_id: str,
+            damage_event: dict[str, Any], intent: dict[str, Any],
+        ) -> dict[str, Any] | None: ...
+        def _deferred_species_retaliation_events(
+            self, instance: Any, combat: dict[str, Any], defender: dict[str, Any],
+            total_damage: int, payload: Any, rng: Any,
+        ) -> list[dict[str, Any]]: ...
         @staticmethod
         def _last_hostile_defeated(
             combat: dict[str, Any], target: dict[str, Any], damage: int,
@@ -150,7 +162,7 @@ class CombatHitResolutionMixin:
             self, instance: Any, combat: dict[str, Any], actor: dict[str, Any],
             actor_id: str, ability: str, dc: int, source_actor_id: str,
             events: list[dict[str, Any]], rng: Any, *, against_spell: bool = False,
-            forced_outcome: str = "",
+            forced_outcome: str = "", purpose: Any = "",
         ) -> dict[str, Any]: ...
         def _sneak_attack_dice(
             self, instance: Any, combat: dict[str, Any], actor: dict[str, Any],
@@ -158,6 +170,18 @@ class CombatHitResolutionMixin:
         ) -> str | None: ...
         catalog: Dnd2024CombatCatalog
         features: Dnd2024ClassFeatureResolver
+        bundle: Any
+
+    def _species_resistance_source(
+        self, target: dict[str, Any], damage_type: str,
+    ) -> str:
+        """Static species resistance (S2) for ``damage_type``, or ``""``."""
+
+        if target.get("kind") not in {"player", "companion"}:
+            return ""
+        return SpeciesTraitResolver(self.bundle).resistance_source(
+            self._feature_character(target), damage_type,
+        )
 
     def _resist_damage(
         self, target: dict[str, Any], amount: int, damage_type: str,
@@ -185,10 +209,30 @@ class CombatHitResolutionMixin:
         # 取一条就返回，仍然只有一次结算。
         if damage_type in (target.get("immune_damage_types") or ()):
             return 0, "statblock:immune"
+        # IT-2：穿戴效果也在这一处结算。物品免疫必须排在易伤之前——反过来的话
+        # 一条易伤声明就能抵掉免疫，那是印刷版没有的规则。
+        worn = target.get("worn")
+        worn = worn if isinstance(worn, dict) else {}
+        worn_immunity = (worn.get("immunity") or {}).get(damage_type)
+        if worn_immunity:
+            return 0, f"item_immunity:{worn_immunity}"
         if damage_type in (target.get("vulnerable_damage_types") or ()):
             return amount * 2, "statblock:vulnerable"
         if damage_type in (target.get("resist_damage_types") or ()):
             return max(0, amount // 2), "statblock:resist"
+        excepted = target.get("resist_all_except") or ()
+        if excepted and damage_type not in excepted:
+            return max(0, amount // 2), "statblock:resist"
+        # 物品抗性与 statblock 三档同层（都是目标自身携带的静态事实），所以排在
+        # 临时 condition 之前；数值上仍然只减半一次。
+        worn_resistance = (worn.get("resistance") or {}).get(damage_type)
+        if worn_resistance:
+            return max(0, amount // 2), f"item_resistance:{worn_resistance}"
+        # S2：物种静态抗性（龙裔祖先、矮人毒素）与物品抗性同层，排在临时
+        # condition 之前；仍然只在这一个 return 里减半，多个来源不会叠两次。
+        species_resistance = self._species_resistance_source(target, damage_type)
+        if species_resistance:
+            return max(0, amount // 2), species_resistance
         for condition_id, meta in (target.get("conditions") or {}).items():
             types = set((self.catalog.conditions.get(condition_id) or {}).get(
                 "resist_damage_types"
@@ -294,6 +338,7 @@ class CombatHitResolutionMixin:
             "target_id": str(target["actor_id"]),
             "delta": -damage, "amount": damage, "damage_type": damage_type,
             "critical": False, "rolls": [],
+            "source_actor_id": str(actor["actor_id"]),
         }
         if resistance:
             event["resisted"] = True
@@ -384,6 +429,10 @@ class CombatHitResolutionMixin:
         slayer_dice = self._colossus_slayer_dice(instance, combat, actor, target)
         if slayer_dice:
             extra_dice.append(slayer_dice)
+        # 穿戴物品的伤害加值（IT-1）走常量通道：重击只翻骰，不翻常量。
+        worn_bonus = worn_damage_bonus(actor, weapon)
+        if worn_bonus:
+            extra_dice.append(str(worn_bonus))
         # 主骰与附加骰分开掷：Savage Attacker 只重掷武器自己的骰，若整棵
         # AST 一起掷，重掷会把偷袭 / 印记一起换掉。RNG 顺序与 AST 顺序一致
         # （主骰 → 各附加骰），所以点数序列与合并掷法逐项相同。
@@ -416,6 +465,10 @@ class CombatHitResolutionMixin:
             "type": "resource.changed", "resource": "hp", "target_id": target_id,
             "delta": -damage, "amount": damage, "damage_type": damage_type,
             "critical": critical, "rolls": rolls,
+            # 谁打出的这一下：`ends_on_damage: "caster_or_allies"` 要按阵营比较
+            # 施害者与施法者（`reducer_health.damage_ends_condition`），而伤害
+            # 事件此前只有偶尔几个生产方带这个键。
+            "source_actor_id": actor_id,
         }
         if floored:
             # 只有真的抬升了才记字段：5、6 这种结果与没有专长完全一样，
@@ -466,8 +519,8 @@ class CombatHitResolutionMixin:
                 "turn_index": int(combat.get("turn_index", 0)),
             })
         riders = self._hit_rider_declarations(
-            instance,
-            actor, weapon, intent, combat, damage_type=damage_type, check=check,
+            instance, actor, weapon, intent, combat, target_id=target_id,
+            damage_type=damage_type, check=check,
         )
         if riders:
             # 声明先挂在伤害事件上，掷骰留到真正提交时：Shield/Uncanny Dodge
@@ -518,11 +571,11 @@ class CombatHitResolutionMixin:
                 )
             if entry:
                 damage_event["mastery_effects"] = [entry]
-        offer = self._hit_spell_offer(
+        offer = self._hit_trigger_offer(
             instance, combat, actor, weapon, target_id, damage_event, intent,
         )
-        # Savage 排在至圣斩之前：它改的是武器主骰，而至圣斩追加的是独立伤害
-        # 源；先定主骰，追加骰才有意义。它也必须在减伤窗口之前挂起。
+        # Savage 排在命中触发窗口之前：它改的是武器主骰，而命中触发追加的是
+        # 独立伤害源；先定主骰，追加骰才有意义。它也必须在减伤窗口之前挂起。
         savage = self._savage_attacker_offer(
             instance, combat, actor, weapon, target_id,
             attempt_id=str(check.get("roll_id") or ""),
@@ -533,22 +586,24 @@ class CombatHitResolutionMixin:
             damage_type=damage_type, die_floor=die_floor,
             next_decision=offer,
         )
+        tail = savage or offer
         damage_window = self._damage_window_offer(
             instance, combat, actor, target, damage_event, intent,
-            exclude_bards=exclude_bards, next_decision=savage or offer,
+            exclude_bards=exclude_bards, next_decision=tail,
         )
-        next_decision = damage_window or savage or offer
+        next_decision = damage_window or tail
         reaction = self._hit_reaction_offer(
             instance, combat, actor, target, check, damage_event, intent,
             next_decision=next_decision,
             # 拨挡的重定向范围取决于原攻击是近战还是远程，窗口建立时就要定。
-            ranged=attack_is_ranged(weapon),
+            ranged=attack_is_ranged(weapon, self._distance(combat, actor_id, target_id)),
         )
         if reaction is not None and str(target["actor_id"]) in spent_reactions:
             # 同一反应预算已被本次攻击的检定面花掉：不能再开防守反应窗。
             reaction = None
-        if reaction or next_decision:
-            return [{"type": "dnd2024.decision.pending", **(reaction or next_decision)}]
+        chosen = reaction or next_decision
+        if chosen:
+            return [{"type": "dnd2024.decision.pending", **chosen}]
         return self._resolve_committed_hit(
             instance, combat, actor_id, target, damage_event, damage, rng,
             settle_attack_declarations=True,
@@ -626,7 +681,7 @@ class CombatHitResolutionMixin:
     def _hit_rider_declarations(
         self, instance: Any, actor: dict[str, Any], weapon: dict[str, Any],
         intent: dict[str, Any], combat: dict[str, Any], *,
-        damage_type: str = "", check: dict[str, Any] | None = None,
+        damage_type: str = "", check: dict[str, Any] | None = None, target_id: str = "",
     ) -> list[dict[str, Any]]:
         """The extra damage this hit declares, as data the commit step rolls.
 
@@ -641,6 +696,7 @@ class CombatHitResolutionMixin:
             return []
         character = self._feature_character(actor)
         actor_id = str(actor["actor_id"])
+        distance = self._distance(combat, actor_id, target_id) if target_id else None
         # Hunter's Mark 排在最前：它是法术效果，不是职业特性，所以走不经过
         # `feature_definition` 的那条装配路径；但它同样是一个独立伤害实例
         # （Force 抗性只作用于这一份），因此与 rider 同形。
@@ -648,6 +704,10 @@ class CombatHitResolutionMixin:
         mark_rider = self._mark_rider_row(actor, str(intent.get("target_id") or ""))
         if mark_rider is not None:
             declarations.append(mark_rider)
+        # S0-SP10：施法者自己身上的状态也能给每一次命中加骰（Divine Favor）。
+        # 顺序排在印记之后、特性之前：印记是"我标记了谁"，状态是"我此刻
+        # 带着什么"，特性是"我是什么职业"——从具体到一般。
+        declarations.extend(self._state_rider_rows(actor, weapon, distance))
 
         def parameter(feature_id: str, key: str) -> Any:
             return self.features.feature_value(character, feature_id, key, None)
@@ -664,30 +724,16 @@ class CombatHitResolutionMixin:
                 "once_per_turn": once_per_turn,
             }
 
-        def qualifies(feature_id: str) -> bool:
-            """Whether this attack's kind is one the rider declares.
-
-            The closed set is the declaration's own ``attack_kinds``: Radiant
-            Strikes names "melee weapon or Unarmed Strike", Divine Strike just
-            "a weapon" (so a bow counts and an Unarmed Strike does not), and
-            Primal Strike adds a Beast form's attack.  Reading it here keeps the
-            three riders from sharing one guessed rule.
-            """
-
-            declared = {
-                str(value)
-                for value in parameter(feature_id, "attack_kinds") or []
-            }
-            if not declared:
-                return False
-            kind = rider_attack_kind(weapon)
-            if kind in declared:
-                return True
-            # "weapon" is the family (melee or ranged), never an Unarmed Strike.
-            return "weapon" in declared and kind != "unarmed_strike"
-
+        # Radiant Strikes 没有 ``damage_types``/``once_per_turn``，走自己的
+        # ``extra_damage`` 形状；它的攻击种类资格仍走共享判据。
+        declared_kinds = {
+            str(value) for value in parameter("radiant_strikes", "attack_kinds") or []
+        }
         if self.features.has_feature(character, "radiant_strikes") \
-                and qualifies("radiant_strikes"):
+                and attack_kind_matches(
+                    declared_kinds, rider_attack_kind(weapon, distance),
+                    pact_weapon=bool(weapon.get("pact_weapon")),
+                ):
             formula = str(parameter("radiant_strikes", "extra_damage") or "")
             damage_type = str(parameter("radiant_strikes", "extra_damage_type") or "")
             if formula and damage_type:
@@ -695,27 +741,9 @@ class CombatHitResolutionMixin:
                     declaration("radiant_strikes", formula, damage_type, False)
                 )
 
-        for feature_id in ("divine_strike", "primal_strike"):
-            if not self.features.has_feature(character, feature_id):
-                continue
-            if not qualifies(feature_id):
-                continue
-            if self._feature_used_this_turn(combat, actor_id, feature_id):
-                continue
-            allowed = [
-                str(value) for value in parameter(feature_id, "damage_types") or []
-            ]
-            damage_type = str(intent.get("rider_damage_type") or "")
-            # 未声明类型 = 本次不用这个 rider。它是可选项，不是必须项，所以
-            # 这里不是错误；validation 只拒绝"声明了但不在白名单里"的值。
-            if damage_type not in allowed:
-                continue
-            formula = self._rider_dice(character, feature_id)
-            if not formula:
-                continue
-            declarations.append(
-                declaration(feature_id, formula, damage_type, True)
-            )
+        # 神圣打击 / 原初打击（S0-HT1）不再在这里自动附伤：它们与其它命中
+        # 触发一样在统一窗口里由玩家选择，由 `combat/hit_triggers.py` 落成
+        # rider 行并统一记一次 `feature.used`。
         declarations.extend(
             self._attack_state_riders(
                 character, weapon, combat, actor_id, damage_type=damage_type,
@@ -723,6 +751,41 @@ class CombatHitResolutionMixin:
             )
         )
         return declarations
+
+    def _state_rider_rows(
+        self, actor: dict[str, Any], weapon: dict[str, Any],
+        distance: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """命中附伤来自**施法者自己带着的状态**（Divine Favor）。
+
+        这是第四个来源，和另外三个各回答一个不同的问题：猎手印记住在目标
+        身上（`_mark_rider_row`），特性骑手住在角色卡上（`feature_definition`），
+        frenzy/brutal 住在这一击的意图里（`_attack_state_riders`）——而这条
+        住在施法者当前的 `conditions` 里，随状态消失而消失，不需要第二个时钟。
+
+        骰式在盖章时照抄进状态实例：这里在每一次攻击上跑，直接读实例即可，
+        不需要在命中路径回查法术目录。
+        """
+
+        kind = rider_attack_kind(weapon, distance)
+        rows: list[dict[str, Any]] = []
+        for code, entry in (actor.get("conditions") or {}).items():
+            payload = entry.get("hit_extra_damage") if isinstance(entry, dict) else None
+            if not isinstance(payload, dict) or not payload.get("dice"):
+                continue
+            declared = {str(value) for value in payload.get("attack_kinds") or []}
+            if not attack_kind_matches(declared, kind):
+                continue
+            source = str(payload.get("source_ref") or "")
+            rows.append({
+                "feature_id": source.removeprefix("spell:") or str(code),
+                "owner": source,
+                "source_actor_id": str(actor.get("actor_id") or ""),
+                "dice": str(payload["dice"]),
+                "damage_type": str(payload.get("damage_type") or ""),
+                "once_per_turn": False,
+            })
+        return rows
 
     def _mark_rider_row(self, actor: dict[str, Any], target_id: str) -> dict[str, Any] | None:
         """The Hunter's Mark damage row for one hit, or ``None``.
@@ -751,31 +814,6 @@ class CombatHitResolutionMixin:
             "damage_type": str(effect.get("mark_damage_type") or "force"),
             "once_per_turn": False,
         }
-
-    def _rider_dice(self, character: Any, feature_id: str) -> str:
-        """The dice this rider uses, after its 14th/15th level upgrade.
-
-        The upgrade is its own declaration and only applies when it is owned;
-        an un-answered option owns neither the base rider nor its upgrade, so
-        there is no "default to 1d8" path here.
-        """
-
-        base = str(
-            self.features.feature_value(character, feature_id, "damage_dice", "") or ""
-        )
-        upgrade = {
-            "divine_strike": ("improved_blessed_strikes", "divine_strike_dice"),
-            "primal_strike": ("improved_elemental_fury", "primal_strike_dice"),
-        }.get(feature_id)
-        if upgrade is None:
-            return base
-        upgrade_id, key = upgrade
-        if not self.features.has_feature(character, upgrade_id):
-            return base
-        upgraded = str(
-            self.features.feature_value(character, upgrade_id, key, "") or ""
-        )
-        return upgraded or base
 
     def _hit_rider_events(
         self, combat: dict[str, Any], target: dict[str, Any],
@@ -834,6 +872,9 @@ class CombatHitResolutionMixin:
             return None
         node = spell_formula_node(
             str(effect["damage"]), effect.get("upcast_damage"), spell, slot_level, actor,
+            cantrip_damage_scaling=bool(
+                effect.get("cantrip_damage_scaling", True)
+            ),
         )
         amount, rolls = roll_damage_node(node, rng)
         kind = str(damage_type or effect.get("damage_type") or "")
@@ -844,6 +885,7 @@ class CombatHitResolutionMixin:
             "type": "resource.changed", "resource": "hp",
             "target_id": str(target["actor_id"]), "delta": -damage, "amount": damage,
             "damage_type": kind, "critical": False, "rolls": rolls,
+            "source_actor_id": str(actor["actor_id"]),
         }
         if resistance:
             event["resisted"] = True
@@ -917,6 +959,7 @@ class CombatHitResolutionMixin:
         self, instance: Any, combat: dict[str, Any], attacker_id: str,
         target: dict[str, Any], damage_event: dict[str, Any], damage: int, rng: Any,
         *, settle_attack_declarations: bool = False,
+        deferred_retaliation: Any = None,
     ) -> list[dict[str, Any]]:
         """Submit a final hit's damage and run its trailing consequences."""
 
@@ -955,8 +998,19 @@ class CombatHitResolutionMixin:
             events.extend(self._held_attack_hit_events(
                 instance, combat, attacker_id, target, damage_event, rng,
             ))
+        if damage_event.get(SPECIES_REACTION_HANDLED_KEY):
+            for event in events:
+                if (
+                    event.get("type") == "resource.changed"
+                    and event.get("resource") == "hp"
+                    and str(event.get("target_id") or "") == str(target["actor_id"])
+                ):
+                    event[SPECIES_REACTION_HANDLED_KEY] = True
         events.extend(self._enemy_zero_hp_feature_events(
             instance, combat, attacker_id, target, total_damage,
+        ))
+        events.extend(self._deferred_species_retaliation_events(
+            instance, combat, target, total_damage, deferred_retaliation, rng,
         ))
         if self._last_hostile_defeated(combat, target, total_damage):
             events.append({"type": "dnd2024.combat.ended", "reason": "victory"})
@@ -1057,7 +1111,7 @@ class CombatHitResolutionMixin:
             feature_id,
             target_id=str(target["actor_id"]),
             source_actor_id=attacker_id,
-            # "until the end of your next turn" 里的 your 是邪术师：归属是
+            # "until the end of your next turn" 里的 your 是魔契师：归属是
             # 施法者，不是被失能的目标自己。
             order=ORDER_HURL_THROUGH_HELL,
             extra=(("banishment", "guided"),),
@@ -1084,7 +1138,7 @@ class CombatHitResolutionMixin:
         """
 
         extra_events, extra_damage = self._extra_damage_events(
-            combat, target, damage_event, rng,
+            combat, target, damage_event, rng, attacker_id=attacker_id,
         )
         rider_events, rider_damage = self._hit_rider_events(
             combat, target, damage_event, rng, attacker_id=attacker_id,
@@ -1103,11 +1157,19 @@ class CombatHitResolutionMixin:
             instance, combat, attacker_id, target, damage_event, rng,
             events=events,
         ))
+        if damage_event.get(SPECIES_REACTION_HANDLED_KEY):
+            for event in events:
+                if (
+                    event.get("type") == "resource.changed"
+                    and event.get("resource") == "hp"
+                    and str(event.get("target_id") or "") == str(target["actor_id"])
+                ):
+                    event[SPECIES_REACTION_HANDLED_KEY] = True
         return events, extra_damage + rider_damage
 
     def _extra_damage_events(
         self, combat: dict[str, Any], target: dict[str, Any],
-        damage_event: dict[str, Any], rng: Any,
+        damage_event: dict[str, Any], rng: Any, *, attacker_id: str,
     ) -> tuple[list[dict[str, Any]], int]:
         """The second damage instance of an attack, resisted on its own.
 
@@ -1132,6 +1194,7 @@ class CombatHitResolutionMixin:
             )
             if event is None:
                 continue
+            event["source_actor_id"] = str(attacker_id)
             events.append(event)
             total += landed
         return events, total
@@ -1206,6 +1269,7 @@ class CombatHitResolutionMixin:
                     instance, combat, target, target_id,
                     str(save["ability"]), int(save.get("dc") or 0),
                     attacker_id, [*events, *applied], rng,
+                    purpose=declared_condition_codes([item]),
                 )
                 applied.append(check)
                 if check["success"]:
@@ -1262,7 +1326,7 @@ class CombatHitResolutionMixin:
 
         event = deepcopy(damage_event)
         feature_use = event.pop("feature_use", None)
-        # 一次命中可以同时消耗两项额度（例如潜行 + 巨兽杀手），所以除了单条
+        # 一次命中可以同时消耗两项额度（例如潜行 + 巨像屠夫），所以除了单条
         # 的 feature_use 之外还要接受一组。
         extra_feature_uses = event.pop("feature_uses", None)
         mastery_effects = event.pop("mastery_effects", None)

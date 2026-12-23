@@ -20,6 +20,7 @@ from src.rulesets.dnd2024.spells.selection import Dnd2024SpellSelection
 
 from dnd2024_monk_common import (
     SequenceRng,
+    addressed_weapon_ref,
     advancement_choices,
     goblin,
     monk_draft,
@@ -139,7 +140,8 @@ def attack(
         "intent_id": intent_id, "type": "attack",
         "expected_version": ruleset_runtime.state(instance)["version"],
         "submitted_by": submitter(actor_id), "actor_id": actor_id,
-        "target_id": target_id, "weapon_ref": weapon,
+        "target_id": target_id,
+        "weapon_ref": addressed_weapon_ref(instance, actor_id, weapon),
     }, SequenceRng(list(rolls)))
     assert resolved["ok"], resolved
     assert engine.apply_batch(instance, resolved["event_batch"])["applied"]
@@ -598,8 +600,8 @@ def test_two_spell_beams_each_kill_once_and_keep_max() -> None:
 
     _runtime, engine, instance = warlock_instance()
     start(engine, instance, [
-        enemy("goblin-1", hp=1, position=5),
-        enemy("goblin-2", hp=1, position=10),
+        enemy("goblin-1", hp=1, position=30),
+        enemy("goblin-2", hp=1, position=35),
     ], rolls=[20, 1, 1])
     grant(instance, "gm", "spell:scorching_ray")
 
@@ -625,7 +627,7 @@ def test_repeated_beams_on_one_defeated_target_grant_once(beam_count: int) -> No
     """18. Only the beam that first crosses 0 HP triggers."""
 
     _runtime, engine, instance = warlock_instance()
-    start(engine, instance, [enemy("goblin-1", hp=1)])
+    start(engine, instance, [enemy("goblin-1", hp=1, position=30)])
     grant(instance, "gm", "spell:scorching_ray")
 
     result = cast(
@@ -649,7 +651,7 @@ def test_a_later_beam_that_first_crosses_the_threshold_grants_once() -> None:
     """18. The accumulated total decides, not any single beam."""
 
     _runtime, engine, instance = warlock_instance()
-    start(engine, instance, [enemy("goblin-1", hp=10)])
+    start(engine, instance, [enemy("goblin-1", hp=10, position=30)])
     grant(instance, "gm", "spell:scorching_ray")
 
     result = cast(
@@ -712,7 +714,7 @@ def test_automatic_damage_kill_grants_temp_hp() -> None:
     grant(instance, "gm", "spell:magic_missile")
     grant_slot(instance, "gm", 1)
 
-    result = cast(engine, instance, "spell:magic_missile", 1, ["enemy:goblin-1"],
+    result = cast(engine, instance, "spell:magic_missile", 1, ["enemy:goblin-1"] * 3,
                   rolls=[1, 1, 1])
 
     assert temp_event(result)["amount"] == 5
@@ -727,7 +729,7 @@ def test_automatic_damage_that_does_not_zero_grants_nothing() -> None:
     grant(instance, "gm", "spell:magic_missile")
     grant_slot(instance, "gm", 1)
 
-    result = cast(engine, instance, "spell:magic_missile", 1, ["enemy:goblin-1"],
+    result = cast(engine, instance, "spell:magic_missile", 1, ["enemy:goblin-1"] * 3,
                   rolls=[4, 4, 4])
 
     assert temp_events(result) == []
@@ -875,7 +877,8 @@ def test_the_trigger_consumes_no_dice() -> None:
             "intent_id": f"attack:{sheet}", "type": "attack",
             "expected_version": ruleset_runtime.state(instance)["version"],
             "submitted_by": "gm", "actor_id": "player:gm",
-            "target_id": "enemy:goblin-1", "weapon_ref": "item:dagger",
+            "target_id": "enemy:goblin-1",
+            "weapon_ref": addressed_weapon_ref(instance, "player:gm", "item:dagger"),
         }, rng)
         assert resolved["ok"], resolved
         draws.append(rng.draws)

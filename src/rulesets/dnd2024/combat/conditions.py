@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from ..abilities.resolver import passive_facts
 from .check_modes import condition_flags
 from .primitives import (
     PERSISTENT_RAGE_DURATION,
@@ -59,7 +60,10 @@ class CombatConditionsMixin:
 
         immunities: dict[str, set[str]] = {}
         for enemy_id, enemy in (combat.get("enemies") or {}).items():
-            codes = enemy.get("condition_immunities") or ()
+            if not isinstance(enemy, dict):
+                continue
+            codes = list(enemy.get("condition_immunities") or ())
+            codes.extend(passive_facts(enemy)["condition_immunities"])
             if codes:
                 immunities[f"enemy:{enemy_id}"] = {str(code) for code in codes}
         if not immunities:
@@ -164,7 +168,7 @@ class CombatConditionsMixin:
             # condition）。这条规则属于"获得失能"这件事，不属于某条法术路径：
             # 写在这里才同时覆盖施法、区域结算、rider 与 GM 裁定。reducer 会级联
             # 清掉该目标名下的专注状态。
-            if any(
+            if view.get("concentration") or any(
                 isinstance(meta, dict)
                 and str(meta.get("concentration_owner") or "") == actor_id
                 for meta in (view.get("conditions") or {}).values()
@@ -182,6 +186,19 @@ class CombatConditionsMixin:
                     "type": "condition.removed", "target_id": actor_id,
                     "condition": condition_id, "reason": "incapacitated",
                 })
+            # 长时效果也可以声明“失能即结束”（龙族飞翼）：与条件同一条
+            # 获得失能的清理路径，不按来源分支。companion 没有 long_effects
+            # reducer（只允许 player 持有），故只对 player 发移除。
+            if view.get("kind") == "player":
+                for effect_id, effect in (view.get("long_effects") or {}).items():
+                    detail = effect.get("detail") if isinstance(effect, dict) else None
+                    ends_on = detail.get("ends_on") if isinstance(detail, dict) else None
+                    if not isinstance(ends_on, list) or "incapacitated" not in ends_on:
+                        continue
+                    cleanup.append({
+                        "type": "dnd2024.long_effect.ended", "actor_id": actor_id,
+                        "effect_id": str(effect_id), "reason": "incapacitated",
+                    })
         return cleanup
 
     def _source_incapacitation_events(
@@ -295,6 +312,37 @@ class CombatConditionsMixin:
         target_id = str(target.get("actor_id") or "")
         if not wanted or not target_id or str(target.get("side") or "") != "party":
             return None
+        # IT-2：穿戴物品的免疫先于特性解析。物品是"带着就生效"的静态事实，
+        # 不需要一张解析得到的角色卡；把它排在特性之后就等于要求"必须先有
+        # 职业特性，物品才管用"。``feature_id`` 落值本身就是 ``item:<id>``
+        # （``worn`` 载荷的键就是 canonical ref），``owner`` 标明来源类型。
+        worn = target.get("worn")
+        granted = (worn if isinstance(worn, dict) else {}).get("condition_immunity")
+        item_ref = granted.get(wanted) if isinstance(granted, dict) else None
+        if item_ref:
+            return {
+                "feature_id": str(item_ref),
+                "owner": "item",
+                "source_actor_id": target_id,
+            }
+        # 携带中的状态自己声明的免疫（Heroism 的 "immune to the Frightened
+        # condition"）：与物品同属"这条状态带着就生效"，不需要解析角色卡，
+        # 所以排在职业特性之前。声明的消费方在目录，读法只有一个——看携带者
+        # 的条件集合里有没有哪条目录条目把 `wanted` 写进 `immune_conditions`。
+        for code, meta in (target.get("conditions") or {}).items():
+            entry = self.catalog.conditions.get(str(code)) or {}
+            declared = entry.get("immune_conditions")
+            if not isinstance(declared, list) or wanted not in declared:
+                continue
+            granted_by = (
+                str(meta.get("source_actor_id") or "")
+                if isinstance(meta, dict) else ""
+            )
+            return {
+                "feature_id": str(code),
+                "owner": "condition",
+                "source_actor_id": granted_by or target_id,
+            }
         character = self._feature_character(target)
         if not character:
             return None
@@ -343,27 +391,58 @@ class CombatConditionsMixin:
     ) -> frozenset[str]:
         """Conditions the actor still carries but that have no effect now.
 
-        Only suppression by an aura is modelled, and only for the condition
-        ids some declaration actually immunizes -- asking the aura machinery
-        about a condition nothing can intercept would cost a projection per
-        condition for an answer that is always "no".
+        Two sources, each keeping its own side constraint:
+
+        * **Effect-driven** (S0-SP9): a condition the actor carries declares
+          that another one stops working -- Shining Smite's "can't benefit
+          from Invisible".  This is not tied to ``side``: a spell can land on
+          anyone, and the declaration is the only thing that decides.
+        * **Aura immunity** (the Aura of Devotion work): still party-only,
+          because an emanation that protects allies is not a fact about
+          enemies.  Asking the aura machinery about a condition nothing can
+          intercept would cost a projection per condition for an answer that
+          is always "no".
+
+        Both are merged before intersecting with what the actor actually
+        carries: a condition nobody carries is not "suppressed", it is absent,
+        and the canonical map must keep every entry either way.
+
+        Evaluated **once, from what is carried**: a suppression whose host is
+        itself suppressed still suppresses (no iteration to a fixed point),
+        and a cycle A-suppresses-B / B-suppresses-A simply makes both inert.
+        Neither pattern is in the data; saying so here is cheaper than a
+        resolver nobody needs, and a single pass is what makes the answer
+        independent of dictionary order.
         """
 
-        if str(actor.get("side") or "") != "party":
+        carried = actor.get("conditions") or {}
+        if not carried:
             return frozenset()
-        declared = {
+        inert = {
             code
-            for definition in self.features.catalog.features_by_key.values()
-            for code in (definition.parameters.get("aura_condition_immunities") or [])
+            for host in carried
+            for code in (
+                (self.catalog.conditions.get(host) or {}).get("suppresses_conditions")
+                or ()
+            )
             if isinstance(code, str)
         }
-        present = declared & set((actor.get("conditions") or {}).keys())
-        if not present:
-            return frozenset()
-        return frozenset(
-            code for code in present
-            if self._aura_condition_immunity_source(instance, combat, actor, code) is not None
-        )
+        if str(actor.get("side") or "") == "party":
+            declared = {
+                code
+                for definition in self.features.catalog.features_by_key.values()
+                for code in (definition.parameters.get("aura_condition_immunities") or [])
+                if isinstance(code, str)
+            }
+            present = declared & set(carried.keys())
+            if present:
+                inert |= {
+                    code for code in present
+                    if self._aura_condition_immunity_source(
+                        instance, combat, actor, code,
+                    ) is not None
+                }
+        return frozenset(inert & carried.keys())
 
     def _effective_conditions(
         self, instance: Any, combat: dict[str, Any], actor: dict[str, Any],
@@ -453,23 +532,9 @@ class CombatConditionsMixin:
     def _remove_concentration_conditions(
         self, snapshot: dict[str, Any], combat: dict[str, Any], owner: str,
     ) -> None:
-        actor_ids = [
-            *(_player_actor(uid) for uid in snapshot["characters"]),
-            *(
-                _companion_actor(companion_id)
-                for companion_id in (snapshot["ruleset_state"].get("party", {}) or {}).get(
-                    "companions", {},
-                )
-            ),
-            *(_enemy_actor(enemy_id) for enemy_id in combat.get("enemies", {})),
-        ]
-        for actor_id in actor_ids:
-            conditions = self._conditions(snapshot, combat, actor_id)
-            for condition_id in [
-                key for key, value in conditions.items()
-                if isinstance(value, dict) and value.get("concentration_owner") == owner
-            ]:
-                conditions.pop(condition_id, None)
+        from .reducer_common import remove_concentration_conditions
+
+        remove_concentration_conditions(snapshot, combat, owner)
 
     def _expire_attack_marks(
         self, combat: dict[str, Any], actor_id: str,
@@ -522,6 +587,14 @@ class CombatConditionsMixin:
                 _companion_actor(companion_id)
                 for companion_id in (snapshot["ruleset_state"].get("party", {}) or {}).get(
                     "companions", {},
+                )
+            ),
+            *(
+                f"summon:{summon_id}"
+                for summon_id in (
+                    (snapshot["ruleset_state"].get("party", {}) or {}).get(
+                        "summons", {},
+                    ) or {}
                 )
             ),
             *(_enemy_actor(enemy_id) for enemy_id in combat.get("enemies", {})),
@@ -600,7 +673,7 @@ class CombatConditionsMixin:
             previous_conditions = self._conditions(snapshot, combat, previous_actor_id)
             rage = previous_conditions.get("rage")
             if isinstance(rage, dict) and rage.get("duration") == PERSISTENT_RAGE_DURATION:
-                # 持久狂怒：不靠攻击或附赠动作续期，单纯 Incapacitated /
+                # 持久狂暴：不靠攻击或附赠动作续期，单纯 Incapacitated /
                 # Stunned / Paralyzed 也不结束；只有 Unconscious 或真的穿上
                 # 重甲结束。剩余轮数每轮照常递减，没有旧 Rage 那条"进入的那个
                 # 回合免费"的豁免——10 分钟是从进入那一刻起算的 100 轮。

@@ -17,7 +17,9 @@ from typing import Any, Mapping
 from src.rulesets.bundle import LoadedRulesetBundle
 from .declarations import find_effect_items
 from .grants import check_modifiers, fixed_sources, saving_throw_sources
+from src.rulesets.dnd2024.character.book_of_shadows import book_of_shadows
 from src.rulesets.dnd2024.character.primitives import ABILITY_IDS
+from src.rulesets.dnd2024.spells.catalog import known_spell_refs
 from src.rulesets.dnd2024.progression.catalog import (
     Dnd2024ProgressionCatalog,
     ProgressionCatalogError,
@@ -28,6 +30,7 @@ from .combat import (
     combat_capabilities as _project_capabilities,
     martial_arts_profile as _martial_arts_profile,
     relaxed_bonus_action_targets,
+    species_capability_projection,
 )
 from .equipment import Dnd2024EquipmentCatalog
 from . import option_pool
@@ -38,6 +41,7 @@ from .feat_parameters import (
     two_handed_melee_damage_die_minimum,
     weapon_damage_rerolls_per_turn,
 )
+from .feature_summaries import feature_summary
 from .models import (
     ClassFeatureDefinition,
     ClassFeatureError,
@@ -840,6 +844,20 @@ class Dnd2024ClassFeatureResolver:
                         int(definition.minimum_level), ability,
                         choice_id=free["slot_id"],
                     ))
+            if int(parameters.get("book_of_shadows_cantrip_count") or 0):
+                # Pact of the Tome: the book's chosen spells are always prepared
+                # while it exists.  They are not a level-up ledger -- a rest
+                # rewrites the block -- so nothing here reads spell_grant_choices.
+                book = book_of_shadows(character)
+                if book is not None:
+                    known = known_spell_refs(self.bundle)
+                    for ref in (*book["cantrips"], *book["rituals"]):
+                        if ref not in known:
+                            continue
+                        rows.append(self._grant_row(
+                            definition, ref, int(definition.minimum_level), ability,
+                            choice_id=definition.id,
+                        ))
         return rows
 
     @staticmethod
@@ -1384,7 +1402,9 @@ class Dnd2024ClassFeatureResolver:
                 id=definition.id,
                 owner=definition.owner,
                 name=self.catalog.label(definition.id, _humanize(definition.id)),
-                summary=definition.summary,
+                summary=feature_summary(
+                    self.bundle, definition.owner, definition.id, definition.summary,
+                ),
                 source_ref=definition.source_ref,
                 minimum_level=definition.minimum_level,
                 values=values,
@@ -1511,7 +1531,7 @@ class Dnd2024ClassFeatureResolver:
         class_id, level = state
         wanted = str(resource_id or "")
         # 职业特性与起源专长共用 ``resources.class`` 存储；窗口资源（幸运点、
-        # 诗人激励、黑暗强运）正是通过这两条拥有路径被战斗投影消费的。特性未
+        # 吟游诗人激励、黑暗强运）正是通过这两条拥有路径被战斗投影消费的。特性未
         # 显式声明 resource_id 时仍按职业声明兜底，保持旧角色投影不丢资源。
         declaration = self._owned_resource_declaration(character, wanted)
         owner = next(
@@ -1654,14 +1674,18 @@ class Dnd2024ClassFeatureResolver:
 
         active = self.active_features_for(character)
         feat_owners = self._owned_feat_capability_owners(character)
+        species_owners, species_labels, species_definitions = (
+            species_capability_projection(self.bundle, character)
+        )
         definitions = {
             definition.id: definition for definition in self.resource_definitions(character)
         }
+        definitions.update(species_definitions)
         spellcasting = (character or {}).get("spellcasting")
         class_magic = spellcasting.get("class") if isinstance(spellcasting, Mapping) else None
         return _project_capabilities(
             self.catalog,
-            (*active, *feat_owners),
+            (*active, *feat_owners, *species_owners),
             CombatContext.from_economy(
                 combat_context, actor_id,
                 class_magic=class_magic if isinstance(class_magic, Mapping) else None,
@@ -1669,7 +1693,7 @@ class Dnd2024ClassFeatureResolver:
             ),
             definitions,
             include_unavailable=include_unavailable,
-            extra_labels=capability_labels(feat_owners),
+            extra_labels={**capability_labels(feat_owners), **species_labels},
             feature_owner_ids=frozenset(definition.id for definition in active),
         )
 
@@ -1709,6 +1733,11 @@ class Dnd2024ClassFeatureResolver:
         # 会把合法申报当成"未知能力"拒掉。
         for feat_definition in self._owned_feat_capability_owners(character):
             for capability in feat_definition.capabilities:
+                if capability.id == wanted:
+                    return capability
+        species_owners = species_capability_projection(self.bundle, character)[0]
+        for owner in species_owners:
+            for capability in owner.capabilities:
                 if capability.id == wanted:
                     return capability
         return None

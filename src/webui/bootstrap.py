@@ -25,6 +25,8 @@ from src.web_transport import ServerTransport
 from src.webui.assistant_knowledge import prefetch_remote_indexes
 from src.webui.host_credentials import HostCredentials
 from src.webui.services import legal as legal_svc
+from src.webui.routes.table_chronicle import CHRONICLE_NARRATION_KEY
+from src.webui.routes.ui_bundles import UI_BUNDLE_REMOTE_KEY
 from src.webui.services import updater as updater_svc
 
 
@@ -199,7 +201,7 @@ class WebUIBootstrap:
         runtime_sync_report = app["api"].attach_plugin_ruleset_runtime_source(plugin_host)
         if runtime_sync_report.get("registered"):
             self.logger.info(
-                "外部规则 runtime 已注册: %s", ", ".join(runtime_sync_report["registered"])
+                "External ruleset runtime registered: %s", ", ".join(runtime_sync_report["registered"])
             )
         if runtime_sync_report.get("failed"):
             self.logger.warning(
@@ -217,6 +219,10 @@ class WebUIBootstrap:
                 check_updates=app["api"].check_updates,
             )
         )
+        app[CHRONICLE_NARRATION_KEY] = subsystems.handler
+        ui_remote = app.get(UI_BUNDLE_REMOTE_KEY)
+        if ui_remote is not None and plugin_host is not None:
+            ui_remote.attach_mirrors(lambda: plugin_host.mirrors)
         recovered = await subsystems.registry.recover_all()
         if recovered:
             self.logger.info("恢复了 %d 个存档", len(recovered))
@@ -258,6 +264,13 @@ class WebUIBootstrap:
             self.certificate_renewal_loop(app),
             name="certificate-renewal",
         )
+        ui_remote = app.get(UI_BUNDLE_REMOTE_KEY)
+        auto_ui_env = str(self.dependencies.environ.get("TRPG_UI_AUTO_UPDATE") or "1").strip().lower()
+        if ui_remote is not None and auto_ui_env not in {"0", "false", "no", "off"}:
+            app["_ui_bundle_sync_task"] = asyncio.create_task(
+                ui_remote.background_sync_loop(),
+                name="ui-bundle-auto-sync",
+            )
 
     def sync_builtin_templates(self) -> None:
         paths = self.dependencies.paths
@@ -372,6 +385,13 @@ class WebUIBootstrap:
             renewal_task.cancel()
             try:
                 await renewal_task
+            except asyncio.CancelledError:
+                pass
+        ui_sync_task = app.get("_ui_bundle_sync_task")
+        if ui_sync_task:
+            ui_sync_task.cancel()
+            try:
+                await ui_sync_task
             except asyncio.CancelledError:
                 pass
         subsystems: TRPGSubsystems | None = app.get("subsystems")

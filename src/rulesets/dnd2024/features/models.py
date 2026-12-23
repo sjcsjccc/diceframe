@@ -23,6 +23,19 @@ from src.rulesets.bundle import LoadedRulesetBundle
 from src.rulesets.dnd2024.character.primitives import ABILITY_IDS
 from src.rulesets.dnd2024.features.declarations import parse_effect_items
 from src.rulesets.dnd2024.features.errors import ClassFeatureError
+from src.rulesets.dnd2024.features.capability_costs import (  # noqa: F401 - re-exported
+    ACTION_COST_KINDS,
+    COST_TIMINGS,
+    SLOT_COST_KEY,
+    TIMING_COST_KEY,
+    TURN_START_COST_KEY,
+    TURN_START_TIMING,
+    CapabilityCost,
+    ChosenSpellSlotCost,
+    ResourceCost,
+    SpellSlotCost,
+    parse_capability_cost,
+)
 from src.rulesets.dnd2024.features.feat_slots import (
     advancement_feat_categories, advancement_feat_vocabulary,
     fill_advancement_feat_options,
@@ -31,18 +44,6 @@ from src.rulesets.dnd2024.features.feat_slots import (
 
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
 _OWNER_RE = re.compile(r"^(class|subclass):[a-z0-9][a-z0-9_.-]*$")
-# 动作槽的名字。一个能力最多占一个槽。目录里的旧写法把槽名当键
-# （``action: 1`` / ``bonus_action: 1``），新写法是 ``slot: "action"``；两种都
-# 读，同时出现视为声明错误，不让"占不占动作"有两个来源。
-ACTION_COST_KINDS = ("action", "bonus_action")
-SLOT_COST_KEY = "slot"
-# 回合开始窗口的支付时机。与动作槽互斥：一个能力要么花动作，要么只在自己
-# 回合开始时花资源 —— 两者同时声明会让"这个能力到底占不占动作"没有唯一答案。
-# 旧写法是 ``turn_start: true``，新写法是 ``timing: "turn_start"``。
-TURN_START_COST_KEY = "turn_start"
-TURN_START_TIMING = "turn_start"
-TIMING_COST_KEY = "timing"
-COST_TIMINGS = frozenset({TURN_START_TIMING})
 # 装备前提里可声明的武器类别；同样 fail closed。``simple_melee`` 是 SRD 的
 # Simple Melee 武器栏，``martial_melee_light`` 是带 Light 的 Martial Melee 武器。
 WEAPON_KINDS = frozenset({"simple_melee", "martial_melee_light"})
@@ -96,12 +97,14 @@ TARGET_KINDS = frozenset({
     "none", "creature", "bloodied_creature", "undead", "hostile",
     # 一个战场坐标：Nature's Sanctuary 的 15 尺 Cube 以它为中心。
     "position",
+    # 传送落点：物种 ``teleport`` 能力把 30 尺内的落点交给校验器。
+    "teleport",
 })
 
 #: The kinds of extra value a capability may require beyond its target.
 #: Each one names a closed vocabulary the intent must satisfy; the projection
 #: ships the candidate values so a client never invents one.
-CAPABILITY_PAYLOADS = frozenset({"form", "slot_level", "uses"})
+CAPABILITY_PAYLOADS = frozenset({"form", "slot_level", "uses", "item", "weapon"})
 
 #: payload kind -> the intent field that carries it. The field name belongs to
 #: the declaration, not to combat: that is what keeps ``validation.py`` from
@@ -111,6 +114,15 @@ CAPABILITY_PAYLOAD_FIELDS: dict[str, str] = {
     "form": "form_ref",
     "slot_level": "slot_level",
     "uses": "uses",
+    # Pact of the Blade 绑一把**你已经拥有的**武器：载荷是它自己的 ref，而不是
+    # 一件新物品。候选来自装备投影，服务端重算合法性。值本身需要一个 ref 形状，
+    # 但"能不能绑"要读武器目录与持有清单，所以形状检查在 kind handler 里，
+    # ``validation.py`` 只把未知种类拒掉。
+    "item": "item_ref",
+    # S0-F34e：Pact of the Blade 的 conjure 支路选武器**种类**（定义 ref，不带实例），
+    # 候选来自 combat catalog 的 simple/martial melee 武器表，与「绑定已拥有实例」
+    # 的 item 载荷是两个入口。
+    "weapon": "weapon_ref",
 }
 
 
@@ -162,6 +174,11 @@ def _require_scalar(value: Any, field_name: str) -> Any:
         for item in value:
             _require_scalar(item, field_name)
         return list(value)
+    if isinstance(value, dict):
+        return {
+            str(key): _require_scalar(item, field_name)
+            for key, item in value.items()
+        }
     if isinstance(value, bool) or isinstance(value, int) or isinstance(value, float):
         return value
     if isinstance(value, str):
@@ -189,54 +206,6 @@ class EquipmentRequirement:
     no_shield: bool = False
     no_heavy_armor: bool = False
     weapon_kinds: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class ResourceCost:
-    """One class-resource price of a capability."""
-
-    resource_id: str
-    amount: int
-
-
-@dataclass(frozen=True, slots=True)
-class SpellSlotCost:
-    """Exchange one slot of an exact level from the class spell slot table."""
-
-    level: int
-
-
-@dataclass(frozen=True, slots=True)
-class CapabilityCost:
-    """The action-slot, resource and timing price of one capability.
-
-    The three fields answer three separate questions, so none of them can be
-    derived from another:
-
-    * ``slot`` -- which action-economy slot it occupies (``action`` or
-      ``bonus_action``); empty means it occupies none.
-    * ``resources`` -- what it spends: spell slots, Focus, uses, resource pools.
-    * ``timing`` -- when it may be paid. ``turn_start`` is a timing
-      restriction, not a cheaper action: Superior Defense is "at the start of
-      your turn", so it consumes no slot and cannot be declared later in the
-      turn.  Folding it into ``slot`` would make one field answer both
-      "what does it cost" and "when can I pay".
-
-    ``action`` and ``turn_start`` remain as read-only aliases for callers that
-    predate the split; writes go through the fields above.
-    """
-
-    slot: str = ""
-    resources: tuple[ResourceCost | SpellSlotCost, ...] = ()
-    timing: str = ""
-
-    @property
-    def action(self) -> str:
-        return self.slot
-
-    @property
-    def turn_start(self) -> bool:
-        return self.timing == TURN_START_TIMING
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +291,11 @@ class FeatureCapability:
     # 必须在某个区域里才成立（Nature's Sanctuary 的"移动"要求那块 Cube 还在）。
     # 区域是战场图上的运行时事实，同样不是角色身上的 condition。
     requires_zone_kind: str = ""
+    # Where the effect payload lives: class/feat feature parameters read by
+    # ``Dnd2024ClassFeatureResolver`` (default) or an active species rule's
+    # ``effects`` entry resolved through ``SpeciesTraitResolver``.  Declared by
+    # the capability producer so dispatch never parses ids.
+    effect_source: str = "feature"
 
 
 @dataclass(frozen=True, slots=True)
@@ -399,10 +373,51 @@ INVOCATION_PARAMETER_KINDS: dict[str, tuple[str, ...]] = {
     "invocation_requires_invocations": ("str_list",),
     "invocation_concentration_advantage": ("bool",),
     "invocation_free_cast_maximized": ("bool",),
+    "invocation_free_cast_self_only": ("bool",),
+    # 这次免费施法所在环境的光照前置（One with Shadows）：闭集见
+    # ``INVOCATION_FREE_CAST_LIGHT``。挂在支付它的免槽行所属特性上。
+    "invocation_free_cast_light": ("str",),
+    # Pact of the Blade：绑定武器可以改成的伤害类型闭集。放参数而不是引擎
+    # 常量——面板与校验读同一份声明，将来加一种类型不必改两处。
+    "pact_weapon_damage_types": ("str_list",),
+    # 契约武器在 Attack action 里的攻击次数（Thirsting 2、Devouring 3）。
+    # 不复用 ``attacks_per_action``：那个键属于职业 Extra Attack，"任何武器都
+    # 这么多次"；本键的语义是"只有契约武器这么多次"，两者不能共用一个读点。
+    "pact_weapon_attacks": ("int",),
+    # Pact of the Tome：影之书声明能装几戏法、几仪式、仪式取哪一环（SRD 是
+    # 3 / 2 / 1）。数量写成参数而不是引擎常量，规划器与休息投影读同一份声明。
+    "book_of_shadows_cantrip_count": ("int",),
+    "book_of_shadows_ritual_count": ("int",),
+    "book_of_shadows_ritual_level": ("int",),
     # 感官参数跟 Feral Senses 同一个契约：``<code>_range_ft`` 必须是正数。
     "truesight_range_ft": ("int",),
+    "devils_sight_range_ft": ("int",),
     # 免槽施法表是通用机制，不是祈唤专属；池的选项允许声明它。
     "free_cast_slots": ("str_list",),
+    # F32 的"特性把目录内法术放进列表"机制；`always_prepared` 本身保留。
+    "always_prepared": ("str_list",),
+    # Pact of the Chain: the declared stat-block forms a chained familiar may take
+    # beyond the spell's ordinary form pool, scoped to the declared spell.
+    # Combat trusts only these ids.
+    "chain_familiar_forms": ("str_list",),
+    "chain_familiar_spell": ("str",),
+    # 声明式命中触发契约（S0-HT1）：形状由 `features.hit_trigger_contract`
+    # 读取，这里只登记键与粗类型，避免池选项的未知键静默通过。
+    "damage_dice": ("str",),
+    "damage_types": ("str_list",),
+    "once_per_turn": ("bool",),
+    "attack_kinds": ("str_list",),
+    "hit_trigger_cost": ("dict",),
+    "damage_dice_per_slot_level": ("str",),
+    "hit_trigger_condition": ("dict",),
+    "hit_trigger_heal": ("dict",),
+    "hit_trigger_upgrade": ("dict",),
+    # Gaze of Two Minds (S0-F42): touch reach when the link is established,
+    # the distance within which a spell may be cast from the linked space,
+    # and the turn count the link survives without maintenance.
+    "gaze_link_range_ft": ("int",),
+    "gaze_cast_range_ft": ("int",),
+    "gaze_duration_turns": ("int",),
 }
 
 #: Parameter keys that stand for "this option *is* the effect".  Combat finds the
@@ -417,6 +432,11 @@ INVOCATION_EFFECT_KEYS = (
 #: Bindings an option may declare; anything else means the pick stores an
 #: object no validation knows how to check.
 INVOCATION_BINDINGS = frozenset({"known_cantrip", "origin_feat"})
+
+#: Closed vocabulary for ``invocation_free_cast_light``.  The value names
+#: the light the caster must be standing in for this free cast; the tier
+#: itself comes from the framework light exit, never from the feature.
+INVOCATION_FREE_CAST_LIGHT = frozenset({"dim_or_dark"})
 
 
 def _parse_check_modifiers(feature_id: str, raw: Any) -> tuple[dict[str, Any], ...]:
@@ -757,6 +777,8 @@ def _validate_option_parameters(option: ClassFeatureDefinition) -> None:
             isinstance(item, str) for item in value
         ):
             continue
+        if "dict" in kinds and isinstance(value, dict):
+            continue
         raise ClassFeatureError(
             f"{option.id}.parameters.{key} must be {kinds[0]}"
         )
@@ -765,6 +787,12 @@ def _validate_option_parameters(option: ClassFeatureDefinition) -> None:
         raise ClassFeatureError(
             f"{option.id}.invocation_binds must be one of "
             f"{sorted(INVOCATION_BINDINGS)}, not {binding!r}"
+        )
+    light = str(option.parameters.get("invocation_free_cast_light") or "")
+    if light and light not in INVOCATION_FREE_CAST_LIGHT:
+        raise ClassFeatureError(
+            f"{option.id}.invocation_free_cast_light must be one of "
+            f"{sorted(INVOCATION_FREE_CAST_LIGHT)}, not {light!r}"
         )
 
 
@@ -905,6 +933,22 @@ def _validate_feature_choices(
                     raise ClassFeatureError(
                         f"{definition.id}.choice references an undeclared feature: {ref}"
                     )
+            # 反方向：声明了 `option_of` 却没进白名单的选项，玩家永远看不到它，
+            # 也不报错——上面那个循环只问"白名单里的每一项都存在"，不问"存在的
+            # 每一项都在白名单里"。空白名单不必短路：`feature_option` 的空清单在
+            # 解析阶段就被拒绝（`enabled_options must be a non-empty array`）。
+            whitelisted = {ref[len("feature:"):] for ref in choice.enabled_options}
+            unlisted = sorted(
+                other.id for other in features
+                if other.owner == definition.owner
+                and other.option_of == definition.id
+                and other.id not in whitelisted
+            )
+            if unlisted:
+                raise ClassFeatureError(
+                    f"{definition.id} does not list declared option "
+                    f"{unlisted[0]} in choice.enabled_options"
+                )
             if choice.count_track:
                 _validate_option_pool(definition, choice, features, bundle)
             continue
@@ -1251,88 +1295,10 @@ class Dnd2024ClassFeatureCatalog:
         if not isinstance(raw, dict):
             raise ClassFeatureError(f"{feature_id} contains an invalid capability")
         capability_id = _require_id(raw.get("id"), f"{feature_id} capability id")
-        raw_cost = raw.get("cost") or {}
-        if not isinstance(raw_cost, dict):
-            raise ClassFeatureError(f"{capability_id}.cost must be an object")
-        keyed_slot = ""
-        for slot_kind in ACTION_COST_KINDS:
-            if slot_kind not in raw_cost:
-                continue
-            if keyed_slot:
-                raise ClassFeatureError(f"{capability_id} declares more than one action cost")
-            if _require_positive_int(raw_cost[slot_kind], f"{capability_id}.{slot_kind}") != 1:
-                raise ClassFeatureError(f"{capability_id}.{slot_kind} must be 1")
-            keyed_slot = slot_kind
-        slot = keyed_slot
-        if SLOT_COST_KEY in raw_cost:
-            slot = str(raw_cost[SLOT_COST_KEY] or "")
-            if slot not in ACTION_COST_KINDS:
-                raise ClassFeatureError(
-                    f"{capability_id}.{SLOT_COST_KEY} is not a known action slot: {slot!r}"
-                )
-            if keyed_slot:
-                raise ClassFeatureError(
-                    f"{capability_id} declares both {SLOT_COST_KEY} and an action cost"
-                )
-        raw_resources = raw_cost.get("resources") or []
-        if not isinstance(raw_resources, list):
-            raise ClassFeatureError(f"{capability_id}.cost.resources must be an array")
-        resources: list[ResourceCost | SpellSlotCost] = []
-        spell_levels: set[int] = set()
-        for raw_resource in raw_resources:
-            if not isinstance(raw_resource, dict):
-                raise ClassFeatureError(f"{capability_id} contains an invalid resource cost")
-            if "spell_slot" in raw_resource:
-                if raw_resource.keys() != {"spell_slot"}:
-                    raise ClassFeatureError(
-                        f"{capability_id} spell slot cost must contain only spell_slot"
-                    )
-                level = _require_positive_int(
-                    raw_resource["spell_slot"], f"{capability_id}.cost.resources.spell_slot",
-                )
-                if level > 9:
-                    raise ClassFeatureError(f"{capability_id} spell slot level must be at most 9")
-                if level in spell_levels:
-                    raise ClassFeatureError(f"{capability_id} repeats a spell slot cost level")
-                spell_levels.add(level)
-                resources.append(SpellSlotCost(level))
-                continue
-            resources.append(ResourceCost(
-                resource_id=_require_id(
-                    raw_resource.get("id"), f"{capability_id} resource cost id",
-                ),
-                amount=_require_positive_int(
-                    raw_resource.get("amount"), f"{capability_id} resource cost amount",
-                ),
-            ))
-        timing = ""
-        if TURN_START_COST_KEY in raw_cost:
-            if raw_cost[TURN_START_COST_KEY] is not True:
-                raise ClassFeatureError(
-                    f"{capability_id}.{TURN_START_COST_KEY} must be true"
-                )
-            if TIMING_COST_KEY in raw_cost:
-                raise ClassFeatureError(
-                    f"{capability_id} declares both {TURN_START_COST_KEY} and {TIMING_COST_KEY}"
-                )
-            timing = TURN_START_TIMING
-        if TIMING_COST_KEY in raw_cost:
-            timing = str(raw_cost[TIMING_COST_KEY] or "")
-            if timing not in COST_TIMINGS:
-                raise ClassFeatureError(
-                    f"{capability_id}.{TIMING_COST_KEY} is not a known timing: {timing!r}"
-                )
-        if timing:
-            if slot:
-                raise ClassFeatureError(
-                    f"{capability_id} cannot cost an action and a turn-start window at once"
-                )
-            if not resources:
-                # 既不要动作也不要资源，等于一个任意时刻可用的免费能力：
-                # "只能在回合开始支付" 就失去意义，必须当成声明错误。
-                raise ClassFeatureError(
-                    f"{capability_id} turn-start capability must cost a resource"
-                )
+        cost = parse_capability_cost(raw.get("cost") or {}, f"{capability_id}.cost")
+        slot = cost.slot
+        resources = list(cost.resources)
+        timing = cost.timing
         raw_actions = raw.get("actions")
         if not isinstance(raw_actions, list) or not raw_actions:
             raise ClassFeatureError(f"{capability_id}.actions must be a non-empty array")
@@ -1466,9 +1432,9 @@ class Dnd2024ClassFeatureCatalog:
             raise ClassFeatureError(
                 f"{capability_id}.origin_limit_ft must be a non-negative integer"
             )
-        if origin_limit_ft and target_kind != "position":
+        if origin_limit_ft and target_kind not in {"position", "teleport"}:
             raise ClassFeatureError(
-                f"{capability_id}.origin_limit_ft only applies to a position target"
+                f"{capability_id}.origin_limit_ft only applies to a position or teleport target"
             )
         origin_move_limit_ft = raw.get("origin_move_limit_ft", 0)
         if (
@@ -1597,6 +1563,11 @@ class CombatCapabilityView:
     requires_hostile_target: bool
     costs: tuple[CapabilityCostView, ...]
     target_kind: str = "none"
+    # Declared reach in feet and what kind of reach it is (S0-GEO14): "feet"
+    # when a distance is declared, "self" for a capability with no target, and
+    # "" when it needs a target but declares no distance of its own.
+    range_ft: int = 0
+    range_kind: str = ""
     # "Needs a target" and "needs a hostile target" are two questions.  A spell
     # repeat may target any creature, so it answers the first without the
     # second; the panel only sends a target id when a target is needed at all.
@@ -1613,6 +1584,8 @@ class CombatCapabilityView:
             "blocked_reason": self.blocked_reason,
             "requires_target": self.requires_target or self.requires_hostile_target,
             "target_kind": self.target_kind,
+            "range_ft": self.range_ft,
+            "range_kind": self.range_kind,
             "costs": [cost.to_dict() for cost in self.costs],
         }
 

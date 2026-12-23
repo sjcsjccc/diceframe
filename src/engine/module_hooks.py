@@ -88,6 +88,7 @@ STATE_WRITE_PREFLIGHT = "module.state.write.preflight"
 OVERREACH = "overreach"
 WORLD_LEGALITY = "world_legality"
 WORLD_EVENTS = "world_events"
+STATE_MUTATIONS = "state_mutations"
 QUICK_ACTIONS = "quick_actions"
 GM_DIRECTIVES = "gm_directives"
 COMBAT_RESULTS = "combat_results"
@@ -105,6 +106,10 @@ AWAY_CONTROL_POLICY = "away_control_policy"  # str | None
 # Live private messages (uid -> list) and public table talk; callers may mutate.
 PRIVATE_LOG = "private_log"  # dict | None
 TABLE_TALK = "table_talk"
+# Spoken lines at the table (role-play and out-of-character); callers may mutate.
+# Distinct from TABLE_TALK: an utterance expects no answer and never enters the
+# turn log, while a table-talk exchange is a persisted question/answer pair.
+TABLE_SPEECH = "table_speech"
 # Read-only combat turn view (combat_state / combat_active / initiative_order /
 # initiative_current); read with ``combat_view``.
 COMBAT_VIEW = "combat_view"  # dict | None
@@ -136,8 +141,15 @@ GM_STYLE_OVERRIDE = "gm_style_override"
 DICE_REVEAL_MODE = "dice_reveal_mode"
 LUCK_TIMEOUT_SECONDS = "luck_timeout_seconds"
 PUSH_ENABLED = "push_enabled"
+PUSH_QUICK_CONFIRM = "push_quick_confirm"
 QUICK_ACTIONS_ENABLED = "quick_actions_enabled"
 RUN_LIFECYCLE_VIEW = "run_lifecycle_view"  # public status/id/revision only
+# Optional chronicle & affection read/record projections.
+TABLE_CHRONICLE_CONTEXT = "table_chronicle_context"  # dict | None
+TABLE_CHRONICLE_TRACE = "table_chronicle_trace"  # dict
+TABLE_CHRONICLE_PROJECTION_GM = "table_chronicle_projection_gm"  # dict | None
+TABLE_CHRONICLE_PROJECTION_PLAYER = "table_chronicle_projection_player"  # dict | None
+AFFECTION_SCORES = "affection_scores"  # dict[str, int] | None
 # handler(instance, revisions) contributes its own GM-only invalidation value.
 # No module's private data is returned to clients by this contract.
 GM_WORKSPACE_REVISIONS = "gm.workspace.revisions"

@@ -4,7 +4,7 @@ services:
   web:
     build:
       context: .
-    image: diceframe-custom:4.1.1-custom.3
+    image: diceframe-custom:5.0.2-custom.1
     container_name: diceframe-web
     ports:
       - "127.0.0.1:${DICEFRAME_HTTP_PORT:-9876}:9876"

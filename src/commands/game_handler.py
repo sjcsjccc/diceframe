@@ -389,6 +389,7 @@ class GameHandler:
     async def fill_ai_player_actions(
         self, instance: GameInstance, *,
         requires_structured_intent: StructuredIntentRequirement = False,
+        structured_exploration: Any = None,
     ) -> list[dict]:
         """让 AI 托管席位在真人交齐后，走同一行动管线声明本轮行动。"""
         return await fill_ai_player_actions(
@@ -397,6 +398,7 @@ class GameHandler:
             prompt_composer=self._prompt,
             requires_structured_intent=requires_structured_intent,
             seat_runtime=getattr(self, "ai_seat_runtime", None),
+            structured_exploration=structured_exploration,
         )
 
     async def _process_round_impl(self, instance: GameInstance, *, on_delta=None, on_reset=None) -> tuple[str, dict | None]:
@@ -462,9 +464,27 @@ class GameHandler:
         """兼容旧内部调用；实际逻辑已拆到 StateUpdateApplier。"""
         self._state_applier.tick_madness(instance)
 
-    async def generate_swipe(self, instance: GameInstance, round_num: int) -> str | None:
+    async def generate_swipe(
+        self,
+        instance: GameInstance,
+        round_num: int,
+        *,
+        guidance: str = "",
+        temp_offset: float = 0.0,
+    ) -> str | None:
         """兼容旧内部调用；实际逻辑已拆到 SwipeGenerator。"""
-        return await self._swipe_generator.generate(instance, round_num)
+        return await self._swipe_generator.generate(
+            instance, round_num, guidance=guidance, temp_offset=temp_offset,
+        )
+
+    async def continue_round_narration(self, instance: GameInstance, round_num: int) -> str | None:
+        return await self._swipe_generator.continue_narration(instance, round_num)
+
+    async def edit_round_narration(self, instance: GameInstance, round_num: int, text: str) -> str | None:
+        return await self._swipe_generator.edit_narration(instance, round_num, text)
+
+    async def draft_party_backstory(self, instance: GameInstance, current: str = "") -> str:
+        return await self._swipe_generator.draft_party_backstory(instance, current=current)
 
     @staticmethod
     def _should_multi_step(instance: GameInstance, actions_text: str) -> bool:

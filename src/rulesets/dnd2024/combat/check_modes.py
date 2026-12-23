@@ -2,12 +2,17 @@
 from __future__ import annotations
 from src.engine.modules import ruleset_runtime
 
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from src.engine.modules.check_modes import scoped
 
+from ..character.species_rules import SpeciesTraitResolver
 from ..features.feat_parameters import grapple_attack_advantage
+from .flanking import _positions_known, flanking_source
 from .obscurement import SENSE_KINDS
+from .primitives import CombatIntentError, weapon_attack_is_ranged
+from src.rulesets.dnd2024.options import option_values_from_state
 
 
 def context_id(engine: Any, instance: Any) -> str:
@@ -18,19 +23,19 @@ def context_id(engine: Any, instance: Any) -> str:
     return f"combat:{int(ruleset_runtime.read_state(instance).get('version', 0))}:{current}"
 
 
-def check_disadvantage_sources(
+def check_mode_sources(
     registry: dict[str, dict[str, Any]], conditions: dict[str, Any],
-    *, surface: str, ability: str = "",
+    *, surface: str, mode: str, ability: str = "",
 ) -> list[str]:
-    """Conditions that impose disadvantage on one kind of check.
+    """Conditions that impose Advantage or Disadvantage on one kind of check.
 
     `attack_modes` covers attacks; this covers the three check surfaces.  An
     entry with no ``abilities`` applies to all of them, matching how a condition
     like Enfeebled works: "Strength-based D20 Tests" narrows it, a plain
     "ability checks" would not.
 
-    Returns the condition ids, so an event can say *why* the roll was at
-    disadvantage rather than just that it was.
+    Returns the condition ids, so an event can say *why* the roll had
+    Advantage/Disadvantage rather than just that it did.
     """
 
     found: list[str] = []
@@ -40,7 +45,7 @@ def check_disadvantage_sources(
         for row in entry.get("check_modes") or []:
             if str(row.get("surface") or "") != surface:
                 continue
-            if str(row.get("mode") or "") != "disadvantage":
+            if str(row.get("mode") or "") != mode:
                 continue
             scoped = row.get("abilities")
             # 查询没给属性**不等于**"任意属性"：声明里 abilities 缺省才是
@@ -50,6 +55,166 @@ def check_disadvantage_sources(
             if condition_id not in found:
                 found.append(condition_id)
     return found
+
+
+def check_disadvantage_sources(
+    registry: dict[str, dict[str, Any]], conditions: dict[str, Any],
+    *, surface: str, ability: str = "",
+) -> list[str]:
+    """Conditions that impose Disadvantage on one kind of check (S0-SP2 API)."""
+
+    return check_mode_sources(
+        registry, conditions, surface=surface, mode="disadvantage", ability=ability,
+    )
+
+
+def condition_saving_throw_bonus(
+    registry: dict[str, dict[str, Any]], conditions: dict[str, Any], ability: str,
+) -> list[dict[str, Any]]:
+    """Signed flat saving-throw modifiers carried by active conditions.
+
+    Slow's "-2 penalty to Dexterity saving throws" is a number, not Advantage.
+    Each matching row stays separate so the check event can show where the
+    modifier came from; an entry without ``abilities`` applies to every save.
+    """
+
+    rows: list[dict[str, Any]] = []
+    for condition_id, entry in registry.items():
+        if condition_id not in conditions:
+            continue
+        for declaration in entry.get("saving_throw_bonus") or []:
+            if not isinstance(declaration, dict):
+                continue
+            abilities = declaration.get("abilities")
+            if abilities and (not ability or ability not in abilities):
+                continue
+            bonus = declaration.get("bonus")
+            if isinstance(bonus, bool) or not isinstance(bonus, int) or bonus == 0:
+                continue
+            rows.append({"condition": str(condition_id), "bonus": bonus})
+    return rows
+
+
+def attack_action_limit(
+    registry: Mapping[str, dict[str, Any]], conditions: Mapping[str, Any],
+) -> int:
+    """The tightest declared cap on attacks per Attack action, or ``0``.
+
+    Slow is the first user ("it can make only one attack if it takes the
+    Attack action").  Several sources take the lowest cap: two limits are
+    restrictions, not grants, so they never add up.
+    """
+
+    limit = 0
+    for condition_id, entry in registry.items():
+        if condition_id not in conditions:
+            continue
+        declared = entry.get("attack_action_limit")
+        if isinstance(declared, bool) or not isinstance(declared, int) or declared < 1:
+            continue
+        limit = declared if not limit else min(limit, declared)
+    return limit
+
+
+def capped_attacks(
+    registry: Mapping[str, dict[str, Any]], conditions: Mapping[str, Any],
+    attacks: int,
+) -> int:
+    """Class attacks after any active Attack action cap."""
+
+    limit = attack_action_limit(registry, conditions)
+    return min(int(attacks), limit) if limit else int(attacks)
+
+
+def extra_action_economy_fields(
+    registry: Mapping[str, dict[str, Any]], conditions: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The restricted extra-action pool a turn snapshot starts with.
+
+    The pool is opened at the holder's turn start from the active condition
+    declarations (Haste: one extra action usable for Attack, Dash, Disengage,
+    Hide).  Empty when no state grants one, so an unhasted economy keeps its
+    historical shape bit for bit.
+    """
+
+    declarations: list[dict[str, Any]] = []
+    for condition_id, entry in registry.items():
+        if condition_id not in conditions:
+            continue
+        declared = entry.get("extra_action")
+        if isinstance(declared, dict):
+            declarations.append(declared)
+    if not declarations:
+        return {}
+    verbs: list[str] = []
+    attacks = 0
+    for declared in declarations:
+        for verb in declared.get("verbs") or []:
+            if str(verb) not in verbs:
+                verbs.append(str(verb))
+        value = declared.get("attacks")
+        value = int(value) if isinstance(value, int) and not isinstance(value, bool) else 1
+        attacks = min(attacks, value) if attacks else value
+    return {
+        "extra_action": 1,
+        "extra_action_verbs": verbs,
+        "extra_action_attacks": max(1, attacks),
+    }
+
+
+def action_pool_available(
+    economy: Mapping[str, Any], required: str, verb: str = "",
+) -> bool:
+    """Whether a pool that may pay for ``verb`` still has a use left."""
+
+    if required == "bonus_action":
+        return int(economy.get("bonus_action", 0) or 0) > 0
+    if int(economy.get("action", 0) or 0) > 0:
+        return True
+    if int(economy.get("surge_action", 0) or 0) > 0:
+        return True
+    if int(economy.get("extra_action", 0) or 0) > 0 and verb:
+        return str(verb) in {
+            str(item) for item in economy.get("extra_action_verbs") or ()
+        }
+    return False
+
+
+def extra_action_can_pay(economy: Mapping[str, Any], verb: str) -> bool:
+    """Whether the restricted extra-action pool exists and covers ``verb``."""
+
+    return (
+        int(economy.get("extra_action", 0) or 0) > 0
+        and str(verb) in {str(item) for item in economy.get("extra_action_verbs") or ()}
+    )
+
+
+def cap_attack_budget(
+    registry: Mapping[str, dict[str, Any]], conditions: Mapping[str, Any],
+    resource: str, total: int, pact_only: int, economy: Mapping[str, Any],
+    *, attack_action: bool = True,
+) -> tuple[int, int]:
+    """Clamp an Attack action's budget by condition caps and the paying pool.
+
+    Slow caps every Attack action at one attack; Haste's extra action pays
+    for an Attack that is one attack only even when the class table grants
+    more.  When the total shrinks the bonded-only share is clamped so the
+    remaining attack is not locked behind the pact weapon.
+
+    ``attack_action`` is False for a stat block's Multiattack: it spends an
+    action but is not the Attack action, so Slow's "only one attack if it
+    takes the Attack action" must not clamp its printed number of attacks.
+    """
+
+    limit = attack_action_limit(registry, conditions) if attack_action else 0
+    if resource == "extra_action":
+        extra = int(economy.get("extra_action_attacks", 0) or 0)
+        if extra > 0:
+            limit = extra if not limit else min(limit, extra)
+    if limit and total > limit:
+        total = limit
+        pact_only = min(pact_only, max(total - 1, 0))
+    return total, pact_only
 
 
 def damage_roll_penalty(
@@ -71,7 +236,7 @@ def damage_roll_penalty(
 
 
 def condition_flags(
-    registry: dict[str, dict[str, Any]], conditions: dict[str, Any],
+    registry: Mapping[str, dict[str, Any]], conditions: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Aggregate the registry-declared mechanical flags a condition set carries.
 
@@ -86,6 +251,10 @@ def condition_flags(
     incapacitated = False
     speed_zero = False
     speed_halved = False
+    speed_doubled = False
+    difficult_terrain_immune = False
+    speed_reduction_immune = False
+    cannot_take_reactions = False
     auto_fail_saves: set[str] = set()
     crit_on_hit_within_5 = False
     for condition_id, entry in registry.items():
@@ -94,6 +263,16 @@ def condition_flags(
         incapacitated = incapacitated or bool(entry.get("implies_incapacitated"))
         speed_zero = speed_zero or bool(entry.get("speed_zero"))
         speed_halved = speed_halved or bool(entry.get("speed_halved"))
+        speed_doubled = speed_doubled or bool(entry.get("speed_doubled"))
+        difficult_terrain_immune = difficult_terrain_immune or bool(
+            entry.get("difficult_terrain_immune")
+        )
+        speed_reduction_immune = speed_reduction_immune or bool(
+            entry.get("speed_reduction_immune")
+        )
+        cannot_take_reactions = cannot_take_reactions or bool(
+            entry.get("cannot_take_reactions")
+        )
         crit_on_hit_within_5 = crit_on_hit_within_5 or bool(
             entry.get("crit_on_hit_within_5")
         )
@@ -104,33 +283,163 @@ def condition_flags(
         "incapacitated": incapacitated,
         "speed_zero": speed_zero,
         "speed_halved": speed_halved,
+        "speed_doubled": speed_doubled,
         "auto_fail_saves": auto_fail_saves,
         "crit_on_hit_within_5": crit_on_hit_within_5,
+        "difficult_terrain_immune": difficult_terrain_immune,
+        "speed_reduction_immune": speed_reduction_immune,
+        "cannot_take_reactions": cannot_take_reactions,
     }
 
 
 def effective_speed(
-    registry: dict[str, dict[str, Any]], conditions: dict[str, Any], base_speed: int,
+    registry: Mapping[str, dict[str, Any]], conditions: Mapping[str, Any],
+    base_speed: int, *, zone_halved: bool = False,
 ) -> int:
     """回合开始的速度上限。
 
     ``speed_zero`` 压倒一切；否则先叠加全部 ``speed_modifier``（加法修正），
-    再应用一次 ``speed_halved``（乘数效应）。两者顺序固定：先减再折半，而不是
-    各自独立作用，否则"被减速 10 尺又减半"会算出两个不同的答案。多个减半来源
-    仍只折半一次——D&D 的乘数规则不与自身相乘。
+    再应用乘数：``speed_doubled`` 翻倍、``speed_halved``（条件的或区域内
+    ``speed_halved`` 的）折半。乘数遵循 D&D 的乘数规则：每种乘数只作用一次，
+    彼此抵消而不是相乘——既翻倍又减半回到加值后的原值，多个减半来源仍只折半
+    一次。顺序固定：先加值再乘，否则"被减速 10 尺又减半"会算出两个不同答案。
+
+    ``speed_reduction_immune``（Freedom of Movement）让持有者的速度不被削减：
+    负的 ``speed_modifier`` 与 ``speed_halved``（含区域内）都不生效，正加值与
+    ``speed_doubled`` 照算；``speed_zero`` 仍在最前面——擒抱/麻痹的"速度为 0"
+    不是削减，Freedom of Movement 也不解除擒抱，只允许花移动自动挣脱。
     """
 
     flags = condition_flags(registry, conditions)
     if flags["speed_zero"]:
         return 0
+    immune = flags["speed_reduction_immune"]
     total = 0
     for condition_id, entry in registry.items():
         if condition_id in conditions:
-            total += int(entry.get("speed_modifier", 0) or 0)
+            modifier = int(entry.get("speed_modifier", 0) or 0)
+            if immune and modifier < 0:
+                continue
+            total += modifier
     speed = max(0, int(base_speed) + total)
-    if flags["speed_halved"]:
-        speed //= 2
+    halved = (flags["speed_halved"] or zone_halved) and not immune
+    if flags["speed_doubled"] and halved:
+        return speed
+    if flags["speed_doubled"]:
+        return speed * 2
+    if halved:
+        return speed // 2
     return speed
+
+
+def condition_speed_grants(
+    registry: Mapping[str, dict[str, Any]], conditions: Mapping[str, Any],
+    *, speed: int,
+) -> dict[str, int]:
+    """Speed types carried conditions grant, with ``equal_to: "speed"`` resolved.
+
+    Each mode answers with its highest grant: speed types do not stack, and a
+    grant saying "a Fly Speed of 60 feet" next to a slower one must not be
+    lowered.  ``speed`` is the holder's effective walking speed at the moment
+    of asking -- "a Swim Speed equal to its Speed" reads that number.  What the
+    holder has on its own is not answered here; this reports only what the
+    conditions add.
+    """
+
+    granted: dict[str, int] = {}
+    for condition_id, entry in registry.items():
+        if condition_id not in conditions:
+            continue
+        for row in entry.get("speed_grants") or []:
+            if not isinstance(row, Mapping):
+                continue
+            mode = str(row.get("mode") or "")
+            feet = int(row["feet"]) if "feet" in row else int(speed)
+            granted[mode] = max(granted.get(mode, 0), feet)
+    return granted
+
+
+def _positive_feet(raw: Any) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 0
+    return max(0, raw)
+
+
+def economy_base_speed(
+    registry: Mapping[str, dict[str, Any]], conditions: Mapping[str, Any],
+    actor: Mapping[str, Any],
+) -> int:
+    """The base speed a turn's movement budget starts from: ``max(walk, fly)``.
+
+    The stat block rule (``statblock.movement_budget``) treats flight as
+    another kind of walking: a creature with a Fly Speed spends the faster of
+    the two.  A player and a companion answer the same way now that the view
+    carries ``fly_speed`` (long effects and condition grants merged), and an
+    enemy with a carried grant answers from the same snapshot field.  Climb and
+    swim stay out of the budget for the reason ``movement_budget`` gives.
+
+    Modifiers and multipliers are applied once to this number by the caller,
+    so ``speed_halved`` halves the funded speed rather than only the walking
+    half.  ``equal_to: "speed"`` resolves against the walking speed, not the
+    budget: a spell saying "Swim Speed equal to its Speed" means the walking
+    number.
+    """
+
+    walk = _positive_feet(actor.get("speed"))
+    raw_speeds = actor.get("speeds")
+    speeds: Mapping[str, Any] = raw_speeds if isinstance(raw_speeds, Mapping) else {}
+    fly = max(_positive_feet(actor.get("fly_speed")), _positive_feet(speeds.get("fly")))
+    grants = condition_speed_grants(registry, conditions, speed=walk)
+    return max(walk, fly, grants.get("fly", 0))
+
+
+def economy_speed_fields(
+    registry: Mapping[str, dict[str, Any]], conditions: Mapping[str, Any],
+    *, speed: int, actor: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The turn snapshot's speed-type fields, read the same way for every kind.
+
+    ``swim_speed`` stays an economy key because that is where terrain already
+    looks for a player's legs; ``fly_speed`` joins it so ``terrain`` can price
+    a player's flight the way it prices a monster's.  A snapshot written before
+    ``fly_speed`` existed answers 0 ("still walking"), which old saves rely on.
+
+    The baseline of each type comes from the actor view: players carry
+    ``swim_speed`` / ``fly_speed`` for the legs they always have, enemies carry
+    their stat block's ``speeds`` map.  ``speed`` is the holder's effective
+    walking speed: ``equal_to: "speed"`` resolves against it.  A carried
+    condition's grant wins when higher, because "Fly Speed 60" must not be
+    lowered by slower wings printed earlier.  ``difficult_terrain_immune``
+    rides the same snapshot: it is a fact about this turn's mover, and terrain
+    reads the mover's economy anyway.
+    """
+
+    raw_speeds = actor.get("speeds")
+    speeds: Mapping[str, Any] = raw_speeds if isinstance(raw_speeds, Mapping) else {}
+    base_swim = max(_positive_feet(actor.get("swim_speed")), _positive_feet(speeds.get("swim")))
+    base_fly = max(_positive_feet(actor.get("fly_speed")), _positive_feet(speeds.get("fly")))
+    grants = condition_speed_grants(registry, conditions, speed=speed)
+    flags = condition_flags(registry, conditions)
+    return {
+        "swim_speed": max(base_swim, grants.get("swim", 0)),
+        "fly_speed": max(base_fly, grants.get("fly", 0)),
+        "difficult_terrain_immune": bool(flags["difficult_terrain_immune"]),
+    }
+
+
+def condition_granted_speed(
+    registry: Mapping[str, dict[str, Any]], conditions: Mapping[str, Any],
+    base_speed: int, mode: str,
+) -> int:
+    """One speed type carried conditions grant, for the actor view.
+
+    ``equal_to: "speed"`` resolves against this holder's effective speed; a
+    fixed grant (Fly's 60 feet) is copied as printed.  The caller combines it
+    with the baseline it already has -- this answers only what conditions add.
+    """
+
+    speed = effective_speed(registry, conditions, max(0, int(base_speed)))
+    return condition_speed_grants(registry, conditions, speed=speed).get(str(mode), 0)
 
 
 def condition_check_bonus_rolls(
@@ -238,6 +547,21 @@ def mode_from_sources(sources: list[dict]) -> str:
     return next(iter(modes)) if len(modes) == 1 else ""
 
 
+def d20_check_roll(sources: list[dict], rng: Any) -> tuple[list[int], int, str]:
+    """Roll one d20 check under the aggregated mode and return its dice."""
+
+    mode = mode_from_sources(sources)
+    first = int(rng.randint(1, 20))
+    rolls = [first] if not mode else [first, int(rng.randint(1, 20))]
+    if mode == "advantage":
+        natural = max(rolls)
+    elif mode == "disadvantage":
+        natural = min(rolls)
+    else:
+        natural = first
+    return rolls, natural, mode
+
+
 #: The only spell whose instance carries a ``mark_target_id`` today.  Foe Slayer,
 #: Precise Hunter and the extra damage all read this one instance, so the ref
 #: lives here instead of being spelled out at each reader.
@@ -265,17 +589,40 @@ def marked_target_id(actor: dict) -> str:
     return str(owned_mark(actor).get("mark_target_id") or "")
 
 
-def sense_declarations(engine: Any, observer: dict) -> list[dict[str, Any]]:
+def species_senses(engine: Any, character: Any) -> list[dict[str, Any]]:
+    """The senses this character's species grants, as declaration rows.
+
+    The number lives on the species entity, not on the sheet: the sheet records
+    *which* species (`sources.species_ref`) and keeps its trait refs as bare
+    references, so reading the range from the entity is what makes a corrected
+    entry reach every character grown from it.  S2 adds active ``sense_override``
+    rows (Drow Darkvision 120): the effective row per sense code is the highest
+    range, and ``source`` names the declaration that won.
+    """
+
+    return SpeciesTraitResolver(engine.bundle).effective_sense_rows(character)
+
+
+def sense_declarations(
+    engine: Any, observer: dict, *, declared: Iterable[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
     """Every sense this creature owns, with the range it owns it at.
 
     This half is distance-independent on purpose: Blindsight 30 is a property
     of the creature and is shown as such, while *applying* it to a specific
     attack needs the distance between the two.  Splitting the two is what lets
     the same declaration answer both without a second copy of "30".
+
+    Three sources, one row shape: species (passed in by the caller that holds
+    the character sheet), a monster's stat block, and feature parameters.
+    A view that already carries rows is its own answer — recomputing there
+    would drop whatever species granted, because no feature declares it.
     """
 
-    rows: list[dict[str, Any]] = []
     statblock = observer.get("senses")
+    if isinstance(statblock, (list, tuple)):
+        return [dict(row) for row in statblock if isinstance(row, Mapping)]
+    rows: list[dict[str, Any]] = [dict(row) for row in declared]
     if isinstance(statblock, dict):
         # 怪物的感官来自 stat block，不来自特性声明；两者同一条链、同一条
         # 距离边界，谁先谁后都只影响来源标注，不影响结论。
@@ -381,10 +728,89 @@ def mark_find_sources(
     return [{"code": "hunter_s_mark", "mode": "advantage"}]
 
 
+CLOSE_COMBAT_FEET = 5
+
+
+def spell_attack_is_ranged(effect: Mapping[str, Any]) -> bool:
+    """Whether this spell attack uses a ranged attack roll rather than a melee one.
+
+    The catalog has no explicit attack kind, so the base range decides: a
+    5-foot touch attack (Shocking Grasp, Inflict Wounds) stays melee, while
+    every longer or self-ranged hurled spell (Produce Flame) is ranged.
+    """
+
+    kind = str(effect.get("range_kind") or "")
+    if kind == "touch":
+        return False
+    if kind == "feet":
+        return True
+    return int(effect.get("range") or 0) > CLOSE_COMBAT_FEET
+
+
+def ranged_in_close_combat(
+    engine: Any, instance: Any, combat: dict[str, Any],
+    actor: Mapping[str, Any], *, space: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether an able enemy that can see the attacker stands within 5 feet.
+
+    A positional fact like flanking: a missing position is not zero feet, so a
+    candidate without a recorded position is skipped rather than treated as
+    adjacent.  "Enemy" is answered by side, so the target itself counts when it
+    stands next to the attacker -- and so does any other hostile creature.
+    ``space`` is where the attack originates (Gaze of Two Minds); conditions
+    such as Invisible stay on the caster (``actor``).
+    """
+
+    if combat.get("status") != "active":
+        return False
+    space_actor = space or actor
+    space_id = str(space_actor.get("actor_id") or "")
+    if not space_id:
+        return False
+    actor_conditions = actor.get("conditions") or {}
+    for row in engine._hostile_targets(instance, combat, space_id):
+        enemy_id = str(row.get("actor_id") or "")
+        if not enemy_id or enemy_id == space_id:
+            continue
+        if bool(row.get("is_dead")) or int(row.get("hp", 0) or 0) <= 0:
+            continue
+        if not _positions_known(combat, space_id, enemy_id):
+            continue
+        try:
+            distance = engine._distance(combat, space_id, enemy_id)
+        except CombatIntentError:
+            continue
+        if distance > CLOSE_COMBAT_FEET:
+            continue
+        enemy = engine._actor_view(instance, combat, enemy_id)
+        conditions = engine._effective_conditions(instance, combat, enemy)
+        if "blinded" in conditions:
+            continue
+        if condition_flags(engine.catalog.conditions, conditions)["incapacitated"]:
+            continue
+        if engine.effective_obscurement(instance, combat, enemy_id, space_id)["blocks_sight"]:
+            continue
+        if "invisible" in actor_conditions:
+            negations: set[str] = set()
+            for declaration in (
+                (engine.catalog.conditions.get("invisible") or {}).get("attack_modes") or []
+            ):
+                negations.update(
+                    str(code) for code in declaration.get("negated_by") or []
+                )
+            if not negations & vision_codes(engine, enemy, distance=distance):
+                continue
+        return True
+    return False
+
+
 def attack_mode(engine: Any, instance: Any, actor: dict, target: dict,
                 range_disadvantage: bool, *, use_grant: bool = True,
                 extra_sources: tuple[dict, ...] = (),
-                combat: dict[str, Any] | None = None) -> dict:
+                combat: dict[str, Any] | None = None,
+                ranged: bool = False,
+                space: dict[str, Any] | None = None,
+                observer: dict[str, Any] | None = None) -> dict:
     """Both sides of the roll, with suppressed conditions already removed.
 
     ``combat`` is optional so the pure pre-roll callers can keep passing just
@@ -392,6 +818,15 @@ def attack_mode(engine: Any, instance: Any, actor: dict, target: dict,
     Frightened inert must change the attack mode, and a condition the engine
     suppresses in one place and not in another is worse than not suppressing it
     at all.
+
+    ``ranged`` says this roll is a ranged attack (ranged weapon or ranged
+    spell attack).  Only then does an enemy within 5 feet that can see the
+    attacker and is not Incapacitated add Disadvantage; melee attacks and
+    touch spells keep the default and pay nothing.
+
+    ``space`` is where the attack geometrically originates and ``observer`` is
+    who perceives it (Gaze of Two Minds).  Conditions stay on ``actor``; only
+    distance, senses and obscurement move to the chosen space/observer.
     """
 
     if combat is not None:
@@ -399,15 +834,23 @@ def attack_mode(engine: Any, instance: Any, actor: dict, target: dict,
         target = engine._effective_target(instance, combat, target)
     if combat is None:
         combat = ruleset_runtime.read_state(instance).get("combat") or {}
+    geometry = space or actor
+    senses_holder = observer or geometry
+    geometry_id = str(geometry.get("actor_id") or "")
+    observer_id = str(senses_holder.get("actor_id") or geometry_id)
+    target_id_ = str(target.get("actor_id") or "")
     # 感官依赖两只生物之间的距离，所以在这里按本次攻击求值；写进任一方身上
     # 都会变成"隔着 60 尺也看得见"。
     distance: int | None = None
+    sight_distance: int | None = None
     if combat.get("positions") is not None:
-        distance = engine._distance(
-            combat, str(actor.get("actor_id") or ""), str(target.get("actor_id") or ""),
+        distance = engine._distance(combat, geometry_id, target_id_)
+        sight_distance = (
+            distance if observer_id == geometry_id
+            else engine._distance(combat, observer_id, target_id_)
         )
     actor_senses = frozenset(
-        row["code"] for row in observer_senses(engine, actor, distance=distance)
+        row["code"] for row in observer_senses(engine, senses_holder, distance=sight_distance)
     )
     target_senses = frozenset(
         row["code"] for row in observer_senses(engine, target, distance=distance)
@@ -416,16 +859,16 @@ def attack_mode(engine: Any, instance: Any, actor: dict, target: dict,
         engine.catalog.conditions, actor, target, range_disadvantage,
         actor_senses=actor_senses, target_senses=target_senses, distance=distance,
     )
+    if ranged and ranged_in_close_combat(engine, instance, combat, actor, space=geometry):
+        sources.append({"code": "ranged_in_close_combat", "mode": "disadvantage"})
     # 遮蔽只在"看不见"这一层影响攻击：轻度遮蔽只改感知检定，不改攻击。
     # 两个方向都要算——看不见目标给劣势，自己不被看见给优势，而"看不看得见"
     # 是成对事实（还要过感官），所以读 effective_obscurement 而不是原始等级。
     if combat.get("status") == "active":
-        actor_id_ = str(actor.get("actor_id") or "")
-        target_id_ = str(target.get("actor_id") or "")
-        if actor_id_ and target_id_:
-            if engine.effective_obscurement(instance, combat, actor_id_, target_id_)["blocks_sight"]:
+        if observer_id and target_id_:
+            if engine.effective_obscurement(instance, combat, observer_id, target_id_)["blocks_sight"]:
                 sources.append({"code": "obscured_target", "mode": "disadvantage"})
-            if engine.effective_obscurement(instance, combat, target_id_, actor_id_)["blocks_sight"]:
+            if engine.effective_obscurement(instance, combat, target_id_, geometry_id)["blocks_sight"]:
                 sources.append({"code": "unseen_attacker", "mode": "advantage"})
     # 意图声明的来源（如 Lucky）只在本次掷骰生效，不写进持续条件注册表：
     # 追加到来源列表后由同一个归一函数处理优劣势抵消。
@@ -455,10 +898,17 @@ def attack_mode(engine: Any, instance: Any, actor: dict, target: dict,
 
 
 def policy(engine: Any, instance: Any, uid: str) -> dict:
-    combat = ruleset_runtime.read_state(instance).get("combat", {})
+    state = ruleset_runtime.read_state(instance)
+    combat = state.get("combat", {})
+    # 预览循环是"每种武器 × 每个目标"一条，逐个读选项会把整份状态拷贝同样多次。
+    options = option_values_from_state(state)
     scope = context_id(engine, instance)
-    result = {"kind": "d20_keep_high_low", "scope": "combat_attack", "context_id": scope,
-              "blocked_reason": "", "previews": []}
+    # 显式注解：让 ``previews`` 保持 list 语义。不注解时 mypy 会从
+    # ``[]`` 与其它 str 值联合推断出 ``Sequence[str]``，append 就报错。
+    result: dict[str, Any] = {
+        "kind": "d20_keep_high_low", "scope": "combat_attack", "context_id": scope,
+        "blocked_reason": "", "previews": [],
+    }
     if combat.get("status") != "active":
         result["blocked_reason"] = "combat_required"
         return result
@@ -475,6 +925,10 @@ def policy(engine: Any, instance: Any, uid: str) -> dict:
             for spell in available.get("spells", []):
                 if spell.get("mode") != "spell_attack":
                     continue
+                effect = engine.catalog.spell_effects.get(
+                    str(spell.get("spell_ref") or "").removeprefix("spell:"),
+                ) or {"range": spell.get("range")}
+                spell_ranged = spell_attack_is_ranged(effect)
                 for target in available.get("targets", []):
                     intent = {"intent_id": "check-mode-spell-preview", "submitted_by": instance.gm_uid,
                               "type": "cast_spell", "actor_id": actor_id, "target_ids": [target["actor_id"]],
@@ -483,7 +937,7 @@ def policy(engine: Any, instance: Any, uid: str) -> dict:
                     if engine.validate_intent(instance, intent).get("ok"):
                         result["previews"].append({"spell_ref": spell["spell_ref"], "target_id": target["actor_id"],
                             "label": f"{spell['name']} → {target.get('name') or target['actor_id']}",
-                            **attack_mode(engine, instance, actor, engine._actor_view(instance, combat, target["actor_id"]), False, combat=combat)})
+                            **attack_mode(engine, instance, actor, engine._actor_view(instance, combat, target["actor_id"]), False, combat=combat, ranged=spell_ranged)})
         if available["type"] != "attack":
             continue
         for weapon in available.get("weapons", []):
@@ -495,8 +949,18 @@ def policy(engine: Any, instance: Any, uid: str) -> dict:
                     continue
                 profile = engine._declared_attack(actor, intent)
                 distance = engine._distance(combat, actor_id, target["actor_id"])
+                target_view = engine._actor_view(instance, combat, target["actor_id"])
+                melee = not weapon_attack_is_ranged(profile, distance)
+                # 预览与结算必须问同一个函数：夹击在这里算出来，结算走
+                # ``_attack_check_mode``，两处都调 ``flanking_source``。
+                flanking = flanking_source(
+                    engine, instance, combat, actor, target_view,
+                    melee=melee, options=options,
+                )
                 result["previews"].append({"weapon_ref": weapon["weapon_ref"], "target_id": target["actor_id"],
                     "label": f"{weapon.get('name') or weapon['weapon_ref']} → {target.get('name') or target['actor_id']}",
-                    **attack_mode(engine, instance, actor, engine._actor_view(instance, combat, target["actor_id"]),
-                                  engine.attack_range_disadvantage(profile, distance), combat=combat)})
+                    **attack_mode(engine, instance, actor, target_view,
+                                  engine.attack_range_disadvantage(profile, distance),
+                                  extra_sources=tuple(flanking), combat=combat,
+                                  ranged=not melee)})
     return result

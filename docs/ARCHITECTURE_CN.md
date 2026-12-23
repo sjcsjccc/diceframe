@@ -92,6 +92,7 @@ service 之间互相 import 形成环
 | D&D Campaign / Session 0 | `src/rulesets/dnd2024/campaign/` | EventBatch / reducer | D&D Ruleset State |
 | D&D 角色 | `src/rulesets/dnd2024/character/` | ruleset character lifecycle | `ruleset_character` |
 | D&D 休息 | `src/webui/services/ruleset_rest.py` | D&D resting domain | D&D Runtime |
+| 旅程（赶路 / 路上事件） | `src/webui/services/ruleset_travel.py` | `src/rulesets/dnd2024/exploration/`（`travel` / `travel_options` / `event_tables`） | D&D Ruleset State（`state["journey"]`）+ WorldState 时钟 |
 | 恢复 / 休整、治疗、剧情奖励、幕间 Luck | `src/webui/services/resource_recovery.py` | `src/engine/modules/resource_recovery.py`、`src/rulesets/resource_recovery.py`、`src/webui/services/recovery_projection.py` | 角色资源、WorldState 时钟与一次性恢复 ledger |
 | D&D 升级 | `src/webui/services/ruleset_advancement.py` | progression / character reconciliation | D&D Runtime |
 | Ruleset capability | `src/rulesets/contracts.py` | `registry.py` | Runtime capability contract |
@@ -108,13 +109,16 @@ service 之间互相 import 形成环
 | Adventure Bundle | `src/adventures/` | ruleset adventure binding | Adventure package |
 | 插件 | `src/plugin_host/host.py` | descriptors / capabilities | PluginHost |
 | Bot | `src/bots/bridge_core/` | DiceFrame HTTP API | Server API |
-| Web 登录 / Access | `src/webui/access_control.py` | middleware / session | Web Access |
+| Web 登录 / Access / 首次设密 | `src/webui/access_control.py` / `src/webui/first_run_setup.py` | middleware / session / loopback setup | Web Access |
 | 手机扫码登录 | `src/webui/pairing.py` | routes / device token | Access Control |
-| WebUI 启动 | `web_server.py` | composition / application / bootstrap | Composition Root |
+| WebUI 启动 / 地址横幅 / 浏览器拉起 | `web_server.py` / `src/webui/startup_presentation.py` | composition / application / bootstrap | Composition Root |
+| 前端 UI Bundle 热更新 | `src/webui/ui_bundles.py` | `static-v3/` / `data/ui-bundles/` | UI Bundle service |
 | 配置热重载 | `src/webui/config_controller.py` | RuntimeConfig / composition | ConfigStore |
-| 前端开房 | `frontend-v2/src/features/create/CreateView.vue` | API / server validation | Server |
-| 前端游玩主页面 | `frontend-v2/src/features/play/PlayView.vue` | play components / ruleset UI | Projection only |
-| D&D 战斗前端 | `frontend-v2/src/features/rulesets/dnd2024/combat/` | gameplay projection | Server projection |
+| 阶段一结构化状态提案校验 | `src/engine/state_mutation_legality.py` | `RoundProcessor` / `NPC_ADMISSION` / `PlotTracker` | Server + WorldState |
+| D&D 2024 优势/被动检定与惊喜先攻 | `src/rulesets/dnd2024/checks.py` / `surprise.py` | `runtime.py` / `combat/` | D&D Runtime |
+| 前端开房（V3 默认） | `frontend-v3/src/pages/create/CreatePage.vue` | API / server validation | Server |
+| 前端游玩主页面（V3 默认） | `frontend-v3/src/pages/play/PlayPage.vue` | play / dossier / workbench / tactical-scene | Projection only |
+| D&D 建卡与战斗前端（V3 默认） | `frontend-v3/src/features/rulesets/` | gameplay projection / builder API | Server projection |
 | 图片生成 | `src/imagegen/` | generated image service / assets | Image service |
 | TTS / ASR | `src/tts/` / `src/asr/` | webui services | Media service |
 | 更新器 | updater service | launcher / docker launcher | Deployment boundary |
@@ -631,33 +635,28 @@ src/webui/
 
 ## 3.3 前端结构
 
-当前前端位于 `frontend-v2/`，采用 Vue/TypeScript 的 feature-oriented 结构：
+当前默认前端位于 `frontend-v3/`（构建输出至 `static-v3/`，由根路径 `/` 托管，并支持经 `src/webui/ui_bundles.py` 与 [ADR-0018](adr/0018-frontend-bundle-hot-update.md) 签名的前端热更新包）。旧版 `frontend-v2/`（输出 `static-v2/`）已作为冻结兼容快照保留在 `/legacy/`，不再承接新功能开发。
+
+`frontend-v3/` 采用 Vue 3 + TypeScript + Tailwind CSS + `reka-ui` 原语架构，并维护独立五语目录（禁止耦合 `@v2-i18n`）：
 
 ```text
-frontend-v2/src/
-├─ api/                 后端 API client
-├─ components/          通用 UI
-├─ composables/         可复用状态/行为
-├─ features/
-│  ├─ admin/
-│  ├─ auth/
-│  ├─ create/
-│  ├─ legal/
-│  ├─ lorebook/
-│  ├─ overview/
-│  ├─ peer/
-│  ├─ play/
-│  ├─ player/
-│  ├─ plugins/
-│  ├─ rulesets/
-│  └─ worlds/
-├─ i18n/
-├─ navigation/
-├─ peer/
-├─ router/
+frontend-v3/src/
+├─ api/                 后端 API client 与共享类型（含可空 P2P 拦截点）
+├─ components/          基于 reka-ui 的通用 UI 原语（DfModal/DfSwitch/DfPopover/DfTabs 等）
+├─ composables/         带完整清理生命周期的副作用与跨页复用逻辑
+├─ features/            跨页领域模块（create / rulesets / tactical-scene / creator / df-agent 等）
+├─ i18n/locales/        独立五语 JSON 目录（zh-CN / en / ja / de / ru）
+├─ layout/              全局 AppShell（左侧三分组导航 + 顶栏工具）
+├─ pages/               路由级页面（overview / create / play / join / characters / lorebook / library / modules / rules / creator / memory / logs / plugins / settings / town / peer）
+├─ peer/                实验性 WebRTC 玩家直连协议与房主桥接
+├─ stores/              Pinia 应用状态
+├─ styles/              设计 token 与基础样式
+├─ router/              路由守卫与未保存表单防护
 ├─ App.vue
 └─ main.ts
 ```
+
+详见 [frontend-v3/README.md](../frontend-v3/README.md) 与 [FRONTEND_V3_COLLABORATION_SPEC.md](FRONTEND_V3_COLLABORATION_SPEC.md)。
 
 前端的规则：
 
@@ -666,6 +665,8 @@ frontend-v2/src/
 - 对专业规则能力使用后端 `ruleset capabilities / available_intents`；
 - 不把按钮是否显示当成权限检查；
 - UI capability gating 只是体验层，服务端仍需重新校验。
+
+> **冻结兼容层注记（`frontend-v2/` `/legacy/`）**：下文保留的 `frontend-v2/` 路径说明（如 `useRulesetGameplay.ts`、`useGame.ts`、`FriendJoinPanel.vue`、`styles/index.css`）描述 `/legacy/` 冻结快照的既有内部结构；新功能与前端缺陷修复一律在 `frontend-v3/` 实现并通过 `cd frontend-v3 && npm run check` 门禁。
 
 规则 gameplay 投影由 `features/play/useRulesetGameplay.ts` 管理，复用 available-actions 同时同步声明式 panels 与动作目录。取数只要求后端声明 `authoritative_intents`，不依赖 `deterministic_combat` 或顺序/组合动作能力；战斗工具仍单独按战斗能力展示。game、viewer、GM 视角或 runtime 切换会立即清空投影并使旧请求失效；回合、规则状态信号与可见页面轮询负责刷新。
 
@@ -3502,7 +3503,7 @@ Combat 侧只消费已经投影出来的 capability ID、动作/资源成本、�
 src/rulesets/dnd2024/features/equipment.py
 ```
 
-读取 canonical `equipment.item_refs` 与 combat catalog 的武器档案，例如：
+读取 canonical `equipment.items`（逐实例投影，按 base ref 去重；`equipment.item_refs` 仅保留为旧读者的兼容视图）与 combat catalog 的武器档案，例如：
 
 ```text
 weapon category
@@ -3622,10 +3623,13 @@ validate → resolve → events → reducer
 
 而不是“AI 说怪物打了 8 点，所以扣 8”。
 
-近战命中后追加的法术由 `combat/triggered_spells.py` 负责。`divine_smite`
-使用既有 `pending_decisions` 的 `melee_hit_spell` 决策：攻击检定与基础伤害骰只掷一次，
-目标、重击与基础伤害均来自服务端；追加施法或放弃后，在同一 EventBatch 内提交伤害、
-附赠动作及法术位/职业次数，并按本次攻击的总伤害只做一次专注检定。真人决策不会由自动回合代替。
+命中后触发的统一窗口由 `combat/hit_triggers.py` 负责（`hit_trigger` 决策，候选在
+`combat/hit_trigger_candidates.py` 由特性声明与 `Window.ON_HIT` 法术共同提供）：窗内可依次
+选多个触发（声明式特性触发或 `divine_smite` 这类真正是法术的触发），每次选择后重算剩余
+候选与有效成本，直到 `done` 才原子提交。攻击检定与基础伤害骰只掷一次，目标、重击与基础
+伤害均来自服务端；提交时在同一 EventBatch 内落地伤害、附赠动作及法术位/职业次数，并按本次
+攻击的总伤害只做一次专注检定。`combat/triggered_spells.py` 保留法术触发的成本/结算片段。
+真人决策不会由自动回合代替。
 `paladins_smite` 的二级授予、固定一次免费使用及长休恢复由 feature/rest catalogs 声明；
 资料册或 LLM 不授予此能力。已准备法术的战斗投影会报告不可用原因，不再因暂时无合法施法动作而消失。
 怪物与 NPC 档案可选 `creature_type` 使用 canonical 类型；遭遇实例保留该字段，至圣斩对
@@ -3677,7 +3681,7 @@ validate → resolve → events → reducer
 `brutal_strike`、`stunning_strike`、`quivering_palm` 和 `hurl_through_hell`。
 注册表校验 ID 和入口，但不改变各选项的规则时机；例如神圣武器影响本次掷骰，
 震慑打击在命中后扣 Focus。旧布尔字段只作为兼容输入，不得与 ID 数组混用。
-命中法术决策继续从暂存伤害的 `attack_hit_triggers` 读取声明；该字段不进入
+命中触发窗口的提交与命中结算继续从暂存伤害的 `attack_hit_triggers` 读取声明；该字段不进入
 最终伤害事件或非 GM 的决策投影。
 
 ---
@@ -6572,7 +6576,7 @@ Agent 每次模型输出使用独立 `assistant_agent_max_tokens`（默认 8192�
 
 `assistant_authoring.py`、`assistant_gameplay_tools.py`、`assistant_world_tools.py`、`assistant_settings_tools.py` 和独立内容库/插件适配器接入所属服务。资料册可见性按实际 audience policy 处理：visibility-only 写入只提交实际行的 `visible_to` patch；普通 `write_lorebook_entries` 的 prepared payload 含待写正文并执行正常内容写入，拆分不能绕过审批。`set_lorebooks_visibility(book_ids, audience, ...)` 先从 live catalog 解析显式 1..128 个 canonical book IDs，每册最多 1000 条目；scope 绑定 owner 解析的每册 book target，`game_key` 只验证 live 角色，不构成 book 授权。低风险 GM 收窄可由覆盖目标的 task 执行，扩展到 public 或新增角色 audience 时由一个封存多册计划统一审批。计划签名绑定不可变 payload、assessment、版本和 contract digest，4 MiB 上限只作用于 `prepared.payload`；逐册报告 success/failure/unconfirmed/not-executed 并提供 `unconfirmed_count`，使用隐藏 `visibility_plan_book` 记录幂等协调 parent receipt，真正可撤销的子记录仍是 `kind=write_entries` 加 `visibility_only` marker。册间可取消但没有跨册事务。`POST /api/assistant/agent/resume` 是 owner 对原封存剩余目标的显式确认，复核 plan/contract/TTL 和每个未完成目标；原 automatic 执行还逐册重新检查 live task grant，不依赖已撤销 grant，并跳过已提交回执；重复确认返回存储响应且不重试部分写入，未知突变仍为 `recovery_required`。prepared visibility payload 不含授权正文，private-marker 只做 validation warning；恢复仅对 visibility-only 记录忽略派生 revision/time 字段。前端无目标 ID 时仍要求明确选择“全部”。世界事实走 World Runtime operations；休整、恢复、剧情、冒险及规则行动保留各自版本、身份与服务器骰权威。后续功能注册动作后可被发现，未注册功能仍需适配；完整契约见 [ADR-0011](adr/0011-application-actions-and-agent-delegation.md)。
 
-规则集自有的工具（D&D 2024 的 `set_cover` 掩护裁定与 `set_condition` 状态裁定）由 `assistant_ruleset_tools.py` 接入，同属一个 `ruleset-<runtime>` domain。它们的可见性取决于会话当前所看的对局：`_visible_ruleset_domains()` 要求 owner 是该对局的 GM 或玩家，并解析出该对局的 runtime，否则只剩全局能力；没有 game_key、未知对局或解析失败一律返回空集，而不是全部可见。初始目录、`search_capabilities`、`describe_capability`、HTTP capabilities 以及初始 payload 的域列表都按同一作用域过滤（过滤早于统计与分页），调用层再校一次，不可见与不存在返回同一个错误。规则域与其它域一样必须显式授予，“空列表 = 不限域”的既有含义不变。规则层适配器只把参数翻成结构化意图，经 `submit_ruleset_intent` 走与桌面相同的权威路径，GM 身份与机制仍由规则集校验。运行时登记、以及每个 runtime 提供哪些工具，目前在 composition root 显式列出（`_agent_ruleset_runtime_ids()` / `_ruleset_tool_builders()`），动作名全局唯一。见 [ADR-0011](adr/0011-application-actions-and-agent-delegation.md)。
+规则集自有的工具（D&D 2024 的 `set_cover` 掩护裁定、`set_condition` 状态裁定与 `set_door` 开关门裁定）由 `assistant_ruleset_tools.py` 接入，同属一个 `ruleset-<runtime>` domain。它们的可见性取决于会话当前所看的对局：`_visible_ruleset_domains()` 要求 owner 是该对局的 GM 或玩家，并解析出该对局的 runtime，否则只剩全局能力；没有 game_key、未知对局或解析失败一律返回空集，而不是全部可见。初始目录、`search_capabilities`、`describe_capability`、HTTP capabilities 以及初始 payload 的域列表都按同一作用域过滤（过滤早于统计与分页），调用层再校一次，不可见与不存在返回同一个错误。规则域与其它域一样必须显式授予，“空列表 = 不限域”的既有含义不变。规则层适配器只把参数翻成结构化意图，经 `submit_ruleset_intent` 走与桌面相同的权威路径，GM 身份与机制仍由规则集校验。运行时登记、以及每个 runtime 提供哪些工具，目前在 composition root 显式列出（`_agent_ruleset_runtime_ids()` / `_ruleset_tool_builders()`），动作名全局唯一。见 [ADR-0011](adr/0011-application-actions-and-agent-delegation.md)。
 
 创作工坊 Agent 用 `creator_project_inspect` 获取无正文的分页文件目录；旧 `creator_project_read` 是首屏目录别名，不再提供全量源文件。`creator_project_read_file` 按 owner、工程、revision、路径及 Unicode 字符偏移读取精确片段；分页绑定 revision，变更后重新定位，不从缓存读取旧正文。历史压缩保留完整片段或明确省略正文的可重取引用；连续三次重复读取无新目录页、文件片段或版本时暂停。Agent 不应把截断内容当成完整替换文件，本轮仅部分读取的现有文件不能据此提交整文件替换。人工编辑 API、写入审批、`expected_revision` 与回执契约不变。
 

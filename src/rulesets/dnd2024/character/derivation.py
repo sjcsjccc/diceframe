@@ -16,12 +16,20 @@ from src.rulesets.dnd2024.features.feat_provenance import (
     feat_provenance,
     owned_feat_refs,
 )
+from src.rulesets.dnd2024.items.composition import entry_item_refs, resolve_item
 
 from .attunement import AttunementError as _AttunementError
 from .attunement import attunement_capacity as _attunement_capacity
 from .attunement import canonical_item_ref as _canonical_item_ref
 from .attunement import requires_attunement as _requires_attunement
-from .primitives import ABILITY_IDS, ability_modifier, proficiency_bonus, ref_id as _ref_id
+from .primitives import (
+    ABILITY_IDS,
+    ability_modifier,
+    derived_save,
+    proficiency_bonus,
+    ref_id as _ref_id,
+)
+from .species_rules import SpeciesTraitResolver
 
 
 def _item_key(ref: Any) -> str:
@@ -145,7 +153,7 @@ def feat_initiative_bonus(
 
 def derive_armor_class(
     abilities: Mapping[str, int],
-    equipped_item_refs: Iterable[str],
+    equipped_item_refs: Iterable[Any],
     bundle: Any,
     *,
     armor_category_refs: Collection[str],
@@ -162,7 +170,14 @@ def derive_armor_class(
     item definitions -- never from an LLM, the frontend, the generic layer, or a
     localized display name.
 
-    The result is independent of the order ``equipped_item_refs`` arrives in.
+    ``equipped_item_refs`` items are either plain item refs or equipped instance
+    entries (``{item_ref, base_item_ref}``): a generic enchantment layer
+    (``armor_plus_1``) is resolved onto its base item through
+    :func:`~src.rulesets.dnd2024.items.composition.resolve_item`, and a layer
+    with no usable base is skipped with a warning rather than read as armor
+    with no base AC.
+
+    The result is independent of the order the refs arrive in.
     Abnormal live state is contained rather than amplified: several armors
     resolve to the single best one instead of stacking their bases, only one
     shield bonus is ever applied, and an item the bundle does not define is
@@ -189,10 +204,14 @@ def derive_armor_class(
     unarmored = 10 + dex_modifier
     best_armor: int | None = None
     shield_bonus = 0
+    # 戒指与奇物的 AC 加值：这类物品没有基础 AC，``ac_bonus`` 就是它的全部
+    # 贡献。多件相加是通用口径（不同物品的加值叠加），与"多件护甲只取一件"
+    # 不同。它仍然经过上面的同调门控，所以未同调时这里是 0。
+    extra_bonus = 0
     bound = _bound_refs(attuned_refs)
     for raw_ref in equipped_item_refs:
-        ref = str(raw_ref or "")
-        item = bundle.get("item", _ref_id(ref, "item"))
+        ref, base_ref = entry_item_refs(raw_ref)
+        item = resolve_item(bundle, ref, base_ref)
         if item is None:
             if warnings is not None:
                 warnings.append(f"unknown item reference ignored by armor class: {ref}")
@@ -239,6 +258,11 @@ def derive_armor_class(
                     warnings.append(f"extra shield ignored by armor class: {ref}")
                 continue
             shield_bonus = bonus
+        elif item_type in {"ring", "wondrous"}:
+            # 没有基础 AC 的物品：``ac_bonus`` 就是它的全部贡献。没有这个分支
+            # 时 ``magic_bonus`` 会被算出来又丢掉，而加载期是合法的——数据写对
+            # 了却永远不生效，是比报错更难查的失效。
+            extra_bonus += magic_bonus
     if best_armor is None:
         for ability in unarmored_ability_bonuses:
             unarmored = max(
@@ -250,7 +274,7 @@ def derive_armor_class(
         # "While you're wearing Light, Medium, or Heavy armor" 是硬前提：没有
         # 选中任何护甲时，被动加值一律不加，也不看是否持盾。
         base += _passive_armor_class_bonus(bundle, feat_refs, feat_definitions)
-    return base + shield_bonus
+    return base + shield_bonus + extra_bonus
 
 
 def derive_speed(
@@ -629,6 +653,41 @@ def derive_skill_check(
     }
 
 
+def rederive_skill_values(
+    skill_parts: Mapping[str, Any], abilities: Mapping[str, Any],
+) -> dict[str, int]:
+    """Skill totals after an ability score changed, without re-reading content.
+
+    ``skill_parts`` stores the split that ``derive_skill_check`` produced --
+    which ability the skill reads, and the contribution proficiency owns.  That
+    contribution never depends on the score (it is PB, two times PB, or half
+    PB), so changing an ability is exactly "new modifier + the old
+    contribution": no catalogue lookup, and no second copy of the three-branch
+    rule.
+
+    The equivalence is not assumed: a test recomputes the same skills through
+    ``derive_skill_check`` and requires every value to match.  A row whose
+    ability is missing or malformed is skipped rather than filled with a guess,
+    so a corrupt cell cannot silently reprice every skill on the sheet.
+    """
+
+    values: dict[str, int] = {}
+    for name, part in skill_parts.items():
+        if not isinstance(part, Mapping):
+            continue
+        ability = part.get("ability")
+        contribution = part.get("contribution")
+        if not isinstance(ability, str) or ability not in abilities:
+            continue
+        score = abilities[ability]
+        if isinstance(score, bool) or not isinstance(score, int):
+            continue
+        if isinstance(contribution, bool) or not isinstance(contribution, int):
+            continue
+        values[str(name)] = ability_modifier(score) + contribution
+    return values
+
+
 def derive_jump_distances(
     abilities: Mapping[str, int], *, ability: str = "str",
 ) -> dict[str, Any]:
@@ -685,7 +744,7 @@ def derive_movement_profile(
 
 def derive_armor_training_state(
     abilities: Mapping[str, int],
-    equipped_item_refs: Iterable[str],
+    equipped_item_refs: Iterable[Any],
     armor_category_refs: Collection[str],
     bundle: Any,
 ) -> dict[str, Any]:
@@ -709,8 +768,8 @@ def derive_armor_training_state(
     speed_penalty = 0
     stealth_disadvantage = False
     for raw_ref in equipped_item_refs:
-        ref = str(raw_ref or "")
-        item = bundle.get("item", _ref_id(ref, "item"))
+        ref, base_ref = entry_item_refs(raw_ref)
+        item = resolve_item(bundle, ref, base_ref)
         if item is None or item.get("item_type") != "armor":
             continue
         category = item.get("category")
@@ -737,10 +796,13 @@ class CharacterDerivationMixin:
 
     __slots__ = ()
 
-    def derive(self, draft: dict[str, Any]) -> dict[str, Any]:
-        errors = self.validate(draft)
-        if errors:
-            raise ValueError("; ".join(errors))
+    def derive(
+        self, draft: dict[str, Any], *, validate: bool = True,
+    ) -> dict[str, Any]:
+        if validate:
+            errors = self.validate(draft)
+            if errors:
+                raise ValueError("; ".join(errors))
 
         level = int(draft.get("level", 1))
         prof = proficiency_bonus(level)
@@ -758,6 +820,7 @@ class CharacterDerivationMixin:
         abilities = {key: int(base[key]) + int(bonuses.get(key, 0) or 0) for key in ABILITY_IDS}
 
         species_feat_refs = list(draft.get("species_feat_refs") or [])
+        background_feat_ref = str(draft.get("background_feat_ref") or "")
         class_feature_feat_choices = deepcopy(draft.get("class_feature_feat_choices") or {})
         # 来源是派生视图、不落盘：``feat_refs`` 仍是扁平字符串列表，但每条
         # 都由一个带出处的 grant 归并而来，重复不再被 ``dict.fromkeys`` 静默
@@ -909,8 +972,11 @@ class CharacterDerivationMixin:
         if feature_save_refs:
             save_refs = sorted({*save_refs, *feature_save_refs})
         saving_throws = {
-            ability_id: ability_modifier(abilities[ability_id])
-            + (prof if f"ability:{ability_id}" in save_refs else 0)
+            ability_id: derived_save(
+                int(abilities[ability_id]),
+                proficiency_bonus=prof,
+                proficient=f"ability:{ability_id}" in save_refs,
+            )
             for ability_id in ABILITY_IDS
         }
         # 职业表之外还有特性授予的训练（Divine Order: Protector 的重甲、
@@ -938,8 +1004,13 @@ class CharacterDerivationMixin:
         armor_training = derive_armor_training_state(
             abilities, item_refs, armor_category_refs, self.bundle,
         )
+        # S2：有效基础速度 = 物种基础值与激活 `speed_set`（木精灵 35）的最大值；
+        # 最大值在进入唯一公式之前取好，特性加值与护甲惩罚再叠加。
+        species_base_speed = SpeciesTraitResolver(self.bundle).base_speed(
+            draft, int(species["speed"]),
+        )
         derived_speed = derive_speed(
-            int(species["speed"]),
+            species_base_speed,
             feature_bonus=features.speed_bonus(feature_proxy),
             armor_training=armor_training,
         )
@@ -1070,6 +1141,7 @@ class CharacterDerivationMixin:
                 "species_choice_answers": deepcopy(draft.get("species_choice_answers") or {}),
                 "species_skill_refs": species_skills,
                 "species_feat_refs": species_feat_refs,
+                "background_feat_ref": background_feat_ref,
                 "class_feature_feat_choices": class_feature_feat_choices,
                 "feat_choice_answers": feat_choice_answers,
                 "class_tool_refs": list(draft.get("class_tool_refs") or []),

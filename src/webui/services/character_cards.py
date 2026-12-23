@@ -73,6 +73,8 @@ class CharacterCardDependencies:
     is_ruleset_card: Callable[[dict[str, Any]], bool] | None = None
     lorebook: Any | None = None
     rebuild_lorebook_index: Callable[[str], None] | None = None
+    resolve_avatar_file: Callable[[str], Path | None] | None = None
+    save_avatar_upload: Callable[[str, str], dict[str, Any]] | None = None
 
 
 _LIBRARY_LOCKS: dict[str, threading.RLock] = {}
@@ -219,6 +221,14 @@ def _to_character_card(character: dict, source: str = "") -> dict[str, Any]:
     ):
         value = cs.get(key, character.get(key, default))
         card[key] = copy.deepcopy(value)
+    # Item instance identity: the per-sheet counter must travel with the rows
+    # it numbered, otherwise minting after a card round-trip could collide.
+    if "item_instance_sequence" in cs or "item_instance_sequence" in character:
+        sequence = cs.get(
+            "item_instance_sequence",
+            character.get("item_instance_sequence", 0),
+        )
+        card["item_instance_sequence"] = copy.deepcopy(sequence)
     for key in ("rule_id", "rule_name", "rule_version", "mechanics", "language"):
         value = character.get(key, cs.get(key, ""))
         if value not in (None, ""):
@@ -235,6 +245,11 @@ def _to_character_card(character: dict, source: str = "") -> dict[str, Any]:
     rp_value = normalize_roleplay_profile(cs.get("roleplay_profile", character.get("roleplay_profile")))
     if rp_value:
         card["roleplay_profile"] = rp_value
+    from src.engine.persona_profile import normalize_persona_profile
+
+    profile_value = normalize_persona_profile(cs.get("profile", character.get("profile")))
+    if profile_value:
+        card["profile"] = profile_value
     # 插件导入的卡带来源标记（source_plugin / plugin_content_id），保存时必须透传；
     # 否则卸载清理按 source_plugin 过滤会匹配不到，插件卡成了无法清理的残留。
     for key in ("source_plugin", "plugin_content_id", "raw_sillytavern"):
@@ -279,19 +294,19 @@ def list_character_cards(
 
 
 def is_shareable_card(card: dict[str, Any]) -> bool:
-    """A card anyone at a table may see: content shipped by an installed plugin.
+    """A card anyone at a table may see: plugin-shipped cards or cards explicitly
+    marked ``owner_scope == "shared"`` by the host.
 
-    The library cannot tell a card the owner curated from a character saved
-    automatically when someone joined some game (neither records a game, a
-    session or an author), so every other card is owner-only.
+    Private owner cards (empty ``owner_scope``) and player-passport cards remain
+    hidden from non-owners unless explicitly shared by the host.
     """
-    return is_plugin_card(card)
+    return is_plugin_card(card) or str(card.get("owner_scope") or "").strip() == "shared"
 
 
 def list_shareable_character_cards(
     dependencies: CharacterCardDependencies,
 ) -> dict[str, Any]:
-    """The library as a non-owner at a table may see it (plugin cards only)."""
+    """The library as a non-owner at a table may see it (plugin & host-shared cards)."""
     listed = list_character_cards(dependencies)
     cards = [card for card in listed["cards"] if is_shareable_card(card)]
     return {"cards": cards, "total": len(cards)}
@@ -402,6 +417,14 @@ def save_character_card(
         }
     voice_profile = str(character.get("voice_profile") or "").strip()
     card = _to_character_card(candidate, source=source)
+    # A table-save wrapper may carry the profile only inside character_sheet.
+    from src.engine.persona_profile import normalize_persona_profile
+
+    profile_value = normalize_persona_profile(
+        candidate.get("profile", character.get("profile")),
+    )
+    if profile_value:
+        card["profile"] = profile_value
     if owner_scope:
         card["owner_scope"] = owner_scope
     if voice_profile:
@@ -493,6 +516,20 @@ def update_character_card(
             dependencies.is_ruleset_card is not None
             and dependencies.is_ruleset_card(old)
         ):
+            # Allow the local host (expected_owner_scope is None) to toggle table
+            # sharing metadata (owner_scope in {"", "shared"}) on professional cards
+            # without bypassing authoritative ruleset validation for mechanical fields.
+            if (
+                expected_owner_scope is None
+                and set(patch.keys()) == {"owner_scope"}
+                and str(patch.get("owner_scope") or "").strip() in {"", "shared"}
+            ):
+                updated = {**old, "owner_scope": str(patch.get("owner_scope") or "").strip()}
+                updated["schema_version"] = 2
+                updated["id"] = card_id
+                cards[idx] = updated
+                _write_cards(dependencies, cards)
+                return {"ok": True, "card": updated}
             return {
                 "ok": False,
                 "error_code": "RULESET_CHARACTER_OPERATION_REQUIRED",
@@ -531,6 +568,21 @@ def update_character_card(
                 updated.pop("roleplay_profile", None)
             else:
                 updated["roleplay_profile"] = rp
+        if "profile" in patch:
+            from src.engine.persona_profile import merge_persona_profile
+
+            try:
+                profile = merge_persona_profile(updated.get("profile"), patch["profile"])
+            except ValueError as exc:
+                return {
+                    "ok": False,
+                    "error": translate("webui.services.character_cards.invalid_persona_profile", error=str(exc)),
+                    "error_code": "invalid_persona_profile",
+                }
+            if profile is None:
+                updated.pop("profile", None)
+            else:
+                updated["profile"] = profile
         if expected_owner_scope is not None:
             updated["owner_scope"] = expected_owner_scope
             if len(json.dumps(updated, ensure_ascii=False).encode("utf-8")) > 256 * 1024:
@@ -775,6 +827,126 @@ def _is_diceframe_card(data: dict) -> bool:
     return any(key in data for key in ("attributes", "skills", "rule_id", "mechanics", "equipment", "inventory"))
 
 
+_MAX_CARD_ZIP_ENTRIES = 200
+_MAX_CARD_ZIP_UNPACKED_BYTES = 20 * 1024 * 1024
+_MAX_CARD_PORTRAIT_BYTES = 3 * 1024 * 1024
+
+
+def _attach_portable_portrait(dependencies: CharacterCardDependencies, card: dict[str, Any]) -> None:
+    if dependencies.resolve_avatar_file is None:
+        return
+    portrait = card.get("portrait")
+    if not isinstance(portrait, dict) or portrait.get("kind") != "upload":
+        return
+    asset_id = str(portrait.get("asset_id") or "")
+    if len(asset_id) != 64:
+        return
+    path = dependencies.resolve_avatar_file(asset_id)
+    if path is None or not path.is_file():
+        return
+    raw = path.read_bytes()
+    if 0 < len(raw) <= _MAX_CARD_PORTRAIT_BYTES:
+        card["portrait_bundle"] = {
+            "format": "webp",
+            "data": base64.b64encode(raw).decode("ascii"),
+        }
+
+
+def _restore_portable_portrait(dependencies: CharacterCardDependencies, card: dict[str, Any]) -> None:
+    bundle = card.pop("portrait_bundle", None)
+    if not isinstance(bundle, dict) or dependencies.save_avatar_upload is None:
+        return
+    b64 = bundle.get("data")
+    if not isinstance(b64, str) or not b64.strip():
+        return
+    imported = dependencies.save_avatar_upload(b64.strip(), "portrait.webp")
+    portrait = imported.get("portrait") if isinstance(imported, dict) else None
+    if imported.get("ok") and isinstance(portrait, dict):
+        card["portrait"] = portrait
+
+
+def _import_diceframe_card_dict(
+    dependencies: CharacterCardDependencies,
+    raw_card: dict[str, Any],
+    *,
+    safe_name: str,
+    target: str,
+) -> dict[str, Any]:
+    if target == "npc":
+        return error_payload("webui.services.character_cards.diceframe_card_not_npc")
+    card = dict(raw_card)
+    _restore_portable_portrait(dependencies, card)
+    card.setdefault("character_name", card.get("character_name") or card.get("name") or "Unnamed")
+    saved = save_character_card(dependencies, card)
+    if not saved.get("ok"):
+        return saved
+    return {
+        "ok": True,
+        "card": saved["card"],
+        "imported_as": "character_card",
+        "format": "diceframe",
+        "content_draft": character_content_draft(saved["card"], source_id=safe_name).to_portable_dict(),
+    }
+
+
+def _import_diceframe_cards_zip(
+    dependencies: CharacterCardDependencies,
+    raw_bytes: bytes,
+    *,
+    target: str,
+) -> dict[str, Any]:
+    if target == "npc":
+        return error_payload("webui.services.character_cards.diceframe_card_not_npc")
+    imported_cards: list[dict[str, Any]] = []
+    errors: list[str] = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            infos = [
+                info for info in zf.infolist()
+                if not info.is_dir() and info.filename.lower().endswith(".json")
+            ]
+            if not infos or len(infos) > _MAX_CARD_ZIP_ENTRIES:
+                return {"ok": False, "error": "Invalid character archive", "error_code": "character_zip_invalid"}
+            unpacked = 0
+            for info in infos:
+                if info.flag_bits & 0x1:
+                    return {"ok": False, "error": "Encrypted archive unsupported", "error_code": "character_zip_invalid"}
+                if ".." in info.filename or "\\" in info.filename or info.filename.startswith("/"):
+                    return {"ok": False, "error": "Unsafe archive entry", "error_code": "character_zip_invalid"}
+                unpacked += info.file_size
+                if unpacked > _MAX_CARD_ZIP_UNPACKED_BYTES:
+                    return {"ok": False, "error": "Character archive too large", "error_code": "character_zip_invalid"}
+            for info in infos:
+                try:
+                    parsed = json.loads(zf.read(info.filename).decode("utf-8-sig"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    errors.append(info.filename)
+                    continue
+                if not _is_diceframe_card(parsed):
+                    errors.append(info.filename)
+                    continue
+                res = _import_diceframe_card_dict(
+                    dependencies, parsed, safe_name=Path(info.filename).name, target=target,
+                )
+                if res.get("ok") and isinstance(res.get("card"), dict):
+                    imported_cards.append(res["card"])
+                else:
+                    errors.append(info.filename)
+    except zipfile.BadZipFile:
+        return {"ok": False, "error": "Invalid zip archive", "error_code": "character_zip_invalid"}
+    if not imported_cards:
+        return {"ok": False, "error": "No valid DiceFrame character cards in archive", "error_code": "character_zip_empty"}
+    return {
+        "ok": True,
+        "imported": len(imported_cards),
+        "cards": imported_cards,
+        "card": imported_cards[0],
+        "imported_as": "character_card",
+        "format": "diceframe_zip",
+        **({"skipped": errors} if errors else {}),
+    }
+
+
 async def import_character_card(
     dependencies: CharacterCardDependencies,
     file_data: str = "",
@@ -790,26 +962,18 @@ async def import_character_card(
     raw_bytes = base64.b64decode(file_data)
     safe_name = Path(file_name).name or "card.json"
 
+    # DiceFrame 批量导出的 ZIP 角色卡包
+    if raw_bytes[:4] == b"PK\x03\x04" or safe_name.lower().endswith(".zip"):
+        if zipfile.is_zipfile(io.BytesIO(raw_bytes)):
+            return _import_diceframe_cards_zip(dependencies, raw_bytes, target=target)
+
     # DiceFrame 自家卡格式：原样存入卡库（无损），不转酒馆字段
     try:
         as_json = json.loads(raw_bytes.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         as_json = None
     if as_json is not None and _is_diceframe_card(as_json):
-        if target == "npc":
-            return error_payload("webui.services.character_cards.diceframe_card_not_npc")
-        card = dict(as_json)
-        card.setdefault("character_name", card.get("character_name") or card.get("name") or "未命名")
-        saved = save_character_card(dependencies, card)
-        if not saved.get("ok"):
-            return saved
-        return {
-            "ok": True,
-            "card": saved["card"],
-            "imported_as": "character_card",
-            "format": "diceframe",
-            "content_draft": character_content_draft(saved["card"], source_id=safe_name).to_portable_dict(),
-        }
+        return _import_diceframe_card_dict(dependencies, as_json, safe_name=safe_name, target=target)
 
     tmp_path = Path(tempfile.gettempdir()) / f"trpg_card_import_{int(time.time_ns())}_{safe_name}"
     tmp_path.write_bytes(raw_bytes)
@@ -903,6 +1067,7 @@ def export_character_cards(
     used_names: dict[str, int] = {}
     for card in selected:
         clean = {k: v for k, v in card.items() if k not in skip}
+        _attach_portable_portrait(dependencies, clean)
         name = str(clean.get("character_name") or clean.get("name") or "角色卡")
         safe = "".join(ch for ch in name if ch.isalnum() or ch in "-_ ").strip() or "character"
         # 批量导出时同名卡用 card_id 短缀区分，避免 zip 内同名条目互相覆盖

@@ -198,7 +198,24 @@ KIND_HANDLERS: dict[str, KindHandler] = {
     "dodge": KindHandler(resolve=effects.basic_action),
     "disengage": KindHandler(resolve=effects.basic_action),
     "temp_hp": KindHandler(resolve=effects.temp_hp),
+    "grant_flight": KindHandler(resolve=effects.grant_flight),
+    "large_form": KindHandler(
+        resolve=effects.large_form, validate=effects.validate_large_form,
+    ),
+    "teleport": KindHandler(
+        resolve=effects.teleport, validate=effects.validate_teleport,
+    ),
     "invisible": KindHandler(resolve=effects.invisible),
+    # F34a：绑定一把已经拥有的近战武器。合法性由武器本身与角色持有清单回答，
+    # 所以校验挂在 handler 上，而不是在 capability 声明里写四种拒绝理由。
+    "bind_pact_weapon": KindHandler(
+        resolve=effects.bind_pact_weapon, validate=effects.validate_pact_weapon_bind,
+    ),
+    # S0-F34e：conjure 支路选武器种类，服务端铸造实例并绑定；合法性同样由
+    # 武器表与行动者回答。
+    "conjure_pact_weapon": KindHandler(
+        resolve=effects.conjure_pact_weapon, validate=effects.validate_pact_weapon_conjure,
+    ),
     "resistance_all": KindHandler(resolve=effects.resistance_all),
     "quivering_palm_end": KindHandler(
         resolve=effects.quivering_palm_end, validate=effects.validate_quivering_palm_end,
@@ -257,6 +274,13 @@ KIND_HANDLERS: dict[str, KindHandler] = {
         resolve=targets.lay_on_hands, validate_available=targets.validate_lay_on_hands,
     ),
     "divine_sense": KindHandler(resolve=targets.divine_sense),
+    "gaze_of_two_minds": KindHandler(
+        resolve=targets.resolve_gaze_of_two_minds,
+        validate_available=targets.validate_gaze_of_two_minds,
+    ),
+    "gaze_of_two_minds_maintain": KindHandler(
+        resolve=targets.resolve_gaze_of_two_minds_maintain,
+    ),
     "inspiration_slot_exchange": KindHandler(
         resolve=exchanges.inspiration_slot_exchange,
         validate_available=exchanges.validate_inspiration_slot_exchange,

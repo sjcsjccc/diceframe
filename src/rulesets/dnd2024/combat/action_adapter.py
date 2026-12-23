@@ -199,21 +199,94 @@ def maximize_dice_nodes(node: Mapping[str, Any]) -> dict[str, Any]:
     return walked
 
 
-def spell_formula_node(
-    base: str, upcast: Any, spell: dict[str, Any], slot_level: int,
-    actor: dict[str, Any],
-) -> dict[str, Any]:
-    """目录法术效果 + 升环 → 公式 AST（语义与旧 ``_spell_formula`` 一致）。"""
+def spell_caster_level(actor: Mapping[str, Any]) -> int:
+    """The level used by level-scaled spell rules (cantrip dice / target count).
+
+    Party actors carry ``build.level``.  A stat block has no build, so its CR
+    stands in as caster level; fractional and zero CRs clamp to 1.  One helper
+    keeps validation, projection and settlement from reading two different
+    numbers for the same monster.
+    """
+
+    build = actor.get("build")
+    if isinstance(build, Mapping):
+        level = build.get("level")
+        if isinstance(level, int) and not isinstance(level, bool) and level >= 1:
+            return level
+    raw = str(actor.get("cr") or "").strip()
+    if raw:
+        try:
+            if "/" in raw:
+                numerator, denominator = raw.split("/", 1)
+                value = int(numerator) / int(denominator)
+            else:
+                value = float(raw)
+        except (ValueError, ZeroDivisionError):
+            value = 0.0
+        if value >= 1:
+            return int(value)
+    return 1
+
+
+def spell_target_limit(
+    effect: Mapping[str, Any], spell: Mapping[str, Any], slot_level: int, *,
+    character_level: int = 1, twinned: bool = False,
+) -> int:
+    """How many target entries one cast may take -- the single formula.
+
+    A cantrip that declares ``target_count_by_level`` replaces its base count
+    with the highest tier its character level has reached (Eldritch Blast's
+    beams); other spells add ``upcast_target_count`` per slot level above the
+    spell's own, with a boolean ``upcast_target_bonus`` meaning one. Twinned
+    Spell buys one extra such step, exactly as validation always charged it.
+    """
+
+    base = int(effect.get("target_count", 1) or 1)
+    spell_level = int(spell.get("level", 0) or 0)
+    tiers = effect.get("target_count_by_level")
+    if spell_level == 0 and isinstance(tiers, Mapping) and tiers:
+        reached = [
+            (int(threshold), int(count))
+            for threshold, count in tiers.items()
+            if int(threshold) <= int(character_level)
+        ]
+        if reached:
+            base = max(reached)[1]
+    upcast = int(effect.get("upcast_target_count", 0) or 0)
+    if not upcast and bool(effect.get("upcast_target_bonus")):
+        upcast = 1
+    if upcast and spell_level > 0:
+        steps = max(0, int(slot_level) - spell_level)
+        if twinned:
+            steps += 1
+        base += upcast * steps
+    return max(1, base)
+
+
+def spell_dice_counts(
+    base: str, upcast: Any, spell_level: int, slot_level: int,
+    actor: dict[str, Any], *, cantrip_damage_scaling: bool = True,
+) -> tuple[int, int, int]:
+    """一条法术骰式在某个槽位下的（骰数、骰面、固定加值）。
+
+    升环规则只有这一份：戏法按角色等级放大骰数，其余按槽位与法术环阶的差乘
+    升环骰。``spell_formula_node`` 从这里取数，不自己再算一遍——"3 环的某条
+    法术是几颗骰"只能有一个答案。``cantrip_damage_scaling=False`` 的戏法用
+    别的轴放大（Eldritch Blast 按等级多束），不能两头都乘。
+    """
 
     match = DICE_RE.fullmatch(base)
     if match is None:
         raise CombatIntentError(f"unsupported spell dice formula: {base}")
     count, sides, bonus = (int(value or 0) for value in match.groups())
-    if int(spell["level"]) == 0:
-        level = int(actor.get("build", {}).get("level", 1) or 1)
-        multiplier = 4 if level >= 17 else 3 if level >= 11 else 2 if level >= 5 else 1
-        count *= multiplier
-    elif upcast and slot_level > int(spell["level"]):
+    if spell_level == 0:
+        if cantrip_damage_scaling:
+            level = spell_caster_level(actor)
+            multiplier = (
+                4 if level >= 17 else 3 if level >= 11 else 2 if level >= 5 else 1
+            )
+            count *= multiplier
+    elif upcast and slot_level > spell_level:
         extra = DICE_RE.fullmatch(str(upcast))
         if extra is None:
             raise CombatIntentError("upcast dice formula is invalid")
@@ -222,9 +295,22 @@ def spell_formula_node(
         )
         if extra_sides != sides:
             raise CombatIntentError("upcast dice sides must match the base formula")
-        levels = slot_level - int(spell["level"])
+        levels = slot_level - spell_level
         count += extra_count * levels
         bonus += extra_bonus * levels
+    return count, sides, bonus
+
+
+def spell_formula_node(
+    base: str, upcast: Any, spell: dict[str, Any], slot_level: int,
+    actor: dict[str, Any], *, cantrip_damage_scaling: bool = True,
+) -> dict[str, Any]:
+    """目录法术效果 + 升环 → 公式 AST（语义与旧 ``_spell_formula`` 一致）。"""
+
+    count, sides, bonus = spell_dice_counts(
+        base, upcast, int(spell["level"]), slot_level, actor,
+        cantrip_damage_scaling=cantrip_damage_scaling,
+    )
     node: dict[str, Any] = {"op": "dice", "formula": f"{count}d{sides}"}
     if bonus:
         node = {"op": "add", "args": [node, {"op": "constant", "value": bonus}]}
@@ -321,10 +407,27 @@ def attack_damage_node(
     return node
 
 
+def spell_ability_modifier(actor: dict[str, Any]) -> int:
+    """施法者的施法属性调整值；没有施法属性（或属性表里没有那一项）时为 0。
+
+    "施法属性调整值"只有这一个算法：治疗附加（``heal_ability_modifier_node``）
+    与按回合授予的临时生命值（Heroism 的 tick 行在盖章时烤进来的那个数）读
+    的是同一个事实。没有施法属性的生物（纯战士、怪物）是 0 而不是 ``KeyError``
+    ——"没有这个值"是合法状态，不是损坏的角色卡。
+    """
+
+    ability = str(actor.get("spell_ability") or "")
+    if not ability:
+        return 0
+    return ability_modifier(int((actor.get("abilities") or {}).get(ability, 10) or 10))
+
+
 def heal_ability_modifier_node(healing_node: dict[str, Any], actor: dict[str, Any]) -> dict[str, Any]:
     """治疗附加施法属性修正（旧 ``add_spell_ability`` 语义）。"""
 
-    modifier = ability_modifier(actor["abilities"][actor["spell_ability"]])
+    # 物品施法者可以不是施法者（没有 ``spell_ability``）：只表示 +0，不该在
+    # 结算中途拿空键去下标 ``abilities``。算法在 ``spell_ability_modifier`` 一处。
+    modifier = spell_ability_modifier(actor)
     if not modifier:
         return healing_node
     return {"op": "add", "args": [
@@ -340,5 +443,8 @@ __all__ = [
     "maximize_dice_nodes",
     "roll_damage_node",
     "roll_damage_node_with_trace",
+    "spell_ability_modifier",
+    "spell_caster_level",
     "spell_formula_node",
+    "spell_target_limit",
 ]

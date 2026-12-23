@@ -122,6 +122,7 @@ def _state(instance) -> dict:
 def _combat(
     runtime: Dnd2024Runtime, primary: dict, secondary: dict | None = None,
     *, rolls: list[int], positions: dict[str, int] | None = None,
+    enemy_position: int = 5,
 ) -> tuple[Dnd2024CombatEngine, object]:
     """Start combat with the real ordering (players first, then the enemy)."""
 
@@ -132,7 +133,7 @@ def _combat(
         }
     intent = {
         "intent_id": "start", "type": "combat.start", "expected_version": 0,
-        "submitted_by": "gm", "enemies": [goblin(position=5, hp=40)],
+        "submitted_by": "gm", "enemies": [goblin(position=enemy_position, hp=40)],
     }
     if positions is not None:
         intent["player_positions"] = positions
@@ -536,7 +537,7 @@ def test_lucky_advantage_face_also_covers_death_saves_and_spell_attacks(runtime,
     assert check["success"] is True
     assert _pool(instance, "lucky_points")["current"] == 1
 
-    engine, instance = _combat(runtime, sheets["monk"], rolls=[20, 1])
+    engine, instance = _combat(runtime, sheets["monk"], rolls=[20, 1], enemy_position=30)
     _grant_feat(runtime, instance)
     _canonical(instance)["spellcasting"] = {"class": {
         "ability": "int", "slots_current": {}, "concentration": None,
@@ -1231,14 +1232,18 @@ def test_a_pending_damage_window_keeps_its_follow_up_through_a_save_load(
     assert damage_decision["kind"] == "damage_window"
 
     follow_up = {
-        "decision_id": "melee-hit:follow-up",
-        "kind": "melee_hit_spell",
+        "decision_id": "hit-trigger:follow-up:0",
+        "kind": "hit_trigger",
         "actor_id": "player:gm",
         "target_id": "enemy:goblin-1",
         "assigned_to": "gm",
-        "options": ["decline"],
+        "options": ["choice", "done"],
         "damage_event": deepcopy(damage_decision["damage_event"]),
         "critical": False,
+        "picks": [],
+        "triggers": [],
+        "intent_id": "damage-window:follow-up",
+        "attack": {"weapon": {}},
     }
     _state(instance)["combat"]["pending_decisions"][0]["next_decision"] = deepcopy(follow_up)
 
@@ -1268,7 +1273,7 @@ def test_a_pending_damage_window_keeps_its_follow_up_through_a_save_load(
     assert "dnd2024.class_resource.spent" not in [event["type"] for event in events]
     assert "resource.changed" not in [event["type"] for event in events]
     chained = _pending(restored)[0]
-    assert chained["kind"] == "melee_hit_spell"
+    assert chained["kind"] == "hit_trigger"
     assert chained["decision_id"] == follow_up["decision_id"]
 
 

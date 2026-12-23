@@ -1,0 +1,12 @@
+{
+  "locale_schema_version": 1,
+  "locale": "zh-CN",
+  "target": {
+    "kind": "item",
+    "id": "ring_of_cold_resistance"
+  },
+  "fields": {
+    "name": "寒冷抗性戒指",
+    "description": "寒冷抗性戒指：佩戴时获得寒冷伤害抗性。"
+  }
+}

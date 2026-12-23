@@ -18,6 +18,7 @@ import {
 import type {
   CharacterClassResource,
   JsonObject,
+  RulesetActivatableItem,
   RulesetCombatAction,
   RulesetCombatSpell,
   RulesetCombatTarget,
@@ -33,13 +34,18 @@ import ActionDock, { type DockTab } from './hud/ActionDock.vue'
 import ActionTile from './hud/ActionTile.vue'
 import Battlefield from './hud/Battlefield.vue'
 import UnarmedStrikeOptions from './UnarmedStrikeOptions.vue'
+import ItemTargetSelect from './ItemTargetSelect.vue'
+import ItemSpellSelect from './ItemSpellSelect.vue'
 import CombatDecisionBanner from './CombatDecisionBanner.vue'
 import CombatTreasurePanel from './CombatTreasurePanel.vue'
 import MoveDock from './hud/MoveDock.vue'
 import SpellPlacement from './hud/SpellPlacement.vue'
-import { battleDistance, buildBattleTokens, tokenAnchor, UNTURNED_AREA_SHAPES } from './hud/battleView'
+import CastOriginSelect from './hud/CastOriginSelect.vue'
+import { battleDistance, buildBattleTokens, tokenAnchor, UNTURNED_AREA_SHAPES, type GridCell } from './hud/battleView'
 import { useGridCombat, type PlaceableArea } from './hud/useGridCombat'
-import { buildCastPayload, fallbackAnchorName } from './hud/spellPayload'
+import { useTeleportCast } from './hud/useTeleportCast'
+import TeleportControls from './hud/TeleportControls.vue'
+import { buildCastPayload, castRangeScope, fallbackAnchorName, type CastOriginOption } from './hud/spellPayload'
 import { aimDegrees } from './hud/spellAim'
 import { useSpellPreview } from './hud/useSpellPreview'
 import { useCapabilityDock } from './useCapabilityDock'
@@ -52,7 +58,9 @@ import { useFeedback } from './hud/useFeedback'
 import { combatCopy } from './combatCopy'
 import { cleaveIntent, lightExtraIntent, lightRowsForTab, remainingAttacks } from './grantedAttacks'
 import {
-  friendlyCombatError as friendlyCombatErrorFor, intentId, localizedTerm as localizedTermFor,
+  friendlyCombatError as friendlyCombatErrorFor, intentId, itemActivationPayload,
+  itemDockRef, itemReadyToStage, itemSpellFor, itemSpellKey, itemSpells, itemTargetsFor, itemTakesTarget,
+  localizedTerm as localizedTermFor,
 } from './combatSupport'
 import EncounterPrep from './EncounterPrep.vue'
 import SpellAvailability from './SpellAvailability.vue'
@@ -77,6 +85,7 @@ const error = ref('')
 const notice = ref('')
 const selectedWeaponId = ref('')
 const selectedSpellRef = ref('')
+const castOriginId = ref('')
 const selectedSlot = ref(0)
 const selectedTargetId = ref('')
 // 施法目标按"目标条目"维护：单目标仍是 1 条；升环或多射线时由 projection
@@ -84,7 +93,6 @@ const selectedTargetId = ref('')
 const selectedSpellTargets = ref<string[]>([''])
 const selectedSpellTargetCount = ref(1)
 const selectedResistType = ref('')
-const teleportDistance = ref<number | string>('')
 const movementDistance = ref(5)
 const declareAttackLuck = ref(false)
 const declareTwoHanded = ref(false)
@@ -125,6 +133,8 @@ const combatMode = computed(() => String(combat.value?.mode || ''))
 const adventureActive = computed(() => String(
   gameplay.value?.campaign?.tutorial?.status || '',
 ) === 'active')
+// 回退提示放在规则生效的地方，否则玩家只能在"我开了夹击却没优势"里打转。
+const degradedRules = computed(() => (gameplay.value?.campaign?.rules_options ?? []).filter(option => option.degraded))
 const attackAction = computed(() => action('attack'))
 // Light 追加攻击是服务端给的一张独立动作行（`type: light_attack`）：规则决定
 // 它花不花附赠动作（Nick 不花），面板只负责把它画出来并按成本分页。
@@ -160,6 +170,7 @@ const {
   capabilityOrigin,
   capabilityCostLabel,
   capabilityPayloadOptions,
+  capabilityPayloadLabel,
   syncCapabilityPayload,
   stageCapability,
   formAssumeAction,
@@ -176,6 +187,7 @@ const {
   stage: payload => stage(payload),
 })
 const spellAction = computed(() => action('cast_spell'))
+const spellOrigins = computed<CastOriginOption[]>(() => (spellAction.value?.origins as CastOriginOption[] | undefined) || [])
 const spellActor = computed(() => combat.value?.actors?.find(actor => actor.actor_id === (spellAction.value?.actor_id || `player:${props.actorId}`)))
 // 只有服务端投影出的数组才渲染：老存档 / 敌人 actor / 缺失投影一律退化为「没有
 // 职业资源」，绝不能让一个不是数组的值把整块战斗面板渲染炸掉。
@@ -204,9 +216,11 @@ const treasureAction = computed(() => action('exploration.roll_treasure'))
 const treasureTables = computed(() => treasureAction.value?.tables || [])
 const treasureTableRef = ref('')
 const treasureResult = ref('')
-const selectedItemRef = ref('')
+const selectedItemKey = ref('')
 const selectedItemTargetId = ref('')
-const explorationItemRef = ref('')
+const selectedItemSpellRef = ref('')
+const explorationItemKey = ref('')
+const explorationItemTargetId = ref('')  // 与法术的 explorationTargetId 是两件事
 const itemChoices = computed(() => {
   if (dockTab.value !== 'action' && dockTab.value !== 'bonus') return []
   return (itemAction.value?.items || []).filter(item => (
@@ -214,10 +228,10 @@ const itemChoices = computed(() => {
   ))
 })
 const selectedItem = computed(() => (itemAction.value?.items || []).find(
-  item => item.item_ref === selectedItemRef.value,
+  item => itemDockRef(item) === selectedItemKey.value,
 ))
 const explorationItem = computed(() => (explorationItemAction.value?.items || []).find(
-  item => item.item_ref === explorationItemRef.value,
+  item => itemDockRef(item) === explorationItemKey.value,
 ))
 const moveAction = computed(() => action('move'))
 const pendingDecision = computed(() => (
@@ -279,9 +293,10 @@ const gridSpellPlaceable = computed<PlaceableArea | null>(() => {
   const shape = String(spell.shape || '')
   if (aim !== 'angle' && (spell.origin_mode ?? 'center') !== 'center') return null
   if (aim !== 'angle' && !UNTURNED_AREA_SHAPES.has(shape)) return null
-  return {
+  return { ...spell,
     shape, size_ft: Number(spell.size_ft || 0), length_ft: Number(spell.length_ft || 0),
     width_ft: Number(spell.width_ft || 0), origin_mode: spell.origin_mode, area_aim: aim,
+    range_scope: castRangeScope(spell, castOriginId.value),
   }
 })
 const latestEvents = computed(() => {
@@ -328,7 +343,7 @@ const stagedSummary = computed(() => {
   if (type === 'cast_spell') return `${copy.value.cast} · ${selectedSpell.value?.name || payload.spell_ref} → ${target}`
   if (type === 'activate_item' || type === 'exploration.activate_item') {
     const item = (itemAction.value?.items || explorationItemAction.value?.items || []).find(
-      entry => entry.item_ref === payload.item_ref,
+      entry => itemDockRef(entry) === String(payload.item_ref || ''),
     )
     const aimed = payload.target_id ? ` → ${target}` : ''
     return `${copy.value.activateItem} · ${item?.name || payload.item_ref}${aimed}`
@@ -390,8 +405,8 @@ const dockMode = ref<DockMode>('')
 const inspectedId = ref('')
 
 const castingKey = (spell: RulesetCombatSpell) => String(spell.casting_time || '').trim().toLowerCase().replace(/[\s-]+/g, '_')
-const isBonusSpell = (spell: RulesetCombatSpell) => Boolean(spell.trigger_target_id) || castingKey(spell) === 'bonus_action'
-const isReactionSpell = (spell: RulesetCombatSpell) => castingKey(spell) === 'reaction' && !spell.trigger_target_id
+const isBonusSpell = (spell: RulesetCombatSpell) => castingKey(spell) === 'bonus_action'
+const isReactionSpell = (spell: RulesetCombatSpell) => castingKey(spell) === 'reaction'
 // Spells split by the turn resource they spend; reaction spells are answered
 // through the server's decision prompt instead of being picked here.
 const spellChoices = computed(() => (spellAction.value?.spells || []).filter(spell => (
@@ -431,9 +446,9 @@ const aimedTargetId = computed(() => {
     case 'attack': return selectedTargetId.value
     case 'spell': return selectedSpellTargets.value[0] || ''
     case 'capability': return selectedCapability.value?.requires_target ? capabilityTargetId.value : ''
-    case 'item': return selectedItem.value?.target === 'ally' ? selectedItemTargetId.value : ''
+    case 'item': return itemTakesTarget(selectedItem.value) ? selectedItemTargetId.value : ''
     case 'explore': return explorationTargetId.value
-    case 'explore_item': return ''
+    case 'explore_item': return itemTakesTarget(explorationItem.value) ? explorationItemTargetId.value : ''
     default: return ''
   }
 })
@@ -478,8 +493,10 @@ const dockTargetDistance = computed(() => (
 const grid = useGridCombat({
   combat, moveAction, tokens: battleTokens, currentToken, isOwnTurn, selectDockTab, stage, copy,
   placeable: gridSpellPlaceable,
+  originToken: computed(() => battleTokens.value.find(token => token.id === castOriginId.value) || null),
   t: (key, params) => t(key as never, params as never),
 })
+const teleport = useTeleportCast({ spell: selectedSpell, originActorId: castOriginId, grid: computed(() => grid.isGrid), rangeBase: computed(() => Number(selectedSpell.value?.range_base ?? selectedSpell.value?.range ?? 0)) })
 
 // 区域法术有落点之后还要不要点名？`chosen_subject`（睡眠术的 "of your choice"）
 // 要；火球不要，点名反而会把球锚到那个人脚下。没有落点时才回落到旧写法
@@ -519,7 +536,7 @@ const spellTargetsValid = computed(() => {
   if (spell.area_aim === 'angle' && spell.chosen_subject) return false
   if (spell.area_aim === 'angle' && spellAimDegrees.value === null) return false
   if (spell.resist_choice?.length && !selectedResistType.value) return false
-  if (spell.mode === 'teleport' && !validTeleportDistance()) return false
+  if (spell.mode === 'teleport' && !teleport.valid) return false
   return true
 })
 
@@ -543,9 +560,11 @@ const spellCastPayload = computed<JsonObject | null>(() => {
     origin: grid.originPoint,
     degrees: spellAimDegrees.value,
     resistType: selectedResistType.value,
-    teleportDistance: teleportDistance.value,
+    teleportDistance: teleport.distance, grid: grid.isGrid,
+    teleportCell: teleport.usableCell, teleportPassengers: teleport.usablePassengers,
     spendLuck: declareSpellLuck.value,
     overchannel: declareMaximize.value,
+    originActorId: castOriginId.value,
   })
 })
 
@@ -554,7 +573,7 @@ const spellCastPayload = computed<JsonObject | null>(() => {
 // "有落点，或能选落点且点了目标"就问；两者都没有等于"球在自己脚下"，那是另一件事。
 const spellPreview = useSpellPreview({
   gameKey: computed(() => props.gameKey),
-  payload: computed(() => (grid.originPoint || (grid.canPlace && selectedSpellTargets.value.some(Boolean)) ? spellCastPayload.value : null)),
+  payload: computed(() => ((selectedSpell.value?.mode === 'teleport' || grid.originPoint || (grid.canPlace && selectedSpellTargets.value.some(Boolean))) ? spellCastPayload.value : null)),
   version: computed(() => Number(gameplay.value?.state_version || 0)),
   enabled: computed(() => !busy.value),
   send: (gameKey, intent) => previewRulesetCast(gameKey, intent),
@@ -564,15 +583,16 @@ const previewNames = computed(() => spellPreview.affected.map(id => targetName(i
 
 // 换法术就是换一个形状，旧落点不再代表这次施法；离开卡面同理——移动与落点
 // 共用同一格，不能带着一个已经看不见的落点回去施法（§6 的同一条理由）。
-watch(selectedSpellRef, () => grid.clearPlacement())
-watch(dockMode, mode => { if (mode !== 'spell') grid.clearPlacement() })
+watch(selectedSpellRef, () => { grid.clearPlacement(); castOriginId.value = ''; teleport.reset() })
+watch(dockMode, mode => { if (mode !== 'spell') { grid.clearPlacement(); castOriginId.value = ''; teleport.reset() } })
+watch([() => Boolean(selectedSpell.value), () => grid.isGrid], () => teleport.reset()); watch(castOriginId, () => { grid.clearPlacement(); teleport.clearCell() })
 const dockCost = computed(() => {
   if (dockMode.value === 'attack') return copy.value.action
   if (dockMode.value === 'form') return copy.value.bonus
   if (dockMode.value === 'spell' || dockMode.value === 'explore') {
     const spell = dockMode.value === 'spell' ? selectedSpell.value : explorationSpell.value
     if (!spell) return ''
-    return spell.trigger_target_id ? copy.value.bonus : localizedTerm(spell.casting_time)
+    return localizedTerm(spell.casting_time)
   }
   if (dockMode.value === 'capability') return selectedCapability.value ? capabilityCostLabel(selectedCapability.value) : ''
   if (dockMode.value === 'item') {
@@ -586,7 +606,7 @@ const dockCost = computed(() => {
 const dockNeedsTarget = computed(() => dockMode.value === 'attack'
   || (dockMode.value === 'spell' && spellChoices.value.length > 0 && spellNeedsTargets.value)
   || (dockMode.value === 'capability' && Boolean(selectedCapability.value?.requires_target))
-  || (dockMode.value === 'item' && selectedItem.value?.target === 'ally'))
+  || (dockMode.value === 'item' && itemTakesTarget(selectedItem.value)))
 const canStageDock = computed(() => {
   if (busy.value) return false
   switch (dockMode.value) {
@@ -601,10 +621,9 @@ const canStageDock = computed(() => {
     case 'capability': return Boolean(selectedCapability.value
       && (!selectedCapability.value.requires_target || capabilityTargetId.value)
       && (!selectedCapability.value.payload || capabilityPayloadChoice.value !== ''))
-    case 'item': return Boolean(selectedItem.value
-      && (selectedItem.value.target !== 'ally' || selectedItemTargetId.value))
+    case 'item': return itemReadyToStage(selectedItem.value, selectedItemTargetId.value, selectedItemSpellRef.value)
     case 'explore': return Boolean(explorationSpellRef.value && explorationSlotValid.value)
-    case 'explore_item': return Boolean(explorationItem.value)
+    case 'explore_item': return itemReadyToStage(explorationItem.value, explorationItemTargetId.value, null)
     case 'move': return grid.isGrid ? Boolean(grid.selectedCell) : Boolean(movementDistance.value)
     default: return false
   }
@@ -627,12 +646,12 @@ function openDockMode(mode: DockMode, keepOpen = false): void {
     explorationSpellRef.value = explorationAction.value?.spells?.[0]?.spell_ref || ''
   }
   if (dockMode.value === 'item' && !itemChoices.value.some(
-    item => item.item_ref === selectedItemRef.value,
+    item => itemDockRef(item) === selectedItemKey.value,
   )) {
-    selectedItemRef.value = itemChoices.value[0]?.item_ref || ''
+    selectedItemKey.value = itemDockRef(itemChoices.value[0])
   }
   if (dockMode.value === 'explore_item' && !explorationItem.value) {
-    explorationItemRef.value = explorationItemAction.value?.items?.[0]?.item_ref || ''
+    explorationItemKey.value = itemDockRef(explorationItemAction.value?.items?.[0])
   }
 }
 
@@ -641,10 +660,13 @@ function stageDock(): void {
   if (dockMode.value === 'attack') stageAttack()
   else if (dockMode.value === 'form') stageForm()
   else if (dockMode.value === 'spell') stageSpell()
-  else if (dockMode.value === 'item') stageItem()
+  else if (dockMode.value === 'item') stageItemAction('activate_item', itemAction.value,
+    selectedItem.value, selectedItemTargetId.value,
+    itemSpellFor(selectedItem.value, selectedItemSpellRef.value))
   else if (dockMode.value === 'capability' && selectedCapability.value) stageCapability(selectedCapability.value)
   else if (dockMode.value === 'explore') stageExplorationSpell()
-  else if (dockMode.value === 'explore_item') stageExplorationItem()
+  else if (dockMode.value === 'explore_item') stageItemAction('exploration.activate_item',
+    explorationItemAction.value, explorationItem.value, explorationItemTargetId.value)
   else if (dockMode.value === 'move') stageMove()
 }
 
@@ -652,18 +674,6 @@ function selectDockTab(tab: string): void {
   dockTab.value = tab as typeof dockTab.value
   dockMode.value = tab === 'move' && moveAction.value ? 'move' : ''
 }
-
-// A landed melee hit lets the player add a bonus-action spell before damage;
-// bring that choice forward instead of leaving it behind another tab.
-watch(
-  () => (pendingDecision.value?.kind === 'melee_hit_spell' ? pendingDecision.value.decision_id : ''),
-  (decisionId) => {
-    if (!decisionId) return
-    dockTab.value = 'bonus'
-    openDockMode('spell', true)
-  },
-  { immediate: true },
-)
 
 // Clicking a unit aims every action that can legally reach it, so the choice
 // carries over when the player switches between attack, spell and ability.
@@ -734,7 +744,6 @@ function chooseUsableWeapon(): void {
 function targetsFor(spell?: RulesetCombatSpell): RulesetCombatTarget[] {
   const targets = spellAction.value?.targets || attackAction.value?.targets || []
   if (!spell || !currentActor.value) return targets
-  if (spell.trigger_target_id) return targets.filter(target => target.actor_id === spell.trigger_target_id)
   if (spell.target_scope === 'self') {
     return targets.filter(target => target.actor_id === currentActor.value?.actor_id)
   }
@@ -755,10 +764,7 @@ function targetsFor(spell?: RulesetCombatSpell): RulesetCombatTarget[] {
   return targets.filter(target => beneficial ? allied(target) : !allied(target))
 }
 
-function validTeleportDistance(): boolean {
-  const distance = Number(teleportDistance.value)
-  return Number.isInteger(distance) && distance !== 0
-}
+function onBoardPick(cell: GridCell, atIntersection: boolean): void { if (!teleport.pick(cell)) grid.chooseOrigin(cell, atIntersection) }
 
 function spellTargetOptions(): string[] {
   return targetsFor(selectedSpell.value).map(target => target.actor_id)
@@ -781,7 +787,6 @@ function syncSpellTargets(): void {
   selectedSpellTargetCount.value = 1
   selectedSpellTargets.value = [targetsFor(spell)[0]?.actor_id || '']
   selectedResistType.value = spell?.resist_choice?.[0] || ''
-  teleportDistance.value = ''
 }
 
 // A refresh (the 30 s poll, a teammate's turn) must not throw away what the
@@ -830,13 +835,19 @@ function resetSelections(): void {
   selectedItemTargetId.value = keepOrFirst(
     selectedItemTargetId.value, itemAction.value?.targets || [],
   )
-  if (!itemChoices.value.some(item => item.item_ref === selectedItemRef.value)) {
-    selectedItemRef.value = itemChoices.value[0]?.item_ref || ''
+  explorationItemTargetId.value = keepOrFirst(
+    explorationItemTargetId.value, explorationItemAction.value?.targets || [],
+  )
+  if (!itemChoices.value.some(item => itemDockRef(item) === selectedItemKey.value)) {
+    selectedItemKey.value = itemDockRef(itemChoices.value[0])
+  }
+  if (!itemSpellFor(selectedItem.value, selectedItemSpellRef.value)) {
+    selectedItemSpellRef.value = itemSpells(selectedItem.value).map(itemSpellKey)[0] || ''
   }
   if (!explorationItemAction.value?.items?.some(
-    item => item.item_ref === explorationItemRef.value,
+    item => itemDockRef(item) === explorationItemKey.value,
   )) {
-    explorationItemRef.value = explorationItemAction.value?.items?.[0]?.item_ref || ''
+    explorationItemKey.value = itemDockRef(explorationItemAction.value?.items?.[0])
   }
   syncFormChoice()
   // 恢复原形入口消失后（已经变回来了），下次打开卡片从「变形」开始。
@@ -882,11 +893,12 @@ function clearGameScopedState(): void {
   notice.value = ''
   selectedWeaponId.value = ''
   selectedSpellRef.value = ''
-  selectedItemRef.value = ''
+  selectedItemKey.value = ''
   selectedItemTargetId.value = ''
+  explorationItemTargetId.value = ''
   selectedFormRef.value = ''
   formMode.value = 'assume'
-  explorationItemRef.value = ''
+  explorationItemKey.value = ''
   treasureTableRef.value = ''
   treasureResult.value = ''
   selectedSlot.value = 0
@@ -894,7 +906,7 @@ function clearGameScopedState(): void {
   selectedSpellTargets.value = ['']
   selectedSpellTargetCount.value = 1
   selectedResistType.value = ''
-  teleportDistance.value = ''
+  teleport.reset()
   movementDistance.value = 5
   declareAttackLuck.value = false
   declareTwoHanded.value = false
@@ -1053,30 +1065,20 @@ function stageExplorationSpell(): void {
 }
 
 // Item activation only sends the canonical ref; HP, charges and consumption
-// stay authoritative on the server.
-function stageItem(): void {
-  const actionPayload = itemAction.value
-  const item = selectedItem.value
+// stay authoritative on the server.  `spell` is only attached when the item
+// declares a list -- a potion never "chooses".
+function stageItemAction(
+  type: string, actionPayload: { actor_id?: string } | null | undefined,
+  item: RulesetActivatableItem | null | undefined,
+  targetId: string, spell: { spell: string; slot_level?: number } | null = null,
+): void {
   if (!actionPayload || !item) return
-  const payload: JsonObject = {
-    type: 'activate_item', actor_id: actionPayload.actor_id, item_ref: item.item_ref,
-  }
-  if (item.target === 'ally') {
-    if (!selectedItemTargetId.value) return
-    payload.target_id = selectedItemTargetId.value
-  }
-  stage(payload)
-}
-
-function stageExplorationItem(): void {
-  const actionPayload = explorationItemAction.value
-  const item = explorationItem.value
-  if (!actionPayload || !item) return
-  stage({
-    type: 'exploration.activate_item',
-    actor_id: String(actionPayload.actor_id || ''),
-    item_ref: item.item_ref,
+  const payload = itemActivationPayload({
+    type, actorId: String(actionPayload.actor_id || ''),
+    itemRef: itemDockRef(item), needsTarget: itemTakesTarget(item), targetId,
+    spell: spell?.spell, slotLevel: spell?.slot_level,
   })
+  if (payload) stage(payload)
 }
 
 function stageMove(): void {
@@ -1258,6 +1260,7 @@ onMounted(() => {
 
     <p v-if="busy && !data" class="combat-state" role="status">{{ copy.loading }}</p>
     <p v-if="error" class="combat-error" role="alert">{{ error }}</p>
+    <p v-if="degradedRules.length" class="combat-rules-degraded" role="status">{{ copy.degradedRules.replace('{count}', String(degradedRules.length)) }}</p>
     <CombatLiveBar
       v-if="gameplay"
       :gameplay="gameplay"
@@ -1330,10 +1333,11 @@ onMounted(() => {
               :grid="grid"
               :move-active="dockMode === 'move'"
               :preview-affected="spellPreview.affected"
+              :range-cells="selectedSpell?.mode === 'teleport' ? teleport.rangeCells : undefined" :teleport-cells="selectedSpell?.mode === 'teleport' ? { caster: teleport.usableCell, companions: teleport.usablePassengers } : null"
               @select-token="pickBattleTarget"
               @choose-position="chooseTrackPosition"
               @choose-cell="grid.chooseCell"
-              @pick-cell="(cell, atIntersection) => grid.chooseOrigin(cell, atIntersection)"
+              @pick-cell="onBoardPick"
             />
             <TargetCard :token="cardToken" :distance="cardDistance" :labels="targetCardLabels" />
           </div>
@@ -1354,7 +1358,7 @@ onMounted(() => {
         />
 
         <ActionDock
-          v-if="isOwnTurn && hasTurnActions && (!pendingDecision || pendingDecision.kind === 'melee_hit_spell')"
+          v-if="isOwnTurn && hasTurnActions && !pendingDecision"
           :active-tab="dockTab"
           :own="ownToken"
           :hp-label="copy.hp"
@@ -1521,7 +1525,7 @@ onMounted(() => {
                 <label>{{ copy.spell }}
                   <select v-model="selectedSpellRef">
                     <option v-for="spellItem in spellChoices" :key="spellItem.spell_ref" :value="spellItem.spell_ref">
-                      {{ spellItem.name }} · {{ spellItem.trigger_target_id ? copy.bonus : localizedTerm(spellItem.casting_time) }}
+                      {{ spellItem.name }} · {{ localizedTerm(spellItem.casting_time) }}
                     </option>
                   </select>
                 </label>
@@ -1549,6 +1553,7 @@ onMounted(() => {
                   @toggle="togglePlacement"
                   @clear="grid.clearPlacement()"
                 />
+                <CastOriginSelect v-model="castOriginId" :origins="spellOrigins" />
                 <label v-for="(_entry, index) in (spellNeedsTargets ? selectedSpellTargets : [])" :key="index">
                   {{ copy.target }}{{ selectedSpellTargets.length > 1 ? ` ${index + 1}` : '' }}
                   <select v-model="selectedSpellTargets[index]">
@@ -1562,9 +1567,8 @@ onMounted(() => {
                     <option v-for="kind in selectedSpell.resist_choice" :key="kind" :value="kind">{{ localizedTerm(kind) }}</option>
                   </select>
                 </label>
-                <label v-if="selectedSpell?.mode === 'teleport'">{{ copy.teleportDistance }}
-                  <input v-model.number="teleportDistance" type="number" step="5" />
-                </label>
+                <TeleportControls v-if="selectedSpell?.mode === 'teleport'" :spell="selectedSpell" :grid="grid.isGrid" :teleport="teleport"
+                  :targets="spellAction?.targets || []" :preview-error="spellPreview.error" :preview-pending="spellPreview.loading" />
                 <label v-if="selectedSpell?.lucky_advantage_available" class="declare-toggle">
                   <input v-model="declareSpellLuck" type="checkbox" />
                   <span>{{ copy.luckyAdvantage }}<small>{{ copy.luckyHint }}</small></span>
@@ -1581,19 +1585,15 @@ onMounted(() => {
             <div v-if="dockMode === 'item'" class="mode-panel" data-mode="item" data-testid="combat-item-card">
               <template v-if="itemAction && itemChoices.length">
                 <label>{{ copy.item }}
-                  <select v-model="selectedItemRef">
-                    <option v-for="itemEntry in itemChoices" :key="itemEntry.item_ref" :value="itemEntry.item_ref">
+                  <select v-model="selectedItemKey">
+                    <option v-for="itemEntry in itemChoices" :key="itemDockRef(itemEntry)" :value="itemDockRef(itemEntry)">
                       {{ itemEntry.name }} · {{ itemEntry.cost === 'bonus_action' ? copy.bonus : copy.action }}
                     </option>
                   </select>
                 </label>
-                <label v-if="selectedItem?.target === 'ally'">{{ copy.target }}
-                  <select v-model="selectedItemTargetId">
-                    <option v-for="targetItem in itemAction.targets" :key="targetItem.actor_id" :value="targetItem.actor_id">
-                      {{ targetItem.name }} · {{ targetItem.hp }}/{{ targetItem.max_hp }} HP
-                    </option>
-                  </select>
-                </label>
+                <ItemTargetSelect v-if="itemTakesTarget(selectedItem)" v-model:target="selectedItemTargetId" :label="copy.target" :targets="itemTargetsFor(itemAction.targets, selectedItem)" />
+                <ItemSpellSelect v-if="itemSpells(selectedItem).length" v-model:spell="selectedItemSpellRef" :label="copy.spell" :unit="copy.charges" :level-unit="copy.levelUnit" :spells="itemSpells(selectedItem)" />
+                <p v-if="selectedItem?.spells_pending" class="dock-hint">{{ selectedItem.spells_pending }} {{ copy.pendingSpells }}</p>
               </template>
             </div>
 
@@ -1632,9 +1632,9 @@ onMounted(() => {
                   <option v-for="row in capabilityPayloadOptions()" :key="String(row)" :value="row">{{ row }}</option>
                 </select>
               </label>
-              <label v-else-if="selectedCapability?.payload?.kind === 'uses'">{{ copy.uses }}
-                <select v-model.number="capabilityPayloadChoice" data-testid="capability-payload-uses">
-                  <option v-for="row in capabilityPayloadOptions()" :key="String(row)" :value="row">{{ row }}</option>
+              <label v-else-if="selectedCapability?.payload?.kind === 'uses' || selectedCapability?.payload?.kind === 'item' || selectedCapability?.payload?.kind === 'weapon'">{{ selectedCapability?.payload?.kind === 'item' || selectedCapability?.payload?.kind === 'weapon' ? copy.chooseWeapon : copy.uses }}
+                <select v-model="capabilityPayloadChoice" :data-testid="selectedCapability?.payload?.kind === 'item' ? 'capability-payload-item' : selectedCapability?.payload?.kind === 'weapon' ? 'capability-payload-weapon' : 'capability-payload-uses'">
+                  <option v-for="row in capabilityPayloadOptions()" :key="String(row)" :value="row">{{ capabilityPayloadLabel(row) }}</option>
                 </select>
               </label>
               <label v-if="selectedCapability?.target_kind === 'position'">{{ copy.originDistance }}
@@ -1672,12 +1672,13 @@ onMounted(() => {
 
             <div v-if="dockMode === 'explore_item' && explorationItemAction" class="mode-panel" data-mode="explore_item" data-testid="exploration-item-card">
               <label>{{ copy.item }}
-                <select v-model="explorationItemRef">
-                  <option v-for="itemEntry in explorationItemAction.items" :key="itemEntry.item_ref" :value="itemEntry.item_ref">
+                <select v-model="explorationItemKey">
+                  <option v-for="itemEntry in explorationItemAction.items" :key="itemDockRef(itemEntry)" :value="itemDockRef(itemEntry)">
                     {{ itemEntry.name }}
                   </option>
                 </select>
               </label>
+              <ItemTargetSelect v-if="itemTakesTarget(explorationItem)" v-model:target="explorationItemTargetId" :label="copy.target" :targets="explorationItemAction.targets" />
             </div>
 
             <MoveDock
@@ -1782,6 +1783,7 @@ onMounted(() => {
 .combat-rules-note summary { width: max-content; cursor: pointer; color: #d7b873; }
 .combat-rules-note p { margin: 7px 0 0; line-height: 1.5; }
 .combat-error { margin: 0; padding: 9px 11px; border: 1px solid #b85151; border-radius: 9px; background: rgb(115 28 28 / 25%); color: #ffd6d6; }
+.combat-rules-degraded { margin: 0; padding: 8px 11px; border: 1px solid #8a7038; border-radius: 9px; background: rgb(96 76 24 / 28%); color: #f0dcae; font-size: 13px; }
 .combat-header-tools { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
 .combat-quick-toggle, .combat-refresh-btn { min-height: 34px; padding: 0 11px; border: 1px solid #5a6c7a; border-radius: 999px; background: rgb(18 28 38 / 80%); color: #c7d5de; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
 .combat-quick-toggle.active { border-color: #e4b75e; background: rgb(118 82 24 / 55%); color: #fff0c7; }

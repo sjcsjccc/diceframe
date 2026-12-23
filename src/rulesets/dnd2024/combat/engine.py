@@ -21,33 +21,41 @@ from src.engine.dice_rng import server_rng
 from src.engine.modules import ruleset_runtime
 from src.localization.messages import t
 from src.rulesets.bundle import LoadedRulesetBundle
-from src.rulesets.dnd2024.character.attunement import attuned_refs
+from src.rulesets.dnd2024.character.attunement import attuned_targets
+from src.rulesets.dnd2024.character.item_targets import (
+    apply_live_item_events, sync_item_instance_counter,
+)
+from src.rulesets.dnd2024.character.pact_weapon import pact_weapon_ref
 from src.rulesets.dnd2024.character.health_display import sync_health_display
 from src.rulesets.dnd2024.character.reconciliation import (
     Dnd2024CharacterStateReconciler,
     merge_live_character_projection,
 )
+from src.rulesets.dnd2024.combat.attack_budget import attack_budget
 from src.rulesets.dnd2024.combat.catalog import Dnd2024CombatCatalog
 from src.rulesets.dnd2024.encounters import monster_records
 from src.rulesets.dnd2024.features.combat import spell_slot_count
 from src.rulesets.dnd2024.features.models import SpellSlotCost, TURN_START_TIMING
 from src.rulesets.dnd2024.features import Dnd2024ClassFeatureResolver
 from src.rulesets.dnd2024.features.resources import resource_state
+from src.rulesets.dnd2024.options.values import empty_options_state
 from src.rulesets.dnd2024.play.contracts import EncounterAccess
 from src.rulesets.dnd2024.spells.catalog import Dnd2024SpellCatalog
 import src.rulesets.dnd2024.projections as projections
 from src.rulesets.events import EventBatchError, apply_event_batch, stable_batch_id
-
-
 from .effect_items import ORDER_GM, EffectSource, render_effect
+from .grid_view import tactical_view
 from .statblock import attack_label
 from .availability import CombatAvailabilityMixin
 from .conditions import CombatConditionsMixin
 from .environment import CombatEnvironmentMixin
 from . import spatial
-from .check_modes import condition_check_bonus_rolls, condition_flags, effective_speed
+from .chain_familiar import familiar_attack_events
+from .check_modes import cap_attack_budget, capped_attacks, condition_check_bonus_rolls, condition_flags, economy_base_speed, economy_speed_fields, effective_speed, extra_action_economy_fields
 from .check_windows import CombatCheckWindowsMixin
 from .divine_actions import CombatDivineActionsMixin
+from .gaze_of_two_minds import CombatGazeOfTwoMindsMixin
+from .terrain import reachable_cells
 from . import invocation_effects
 from .stealth_actions import CombatStealthActionsMixin
 from .martial_actions import CombatMartialActionsMixin
@@ -62,19 +70,23 @@ from .primitives import (
     canonical as _canonical,
     current_turn_slot as _current_turn_slot,
     enemy_actor as _enemy_actor,
-    player_actor as _player_actor,
+    player_actor as _player_actor, summon_actor as _summon_actor,
 )
 from .preset_enemies import resolve_preset_enemies
 from .reducer import CombatReducerMixin
 from .resolution import CombatResolutionMixin
 from .spell_resolution import CombatSpellResolutionMixin
 from .spell_repeat import CombatSpellRepeatMixin
+from .species_effects import CombatSpeciesEffectsMixin
+from .turn_start import CombatTurnStartMixin
 from .hit_resolution import CombatHitResolutionMixin
 from .validation import CombatValidationMixin
 from .view import CombatViewMixin
-from .triggered_spells import CombatTriggeredSpellsMixin, hit_spell_decision
+from .triggered_spells import CombatTriggeredSpellsMixin, reject_legacy_hit_windows
+from .hit_triggers import CombatHitTriggersMixin
 from .reaction_spells import CombatReactionSpellsMixin
 from .visibility import public_pending_decisions
+from .area_settlement import zone_expiry_ends_concentration
 
 
 def _death_attunement_events(
@@ -94,11 +106,21 @@ def _death_attunement_events(
         if not newly_dead:
             continue
         dead_uids.add(uid)
-        lost = sorted(attuned_refs(previous) - attuned_refs(canonical))
+        lost = sorted(attuned_targets(previous) - attuned_targets(canonical))
         events.extend(
-            {"type": "unattune_item", "item_ref": ref, "reason": "death"}
+            {"type": "unattune_item", "item_ref": ref.split("@", 1)[0],
+             "instance_id": ref.split("@", 1)[1] if "@" in ref else "",
+             "reason": "death"}
             for ref in lost
         )
+        # 契约刃同样在死亡时结束。reducer 已经把状态清掉了，这条只是补进
+        # ledger：没有它，日志里查不到"为什么这一击不再用魅力"。
+        if pact_weapon_ref(previous) and not pact_weapon_ref(canonical):
+            events.append({
+                "type": "dnd2024.pact_weapon.ended",
+                "actor_id": _player_actor(uid),
+                "reason": "death",
+            })
     return events, dead_uids
 
 
@@ -108,14 +130,17 @@ class Dnd2024CombatEngine(
     # environment rules alongside the sibling stage mixins.
     CombatAvailabilityMixin, CombatConditionsMixin, CombatEnvironmentMixin,
     CombatValidationMixin, CombatResolutionMixin,
-    CombatSpellResolutionMixin, CombatSpellRepeatMixin, CombatHitResolutionMixin,
+    CombatSpellResolutionMixin, CombatSpellRepeatMixin, CombatTurnStartMixin,
+    CombatHitResolutionMixin,
     CombatReducerMixin, CombatViewMixin, CombatTriggeredSpellsMixin,
+    CombatHitTriggersMixin,
     CombatReactionSpellsMixin, CombatCheckWindowsMixin, CombatDivineActionsMixin,
+    CombatGazeOfTwoMindsMixin,
     CombatStealthActionsMixin,
     CombatMartialActionsMixin,
     CombatSupportActionsMixin,
     CombatOngoingEffectsMixin,
-    CombatDefensiveTacticsMixin,
+    CombatDefensiveTacticsMixin, CombatSpeciesEffectsMixin,
 ):
     bundle: LoadedRulesetBundle
     encounter_access: EncounterAccess = field(default_factory=EncounterAccess.blocked)
@@ -152,11 +177,12 @@ class Dnd2024CombatEngine(
         state.setdefault("combat_history", [])
         # AI 队友的权威角色资源挂在 DND 自己的 party 状态下（不进 instance.players）；
         # 旧存档缺省自动补齐，行为不变。
-        state.setdefault("party", {"companions": {}})
+        state.setdefault("party", {"companions": {}, "summons": {}})
         if isinstance(state.get("party"), dict):
             state["party"].setdefault("companions", {})
+            state["party"].setdefault("summons", {})
         else:
-            state["party"] = {"companions": {}}
+            state["party"] = {"companions": {}, "summons": {}}
         state.setdefault("combat", {
             "status": "none", "round": 0, "turn_index": 0,
             "initiative": [], "enemies": {}, "positions": {},
@@ -164,8 +190,14 @@ class Dnd2024CombatEngine(
             # 持握与骑乘是遭遇级状态；旧档没有这两个键时同样安全。
             "hands": {}, "mounted": {},
         })
+        # S0-HT1：旧的专属命中法术/命中选项窗口已退役，见到挂起的旧决策直接拒绝。
+        reject_legacy_hit_windows(state.get("combat"))
         if not isinstance(state.get("combat_history"), list):
             raise CombatIntentError("combat_history must be an array")
+        # 规则选项（桌规）只存与默认值不同的项，所以缺这个键就是"全部默认"：
+        # 旧存档无需迁移，``state_schema_version`` 也不该因此升版——升版会让
+        # 所有旧档走迁移路径，风险比收益大。
+        state.setdefault("options", empty_options_state())
         return state
 
     def initialize_state(self, instance: Any) -> dict[str, Any]:
@@ -177,7 +209,7 @@ class Dnd2024CombatEngine(
             isinstance(schema_version, bool) or schema_version != 1
         ):
             raise CombatIntentError("unsupported D&D 2024 combat state schema")
-        return self._normalize_combat_state(state)
+        return self._normalize_projected_state(instance, state)
 
     def read_state(self, instance: Any) -> dict[str, Any]:
         """Pure read-only state projection: never mutates live authoritative state.
@@ -194,7 +226,7 @@ class Dnd2024CombatEngine(
             isinstance(schema_version, bool) or schema_version != 1
         ):
             raise CombatIntentError("unsupported D&D 2024 combat state schema")
-        return self._normalize_combat_state(raw_state)
+        return self._normalize_projected_state(instance, raw_state)
 
     def validate_intent(self, instance: Any, intent: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -315,6 +347,15 @@ class Dnd2024CombatEngine(
                 "level": str(intent["level"]),
                 "source": "gm",
             })
+        elif intent_type == "combat.set_door":
+            # 门的状态是叠在冻结 board 上的一层：事件只记"哪扇门变成了
+            # 什么"，不重写几何，所以重放不会分叉。
+            events.append({
+                "type": "dnd2024.door.changed",
+                "wall_id": str(intent["wall_id"]),
+                "state": str(intent["state"]),
+                "source": "gm",
+            })
         elif intent_type == "gm_condition":
             # GM 裁定原语：事件形状与法术/特性施加条件完全一致，所以 reducer、
             # 投影与到期逻辑都不需要第二套写法。同一 id 是覆盖写——重复施加
@@ -356,6 +397,8 @@ class Dnd2024CombatEngine(
                 "actor_id": _player_actor(str(intent.get("submitted_by") or "")),
                 "text": str(intent.get("text") or "").strip(),
             })
+        elif intent_type == "familiar_attack":
+            events.extend(familiar_attack_events(self, instance, combat, intent, rng))
         elif intent_type == "attack":
             # 换手只是这一次攻击里附带的一次装备/卸下，所以它和攻击在同一个
             # 批次里结算：事件先落地，攻击按换手之后的手部状态判定。
@@ -389,7 +432,7 @@ class Dnd2024CombatEngine(
             events.extend(self._form_change_events(instance, combat, intent))
         elif intent_type == "escape":
             events.extend(
-                self._escape_events(combat, intent, self._actor_view(instance, combat, actor_id), rng)
+                self._escape_events(instance, combat, intent, self._actor_view(instance, combat, actor_id), rng)
             )
         elif intent_type == "stand_up":
             events.extend(self._stand_up_events(
@@ -406,6 +449,8 @@ class Dnd2024CombatEngine(
                 events.append({"type": "dnd2024.decision.pending", **window})
             else:
                 events.extend(self._spell_events(instance, combat, intent, rng))
+        elif intent_type == "spellcasting":
+            events.extend(self._enemy_spellcasting_events(instance, combat, intent, rng))
         elif intent_type == "activate_item":
             events.extend(self._activate_item_events(instance, combat, intent, rng))
         elif intent_type == "move":
@@ -414,14 +459,14 @@ class Dnd2024CombatEngine(
         elif intent_type in {"dash", "dodge", "disengage"}:
             conversion = self._convert_declaration(instance, combat, intent, actor_id, intent_type)
             if conversion is not None:
-                events.extend(self._convert_spend_events(combat, actor_id, conversion))
+                events.extend(self._convert_spend_events(combat, actor_id, conversion, intent_type))
             events.extend(self._basic_action_events(
                 combat, intent_type, actor_id, spend_action=conversion is None,
             ))
         elif intent_type == "hide":
             conversion = self._convert_declaration(instance, combat, intent, actor_id, intent_type)
             if conversion is not None:
-                events.extend(self._convert_spend_events(combat, actor_id, conversion))
+                events.extend(self._convert_spend_events(combat, actor_id, conversion, intent_type))
             events.extend(self._hide_events(
                 instance, combat, actor_id, rng,
                 intent_id=str(intent.get("intent_id") or ""),
@@ -513,129 +558,18 @@ class Dnd2024CombatEngine(
             _player_actor(str(uid))
             for uid in sorted(getattr(instance, "players", {}) or {})
         ]
-        party = (
-            ruleset_runtime.read_state(instance).get("ruleset_state", {}) or {}
-        ).get("party", {}) or {}
+        party = (ruleset_runtime.read_state(instance) or {}).get("party", {}) or {}
         ids.extend(
             _companion_actor(str(companion_id))
             for companion_id in sorted(party.get("companions", {}) or {})
         )
+        ids.extend(_summon_actor(str(sid)) for sid in sorted(party.get("summons", {}) or {}))
         ids.extend(
             _enemy_actor(str(enemy_id))
             for enemy_id in sorted((combat.get("enemies") or {}))
         )
         return ids
 
-    #: 结束形状的四个"非主动"原因。
-    _SHAPE_EXIT_REASONS = ("death", "incapacitated", "expired", "unavailable")
-
-    def _active_form_payload(self, instance: Any, actor_id: str) -> dict[str, Any] | None:
-        """The stored active shape of one player actor, read without composing a panel."""
-
-        kind, raw_id = _actor_kind(str(actor_id or ""))
-        if kind != "player" or raw_id not in (getattr(instance, "players", {}) or {}):
-            return None
-        forms = _canonical(instance.get_character_sheet(raw_id)).get("forms")
-        active = forms.get("active") if isinstance(forms, dict) else None
-        return active if isinstance(active, dict) else None
-
-    def _shape_exit_events(
-        self, instance: Any, combat: dict[str, Any],
-        pending_events: list[dict[str, Any]] | None = None,
-    ) -> list[dict[str, Any]]:
-        """变形在失能、死亡或到期时结束。
-
-        三个判定都可达：失能与死亡是 `condition.applied` 的结果，到期是逻辑时钟
-        的差。这里挂在**每条意图的公共收尾**上，所以不必等到回合末——SRD 明确
-        说失能/死亡立即结束，`end_turn` 才处理就晚了。
-        """
-
-        events: list[dict[str, Any]] = []
-        pending_events = pending_events or []
-        already_reverted = {
-            str(event.get("actor_id") or "")
-            for event in pending_events
-            if event.get("type") == "dnd2024.form.reverted"
-        }
-        now = self._logical_minutes(instance)
-        for actor_id in self._combat_actor_ids(instance, combat):
-            if actor_id in already_reverted:
-                continue
-            try:
-                view = self._actor_view(instance, combat, actor_id)
-            except CombatIntentError:
-                if self._active_form_payload(instance, actor_id) is not None:
-                    # 存档里的形态引用已经读不出 stat block（目录改名、内容包停用）。
-                    # 视图层按约定拒绝猜一份面板，但留着这条记录，这个角色就做不了
-                    # 任何意图——包括变回原形——轮到他时整桌都走不下去。这里结束它。
-                    events.append({
-                        "type": "dnd2024.form.reverted", "actor_id": actor_id,
-                        "reason": "unavailable",
-                    })
-                continue
-            form = view.get("form_ref")
-            if not form:
-                continue
-            conditions = deepcopy(view.get("conditions") or {})
-            hp = int(view.get("hp", 0) or 0)
-            temp_hp = int(view.get("temp_hp", 0) or 0)
-            for event in pending_events:
-                if str(event.get("target_id") or "") != actor_id:
-                    continue
-                event_type = str(event.get("type") or "")
-                if event_type == "condition.applied":
-                    conditions[str(event.get("condition") or "")] = {}
-                elif event_type == "condition.removed":
-                    conditions.pop(str(event.get("condition") or ""), None)
-                elif event_type == "resource.changed":
-                    resource = str(event.get("resource") or "hp")
-                    if resource == "temp_hp":
-                        temp_hp = max(temp_hp, int(event.get("amount", 0) or 0))
-                        continue
-                    delta = int(event.get("delta", 0) or 0)
-                    if delta < 0 and temp_hp > 0 and not event.get("healing"):
-                        absorbed = min(temp_hp, -delta)
-                        temp_hp -= absorbed
-                        delta += absorbed
-                    next_hp = max(0, min(int(view.get("max_hp", hp) or hp), hp + delta))
-                    if (
-                        next_hp <= 0
-                        and hp > 0
-                        and isinstance(event.get("relentless"), dict)
-                        and not event.get("relentless_deferred")
-                    ):
-                        # 与 reducer 一致：不屈狂暴把这次致命伤挂在决策上，HP 不动。
-                        # 预演若把它当成已经落地，形态会在 HP 根本没降时被结束。
-                        continue
-                    hp = next_hp
-                    if hp <= 0:
-                        conditions["unconscious"] = {}
-                    elif delta > 0:
-                        conditions.pop("unconscious", None)
-                        conditions.pop("stable", None)
-                elif event_type == "dnd2024.death_save.resolved":
-                    if event.get("dead"):
-                        conditions["dead"] = {}
-                    elif event.get("stable"):
-                        conditions["stable"] = {}
-            if "dead" in conditions:
-                reason = "death"
-            elif any(
-                self._condition_implies_incapacitated(str(condition_id))
-                for condition_id in conditions
-            ):
-                reason = "incapacitated"
-            else:
-                assumed = int(view.get("form_assumed_at_minute", 0) or 0)
-                hours = int(view.get("form_duration_hours", 0) or 0)
-                if hours <= 0 or now < assumed + hours * 60:
-                    continue
-                reason = "expired"
-            events.append({
-                "type": "dnd2024.form.reverted", "actor_id": actor_id,
-                "reason": reason,
-            })
-        return events
     def add_player_to_active_combat(
         self, instance: Any, user_id: str, *, rng: Any | None = None,
     ) -> dict[str, Any]:
@@ -800,6 +734,8 @@ class Dnd2024CombatEngine(
             derived, dead_uids = _death_attunement_events(
                 before_characters, updated["characters"],
             )
+            emitted = updated.pop("emitted_events", None)
+            derived = [*(emitted if isinstance(emitted, list) else ()), *derived]
             if derived:
                 result_batch["events"] = [*result_batch["events"], *derived]
                 for entry in reversed(ledger):
@@ -808,16 +744,14 @@ class Dnd2024CombatEngine(
                         break
             ruleset_state = updated["ruleset_state"]
             ruleset_state["version"] = updated["version"]
-            from src.commands.state_items import (
-                remove_destroyed_item,
-                take_from_inventory,
-            )
-
             updated_sheets: dict[str, dict[str, Any]] = {}
             for uid, canonical in updated["characters"].items():
                 existing = deepcopy(instance.get_character_sheet(uid))
                 projection = merge_live_character_projection(existing, self._project_character(canonical))
                 existing.update(projection)
+                # conjure 在 canonical 根上领了 inst 号：live 计数器立刻追上，
+                # 否则战斗后新获得的真实物品可能复用同一个 id。
+                sync_item_instance_counter(existing, canonical)
                 if uid in dead_uids:
                     # 死亡清空同调后 AC 必须立刻回落到未同调值，不能等下一次
                     # 换装或休息才纠正。名字索引必须覆盖全部 locale，否则旧
@@ -830,24 +764,11 @@ class Dnd2024CombatEngine(
                     Dnd2024CharacterStateReconciler(
                         self.bundle, locale_bundles=locale_bundles,
                     ).reconcile(existing, frozenset({"equipment"}))
-                for event in result_batch.get("events") or []:
-                    if (
-                        str(event.get("type") or "") == "dnd2024.item.consumed"
-                        and str(event.get("actor_id") or "") == f"player:{uid}"
-                    ):
-                        for _ in range(int(event.get("amount", 1) or 1)):
-                            taken = take_from_inventory(existing, "", str(event["item_ref"]))
-                            if taken is None:
-                                raise EventBatchError(
-                                    f"item is no longer carried: {event['item_ref']}"
-                                )
-                    elif (
-                        str(event.get("type") or "") == "dnd2024.item.destroyed"
-                        and str(event.get("actor_id") or "") == f"player:{uid}"
-                    ):
-                        # canonical 已按 ref 摘除，live 背包/装备行必须同步清理，
-                        # 否则下一次 reconcile 会把行重新写回 canonical。
-                        remove_destroyed_item(existing, str(event["item_ref"]))
+                # canonical 已按实例摘除/扣减；live 背包/装备行必须同步清理，
+                # 否则下一次 reconcile 会把行重新写回 canonical。
+                apply_live_item_events(
+                    existing, result_batch.get("events") or [], f"player:{uid}",
+                )
                 sync_health_display(existing, canonical)
                 updated_sheets[uid] = existing
             ruleset_runtime.replace_state(instance, ruleset_state)
@@ -886,16 +807,57 @@ class Dnd2024CombatEngine(
             }
         return blocks
 
+    def _reachable_projection(
+        self, instance: Any, combat: dict[str, Any], actor_id: str,
+    ) -> dict[str, Any]:
+        """The cells the acting token can still walk to this turn, with prices.
+
+        A derived projection: computed per request, never stored, never emitted
+        as an event.  It exists because the client used to approximate it
+        (``battleView.ts::gridReachableCells``) and then treat the approximation
+        as a click gate — so the client refused moves the server accepts.  The
+        server's own answer is the only one that may gate a click.
+
+        Only the acting token gets one: every other token's reachable set is a
+        different turn's question, and paying for a board search per actor per
+        request would buy nothing a client renders.
+        """
+
+        if not actor_id:
+            return {}
+        economy = combat.get("economy") or {}
+        budget = int(economy.get("movement", 0) or 0)
+        if budget <= 0:
+            return {}
+        actor = self._base_actor_view(instance, combat, actor_id)
+        cells = reachable_cells(
+            combat, actor_id,
+            budget_ft=budget,
+            approach_sources=self._restriction_sources(
+                actor.get("conditions") or {}, "cannot_approach_source",
+            ),
+            instance=instance,
+        )
+        return {
+            "budget_ft": budget,
+            # 键格式与前端 ``gridCellKey``（``${x},${y}``）一致：这是同一张表
+            # 的两个读者，不是两种坐标语言。空集合也必须返回，否则被泥地或
+            # 恐慌困住的角色会被前端误判成"服务端未投影"而回退到本地近似。
+            "cells": {f"{x},{y}": cost for (x, y), cost in sorted(cells.items())},
+        }
+
     def gameplay_view(
         self, instance: Any, viewer_id: str = "", viewer_is_gm: bool = True,
     ) -> dict[str, Any]:
         state = self.read_state(instance)
         combat = state["combat"]
         grid = spatial.is_grid(combat)
-        actors: list[dict[str, Any]] = []
+        actors: list[dict[str, Any]] = []; party_views: list[dict[str, Any]] = []
         if combat.get("status") == "active":
             for target in self._all_targets(instance, combat):
                 view = self._actor_view(instance, combat, str(target["actor_id"]))
+                if view.get("side") == "party":
+                    party_views.append(view)
                 actors.append({
                     **target,
                     "armor_class": view["armor_class"],
@@ -903,15 +865,9 @@ class Dnd2024CombatEngine(
                     "conditions": deepcopy(view["conditions"]),
                     "concentration": deepcopy(view.get("concentration")),
                     "death_saves": deepcopy(view.get("death_saves") or {}),
-                    # 职业资源投影永远是一张列表（player / companion 视图给出角色
-                    # 真实条目，enemy 视图没有职业资源，就是空列表）。这里绝不能
-                    # 退回 ``{}``：同一个字段出现两种形状会让客户端把对象当数组用。
+                    # 职业资源投影恒为列表（enemy 无职业资源为空列表，禁止退回 {}）。
                     "class_resources": deepcopy(view.get("class_resources") or []),
-                    "spells": self._spell_statuses(
-                        instance, view, combat.get("economy", {}),
-                        hit_spell_decision(combat, view["actor_id"]),
-                        is_current=view["actor_id"] == self._current_actor(combat),
-                    ),
+                    "spells": self._spell_statuses(instance, view, combat.get("economy", {}), is_current=view["actor_id"] == self._current_actor(combat)),
                     # 坐标 authority 只来自 combat state；场景侧 Token 由应用层
                     # 另出投影，前端不得自行合并两份坐标（workplan §6.10）。
                     **(spatial.actor_view(combat, str(target["actor_id"])) if grid else {}),
@@ -925,6 +881,11 @@ class Dnd2024CombatEngine(
         # 首轮第二个 slot 会把光标停在前一个行动者身上。
         current_slot = _current_turn_slot(combat)
         current_actor_id = str(current_slot["actor_id"]) if current_slot else ""
+        # 派生投影，只给"现在轮到谁"：see ``_reachable_projection``。
+        reachable = (
+            self._reachable_projection(instance, combat, current_actor_id)
+            if grid else {}
+        )
         return {
             "state_schema_version": int(state.get("state_schema_version", 1) or 1),
             "state_version": int(state.get("version", 0) or 0),
@@ -968,7 +929,10 @@ class Dnd2024CombatEngine(
                    if viewer_is_gm else {}),
                 "actors": actors,
                 # grid 才出现；theater 视图保持原有键集合不变。
-                **(spatial.view(combat) if grid else {}),
+                **(tactical_view(combat, party_views) if grid else {}),
+                # 同一条"grid 才出现"：没有可达格时整条键都不出现，不留空壳
+                # （空对象仍在说"这里本来有东西"）。
+                **({"reachable": reachable} if reachable else {}),
             },
             "encounter_presets": self.encounter_presets(),
             # 权威模式投影：前端据此区分“剧情绑定/剧情未准备/自由遭遇”，
@@ -1107,14 +1071,21 @@ class Dnd2024CombatEngine(
             raise CombatIntentError("combat initiative state is invalid")
         return str(slot["actor_id"])
 
-    def _fresh_economy(self, actor: dict[str, Any]) -> dict[str, Any]:
-        base = max(0, int(actor.get("speed", 0) or 0))
+    def _fresh_economy(
+        self, actor: dict[str, Any], *, zone_speed_halved: bool = False,
+    ) -> dict[str, Any]:
         # 速度修正来自条件注册表：speed_zero 压倒修正，其余按 speed_modifier 求和。
-        speed = effective_speed(self.catalog.conditions, actor.get("conditions") or {}, base)
+        conditions = actor.get("conditions") or {}
+        base = economy_base_speed(self.catalog.conditions, conditions, actor)
+        walk = effective_speed(self.catalog.conditions, conditions, max(0, int(actor.get("speed", 0) or 0)), zone_halved=zone_speed_halved)
+        speed = effective_speed(self.catalog.conditions, conditions, base, zone_halved=zone_speed_halved)
         economy = {
             "actor_id": actor["actor_id"], "action": 1, "bonus_action": 1,
             "reaction": 1, "movement": speed, "speed": speed,
-            "attacks_remaining": 0, "disengaged": False,
+            # 速度类型与困难地形免疫随 speed 一起快照、一起消失。
+            **economy_speed_fields(self.catalog.conditions, conditions, speed=walk, actor=actor),
+            **extra_action_economy_fields(self.catalog.conditions, conditions),
+            "attacks_remaining": 0, "pact_attacks_remaining": 0, "disengaged": False,
         }
         # 回合开始窗口属于这个回合，因此随经济预算一起生成、一起消失。
         window = self._turn_start_window(actor)
@@ -1165,22 +1136,27 @@ class Dnd2024CombatEngine(
         # RAW 不叠加、取最大值，见 ``ClassFeatureResolver.attacks_per_action``。
         # Companion 复用玩家职业 Extra Attack 语义（canonical build 相同）；
         # 敌人没有职业等级，恒为 1。
-        if actor["kind"] not in {"player", "companion"}:
-            return 1
-        return self.features.attacks_per_action(actor)
+        class_attacks = self.features.attacks_per_action(actor) if actor["kind"] in {"player", "companion"} else 1
+        return capped_attacks(self.catalog.conditions, actor.get("conditions") or {}, class_attacks)
 
-    def _attack_cost_event(
-        self, combat: dict[str, Any], actor: dict[str, Any], *, resource: str = "",
-        weapon: dict[str, Any] | None = None, attacks_per_action: int = 0,
-        nick_extra: bool = False, free: bool = False, cleave_extra: bool = False,
-    ) -> dict[str, Any]:
+    def _attack_cost_event(self, combat: dict[str, Any], actor: dict[str, Any], *, resource: str = "",
+        verb: str = "attack", attack_action: bool = True, weapon: dict[str, Any] | None = None,
+        attacks_per_action: int = 0, nick_extra: bool = False, free: bool = False,
+        cleave_extra: bool = False) -> dict[str, Any]:
+        # Thirsting/Devouring：这次动作开多少额度、其中多少只能用契约武器花。
+        total, pact_only = attack_budget(
+            self.features, self._feature_character(actor), weapon,
+            attacks_per_action or self._attacks_per_action(actor), kind=str(actor["kind"]),
+        )
+        chosen = resource or self._spend_action_resource(combat, verb=verb)
+        total, pact_only = cap_attack_budget(self.catalog.conditions, actor.get("conditions") or {}, chosen, total, pact_only, combat.get("economy") or {}, attack_action=attack_action)
         return {
             "type": "dnd2024.attack.spent", "actor_id": actor["actor_id"],
             **({"free": True} if free else {}),
-            "resource": resource or self._spend_action_resource(combat),
-            "attacks_per_action": (
-                attacks_per_action or self._attacks_per_action(actor)
-            ),
+            "resource": chosen,
+            "attacks_per_action": total,
+            **({"pact_attacks_per_action": pact_only} if pact_only else {}),
+            **({"pact_weapon": True} if (weapon or {}).get("pact_weapon") else {}),
             # 归约需要知道"这一击用的是不是 Light 武器"，才能回答下一问：
             # "本回合还允许 Light 追加攻击吗"。
             "light_weapon": bool((weapon or {}).get("light")),
@@ -1289,11 +1265,11 @@ class Dnd2024CombatEngine(
         check_bonus_rolls = condition_check_bonus_rolls(
             self.catalog.conditions, target.get("conditions") or {}, "saving_throw", rng,
         )
-        check_bonus = sum(row["roll"] for row in check_bonus_rolls)
         # 光环在受伤结算的这一刻求值：Shield、Uncanny Dodge、Divine Smite
         # 都先改完伤害再来这里，所以四个入口拿到的都是同一份位置与条件。
         aura = self._saving_throw_aura_bonus(instance, combat, target)
-        total = roll + modifier + check_bonus + int(aura["bonus"])
+        check_bonus = sum(row["roll"] for row in check_bonus_rolls)
+        total = roll + modifier + check_bonus + int(aura["bonus"]) + (item_bonus := self._concentration_item_bonus(target))
         success = total >= dc
         events: list[dict[str, Any]] = [{
             "type": "check.resolved", "kind": "concentration", "actor_id": target["actor_id"],
@@ -1301,7 +1277,7 @@ class Dnd2024CombatEngine(
             "natural": roll, "modifier": modifier,
             **({"advantage_sources": advantage_sources} if advantage_sources else {}),
             "check_bonus": check_bonus, "check_bonus_rolls": check_bonus_rolls,
-            "aura_bonus": int(aura["bonus"]), "aura_sources": aura["sources"],
+            "aura_bonus": int(aura["bonus"]), "aura_sources": aura["sources"], **({"item_bonus": item_bonus} if item_bonus else {}),
             "total": total, "target": dc, "success": success,
             "roll_id": f"concentration:{target['actor_id']}:1",
         }]
@@ -1418,6 +1394,12 @@ class Dnd2024CombatEngine(
             reason = ""
             round_expires = zone.get("expires_at_round")
             expires = zone.get("expires_at_minute")
+            legacy = zone.get("rounds_left")
+            if round_expires is None and int(legacy or 0) > 0:
+                # 旧存档：区域只记过按回合扣的倒计时，没有绝对时限，也没留下
+                # 它是第几轮放的——锚不到任何一轮。fail closed：这一批结束它，
+                # 而不是让它永生（一个永不消失的油腻术比少活几轮更糟）。
+                round_expires = round_now
             if (
                 isinstance(round_expires, int) and not isinstance(round_expires, bool)
                 and round_now >= round_expires
@@ -1443,6 +1425,7 @@ class Dnd2024CombatEngine(
                     "type": "dnd2024.zone.removed", "zone_id": zone_id,
                     "reason": reason,
                 })
+                events.extend(zone_expiry_ends_concentration(zone, reason, events))
         return events
     def _self_restoration_choice(
         self, actor: dict[str, Any],
@@ -1485,6 +1468,9 @@ class Dnd2024CombatEngine(
             return companion.setdefault("conditions", {})
         if kind == "enemy":
             return combat["enemies"][raw_id].setdefault("conditions", {})
+        if kind == "summon":
+            summons = snapshot["ruleset_state"].setdefault("party", {}).setdefault("summons", {})
+            return summons[raw_id].setdefault("conditions", {})
         raise EventBatchError("condition target actor is invalid")
 
     def _wears_heavy_armor(self, snapshot: dict[str, Any], actor_id: str) -> bool:
@@ -1504,8 +1490,8 @@ class Dnd2024CombatEngine(
             return False
         equipment = self.features.equipment
         return any(
-            equipment.armor_category(str(ref)) == "heavy"
-            for ref in equipment.equipped_refs(character)
+            equipment.armor_category(ref, base) == "heavy"
+            for ref, base in equipment.equipped_entries(character)
         )
     @staticmethod
     def _last_hostile_defeated(

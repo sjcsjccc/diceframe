@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
+
+from ..timeunits import ROUNDS_PER_MINUTE, duration_turns
 
 
 DICE_RE = re.compile(r"^(\d+)d(\d+)([+-]\d+)?$")
+# 减伤/反击类骰公式必须是纯 NdM（正骰数、正面数、不带加值）。
+NDM_DICE_RE = re.compile(r"^([1-9]\d{0,2})d([1-9]\d{0,3})$")
 # 徒手打击的 canonical 攻击引用：它是每个 player-like actor 的天然攻击能力，
 # 不是捆绑物品，因此没有 "item:" 前缀，也永远不写入 equipment.item_refs。
 UNARMED_STRIKE_REF = "unarmed_strike"
@@ -16,7 +20,7 @@ RAGE_MAX_ROUNDS = 100
 # 掷先攻时可以选择使用的开场能力。声明只能出现在 combat.start 的
 # ``initiative_choices`` 里，且只能表达"用不用"，不能带任何数量或骰值。
 INITIATIVE_CHOICES = frozenset({"uncanny_metabolism", "persistent_rage"})
-# 15 级持久狂怒的狂暴用这个 duration 记账：它不靠每回合续期维持，
+# 15 级的持久狂暴用这个 duration 记账：它不靠每回合续期维持，
 # 只被 Unconscious 与真实穿上重甲提前结束。
 PERSISTENT_RAGE_DURATION = "persistent_rage"
 
@@ -99,7 +103,13 @@ TURN_UNDEAD_DURATION = "turn_undead"
 TURN_UNDEAD_MAX_ROUNDS = 10
 DIVINE_SENSE_CONDITION = "divine_sense"
 DIVINE_SENSE_DURATION = "divine_sense"
-# 神圣武器绑定的是一把具体的武器引用，因此它是"持有者身上 + weapon_ref"的
+# Gaze of Two Minds (S0-F42): a link on the caster that expires at the end of
+# the caster's next turn unless maintained.  The linked creature's id rides on
+# the condition's meta; `caster_next_turn_end` already owns the expiry sweep.
+GAZE_OF_TWO_MINDS_CONDITION = "gaze_of_two_minds"
+GAZE_OF_TWO_MINDS_FEATURE = "gaze_of_two_minds"
+GAZE_OF_TWO_MINDS_DURATION = "caster_next_turn_end"
+# 圣洁武器绑定的是一把具体的武器引用，因此它是"持有者身上 + weapon_ref"的
 # 一段状态，按世界时钟计时（十分钟），也按装备协调结束（不再携带该武器）。
 SACRED_WEAPON_CONDITION = "sacred_weapon"
 SACRED_WEAPON_DURATION = "sacred_weapon"
@@ -147,60 +157,17 @@ INTIMIDATING_PRESENCE_DURATION = "intimidating_presence"
 #: 不复用 ``INTIMIDATING_PRESENCE_DURATION``：那个名字是特性的名字，不是
 #: 时长的名字，借用会让"哪条特性给的"与"持续多久"混成一个键。
 ONE_MINUTE_DURATION = "one_minute"
-#: 一分钟在回合制里是十个自己的回合（与 ``ongoing_effects`` 的 ``minutes * 10``
-#: 同口径），不是十轮——被震慑之类错过的回合不该白送时长。
-ONE_MINUTE_ROUNDS = 10
-#: 码 → 轮数。**这是唯一一张表**：条件记账（``TURNS_SCOPED_DURATIONS``）、
-#: 法术时长（``spells.duration``）都从这里读，不再各解析一遍。
+#: 一分钟在回合制里是十个自己的回合（比值见 ``timeunits.ROUNDS_PER_MINUTE``），
+#: 不是十轮——被震慑之类错过的回合不该白送时长。
+#: 比值只在 ``timeunits`` 定义一次，这里保留旧名字。
+ONE_MINUTE_ROUNDS = ROUNDS_PER_MINUTE
+#: 码 → 轮数。**唯一一张表在 ``timeunits.duration_turns``**：条件记账
+#: （``TURNS_SCOPED_DURATIONS``）、法术时长（``spells.duration``）都从那里读，
+#: 不再各解析一遍。这里保留同名再导出，旧导入路径不变。
 #:
 #: 为什么同一件事有两种拼写：特性目录写 ``one_minute``，法术目录写 ``1_minute``，
 #: 两处都早于这张表。把它们统一成一套要改事件字面（``charm_person`` 的
 #: ``1_hour`` 已经进了用例断言），所以表认两套，写出的仍是内容里那一个。
-_ROUNDS_PER_MINUTE = 10
-_ROUNDS_PER_HOUR = 600
-#: 带数字的 ``n_unit`` 形态，以及目录里 ``"Concentration, up to 1 hour"``
-#: 这类散文。按单位词找、按数字取值：``up to 10 minutes`` 是 100 轮，
-#: ``3 rounds`` 是 3 轮。没有单位词就是"由事件结束"，不是长度。
-_UNIT_RE = re.compile(r"(?<![a-z])(round|minute|min|hour|hr)s?(?![a-z])")
-
-
-def duration_turns(code: str) -> int | None:
-    """How many of the holder's turns a duration code covers.
-
-    ``None`` means "not a length" -- ``concentration``, ``caster_next_turn_end``
-    and friends say *what* ends an effect, not how long it runs.  Callers must
-    treat ``None`` as "no turn counter", never as "zero turns": a counter of 0
-    reads to the expiry sweep as "already over", which is how a condition with
-    a missing deadline would vanish on the turn it was applied.
-
-    Two spellings of one fact are both accepted (``one_minute`` from the feature
-    catalogue, ``1_minute`` from the spell catalogue) because collapsing them
-    would rewrite event text that clients and tests already read.
-    """
-
-    text = str(code or "").strip().lower().replace(" ", "_")
-    if not text:
-        return None
-    if text in _WORDED_DURATIONS:
-        return _WORDED_DURATIONS[text]
-    match = _UNIT_RE.search(text)
-    if not match:
-        return None
-    digits = "".join(ch for ch in text[: match.start()] if ch.isdigit())
-    count = int(digits) if digits else 1
-    unit = match.group(1)
-    if unit == "round":
-        return count
-    if unit in {"minute", "min"}:
-        return count * _ROUNDS_PER_MINUTE
-    return count * _ROUNDS_PER_HOUR
-
-
-_WORDED_DURATIONS: dict[str, int] = {
-    "one_round": 1,
-    "one_minute": ONE_MINUTE_ROUNDS,
-    "one_hour": _ROUNDS_PER_HOUR,
-}
 #: 按回合推进、由条件自己的计数器到期的时长。它是 ``duration_turns`` 的
 #: **子集**：``target_turn_start`` 这类也按回合结束，但由 reducer 的
 #: ``_TURN_SCOPED_DURATIONS`` 处理，不进这张表。
@@ -303,7 +270,77 @@ def current_turn_slot(combat: Mapping[str, Any]) -> dict[str, Any] | None:
     return slots[index]
 
 
-def rider_attack_kind(weapon: dict[str, Any]) -> str:
+def thrown_at_range(weapon: Mapping[str, Any], distance: int | None) -> bool:
+    """Whether this attack uses a weapon's thrown/ranged form beyond its reach.
+
+    Two data shapes carry both a melee reach and a farther form: the combat
+    catalog's melee thrown weapons (``range`` is the reach, ``thrown_range`` is
+    the thrown form) and monster attacks printed "reach 5 ft. or range 20/60
+    ft." (``range`` is the reach, ``ranged`` holds the far form).  Past the
+    reach only the far form is legal, so the distance decides which one the
+    attack is using.  A pure ranged weapon (``ranged: true``) is not a thrown
+    melee weapon and is classified by :func:`weapon_attack_is_ranged`
+    directly; an unknown distance fails closed to the in-hand form.
+
+    This is the single distance exit: :func:`weapon_attack_is_ranged` (and
+    through it :func:`rider_attack_kind` and
+    ``reaction_spells.attack_is_ranged``) delegates every dual-form weapon
+    here, so the riders, the melee/ranged flags and the reaction windows
+    cannot disagree about where the reach ends.
+    """
+
+    ranged = weapon.get("ranged")
+    if bool(weapon.get("unarmed")) or (
+        bool(ranged) and not isinstance(ranged, Mapping)
+    ):
+        return False
+    if isinstance(ranged, Mapping):
+        if int(ranged.get("range") or 0) <= 0:
+            return False
+    elif int(weapon.get("thrown_range") or 0) <= 0:
+        return False
+    if distance is None:
+        return False
+    reach = int(weapon.get("range", 5) or 5)
+    return int(distance) > reach
+
+
+def weapon_attack_is_ranged(
+    weapon: Mapping[str, Any], distance: int | None = None,
+) -> bool:
+    """Whether this weapon attack roll uses a ranged form (S0-RG2/RG3).
+
+    The one classification behind the close-combat gate, Flanking, Brutal
+    Strike's Disadvantage check, :func:`rider_attack_kind` and
+    ``reaction_spells.attack_is_ranged``, so preview, validation, settlement
+    and the reaction windows cannot drift apart.
+
+    Dual-form weapons -- melee thrown weapons (``thrown_range``) and
+    stat-block attacks printed "reach 5 ft. or range 20/60 ft." (``ranged``
+    mapping) -- make a ranged attack only past their reach, asked once through
+    :func:`thrown_at_range`.  A pure ranged weapon (``ranged: true``) is
+    always ranged.  A pure stat-block ranged attack carries ``range`` /
+    ``long_range`` with no ``ranged`` flag at all; melee stat-block attacks
+    reach 5 or 10 feet, so a reach beyond 10 is the ranged form.  Unarmed
+    strikes are always melee, and an unknown distance fails closed to the
+    in-hand (melee) form for dual-form weapons.
+    """
+
+    if bool(weapon.get("unarmed")):
+        return False
+    ranged = weapon.get("ranged")
+    if isinstance(ranged, Mapping):
+        return thrown_at_range(weapon, distance)
+    if bool(ranged):
+        return True
+    if int(weapon.get("thrown_range") or 0) > 0:
+        return thrown_at_range(weapon, distance)
+    return int(weapon.get("range", 5) or 5) > 10
+
+
+def rider_attack_kind(
+    weapon: dict[str, Any], distance: int | None = None,
+) -> str:
     """Which ``attack_kinds`` value this weapon qualifies as.
 
     The three hit riders (Radiant, Divine, Primal) declare overlapping but not
@@ -311,11 +348,59 @@ def rider_attack_kind(weapon: dict[str, Any]) -> str:
     Divine Strike just "a weapon", Primal Strike adds a Beast form's attack.
     Validation and resolution both need the same classification, so it lives
     here rather than being guessed twice.
+
+    ``distance`` makes the in-hand / thrown split positional: a melee weapon
+    with a thrown form (or a stat-block attack with a ranged form) is a
+    ``ranged_weapon`` once the target is beyond its melee reach.  Omitting the
+    distance keeps the in-hand answer (fail closed).  The weapon/ranged
+    question is delegated to :func:`weapon_attack_is_ranged`, so the rider
+    kind and RG2's melee flag always answer the same thing.
     """
 
     if bool(weapon.get("unarmed")):
         return "unarmed_strike"
-    return "ranged_weapon" if bool(weapon.get("ranged")) else "melee_weapon"
+    return (
+        "ranged_weapon" if weapon_attack_is_ranged(weapon, distance)
+        else "melee_weapon"
+    )
+
+
+#: 一条"命中附伤"声明可以点名的攻击种类。取值就是 `rider_attack_kind` 能返回的
+#: 三种，再加上家族名 `weapon`（近战与远程都算，徒手不算）。
+#:
+#: 与 `features/validation.py` 的 `_RIDER_ATTACK_KINDS` 同一个词汇表，但**没有**
+#: 合并成一份：那份属于特性目录，特性包不 import combat 包，反向引入会多一条
+#: 依赖边去换一个四元组。合并留给"特性目录与战斗目录共用词汇"的那一片。
+ATTACK_KINDS = frozenset({
+    "weapon", "melee_weapon", "ranged_weapon", "unarmed_strike", "pact_weapon",
+})
+
+
+def attack_kind_matches(
+    declared: Collection[str], kind: str, *, pact_weapon: bool = False,
+) -> bool:
+    """这次攻击是否落在声明的种类里（命中附伤与命中触发共用一条判据）。
+
+    ``weapon`` 是家族名而不是某一种武器：它覆盖近战与远程，但**不**覆盖徒手
+    ——"attacks with weapons" 在规则里从不包括 Unarmed Strike。``pact_weapon``
+    不是第四种武器：它回答"这次攻击用的这把武器是不是契约武器"，只有武器
+    自身带着服务端标记（``weapon['pact_weapon']``）时才成立。声明为空表示
+    这条附伤没有任何一次命中成立，所以是 ``False`` 而不是"全匹配"。
+
+    ``pact_weapon`` 是通用的攻击类别（Pact of the Blade 的当前契约武器）：
+    它只由调用方传入的 ``pact_weapon`` 事实回答，不从 ``kind`` 推断——契约
+    武器本身仍是一把近战或远程武器。
+    """
+
+    if not declared:
+        return False
+    if kind in declared:
+        return True
+    if pact_weapon and "pact_weapon" in declared:
+        return True
+    return "weapon" in declared and kind != "unarmed_strike"
+
+
 INTENT_TYPES = frozenset({
     "encounter.ready", "encounter.unready", "combat.start", "combat.end", "combat.message",
     # GM 撤销一次待确认的遭遇请求。请求只在等 GM 点头；在点头或摇头之前，
@@ -324,10 +409,15 @@ INTENT_TYPES = frozenset({
     # C2A：GM 声明某个目标当前处于什么掩护等级（剧场模式）。
     "combat.set_cover",
     "combat.set_obscurement",
+    # S0-GEO7 E5：GM 在战斗中途开关一扇门。门是场地事实而不是谁的回合动作，
+    # 所以它读的是墙的稳定身份（canonical_id），不是坐标。
+    "combat.set_door",
     # G16：GM 裁定原语——施加/移除规则书里的状态。法术/特性/物品自己产生的
     # 效应不在施加范围内，但 GM 可以移除它们（清理动作）。
     "gm_condition",
     "attack", "cast_spell", "activate_item", "move", "dash", "dodge", "disengage", "hide", "end_turn",
+    # S0-F35c: the owner forgoes one attack so their chained familiar attacks with its Reaction.
+    "familiar_attack",
     "death_save", "stabilize", "decision.resolve",
     # 一次裸属性检定。成本由调用方声明（可能是动作、附赠动作或免费）：
     # 规则里它既可能是"花动作开锁"，也可能是对抗/失败窗口的一部分。
@@ -346,6 +436,9 @@ INTENT_TYPES = frozenset({
     # S0-MM3c：目标掷一次豁免，失败吃全额、成功吃（数据声明的）半伤。
     # 掷骰由服务端做，客户端只提交动作 id。
     "save_action",
+    # MC-S1：敌人用 stat block 上印刷的施法列表施放法术。与 cast_spell 分开，
+    # 所以不会走玩家法术位/超魔/已知法术规则，也不会误开反制窗口。
+    "spellcasting",
     # S0-MM9B：敌人的形态切换。它不是 Wild Shape——那条是角色级状态（已知形态表、
     # 持续等级/2 小时、写进角色卡），走 class_capability；敌人的形态只是这一场
     # 战斗里的样子（尺寸与速度覆盖），跟着 ``combat["enemies"]`` 生灭。
@@ -360,6 +453,17 @@ INTENT_TYPES = frozenset({
 # 它和其它 pending decision 一样由 resolution 结算、reducer 记账，区别只在
 # 开窗者是 reducer —— 只有它知道"扣完临时 HP 之后是否真的到 0"。
 RELENTLESS_RAGE_DECISION = "relentless_rage"
+# 物种受击反应（'when you take damage'）：伤害已掷出并挂起，等待本人决定
+# 是否花反应减伤/反击。由 reducer 在统一伤害落点开窗，所以豁免、自动、
+# 区域、持续伤害与攻击命中走同一条决策路径。
+SPECIES_DAMAGE_REACTION_DECISION = "species_damage_reaction"
+# 这两个内部键写在伤害事件上：`handled` 表示攻击命中路径已经给过物种反应
+# 窗口（reducer 不再二次开窗），`resolved` 表示这一次挂起的伤害已经结算完毕。
+SPECIES_REACTION_HANDLED_KEY = "species_reaction_handled"
+SPECIES_REACTION_RESOLVED_KEY = "species_reaction_resolved"
+# 命中链（damage_window / savage_attacker / hit_trigger）上的待处理反击：
+# 反击必须等这一击伤害真正提交后才执行，所以随 next_decision 一路传递。
+SPECIES_RETALIATION_KEY = "deferred_species_retaliation"
 # Savage Attacker: offered on a weapon hit, before the damage is revealed, so
 # "use either roll" cannot become "look at the roll, then decide".
 SAVAGE_ATTACKER_DECISION = "savage_attacker"
@@ -400,6 +504,10 @@ def enemy_actor(enemy_id: str) -> str:
     return f"enemy:{enemy_id}"
 
 
+def summon_actor(summon_id: str) -> str:
+    return f"summon:{summon_id}"
+
+
 def actor_kind(actor_id: str) -> tuple[str, str]:
     if actor_id.startswith("player:"):
         return "player", actor_id.removeprefix("player:")
@@ -407,12 +515,17 @@ def actor_kind(actor_id: str) -> tuple[str, str]:
         return "companion", actor_id.removeprefix("companion:")
     if actor_id.startswith("enemy:"):
         return "enemy", actor_id.removeprefix("enemy:")
+    if actor_id.startswith("summon:"):
+        return "summon", actor_id.removeprefix("summon:")
     return "", ""
 
 
 def actor_side(kind: str) -> str:
     """kind → 阵营的统一入口；敌我判断必须基于 side，而不是 kind。"""
-    return {"player": "party", "companion": "party", "enemy": "enemy"}.get(kind, "")
+    return {
+        "player": "party", "companion": "party", "summon": "party",
+        "enemy": "enemy",
+    }.get(kind, "")
 
 
 def roll(formula: str, rng: Any, *, critical: bool = False) -> tuple[int, list[int]]:
@@ -497,12 +610,35 @@ def two_handed_weapon_refs(
     both "may this attack happen" and "does Great Weapon Fighting apply", and a
     second copy would eventually disagree with the first.  The mounted lance
     exception lives here because it is part of the same fact.
+
+    Equipped instances are addressed (``item:<id>@inst-<n>``); both the base
+    ref and the addressed ref are included so callers holding either form
+    agree on the same fact.  Weapon definitions are looked up by base id.
     """
 
     refs: set[str] = set()
-    for raw in actor.get("equipment_refs") or []:
-        ref = str(raw)
-        weapon = weapons.get(ref.removeprefix("item:"))
+    candidates: list[tuple[str, str]] = []
+    for entry in actor.get("equipment_items") or []:
+        if not isinstance(entry, Mapping):
+            continue
+        base = str(entry.get("item_ref") or "")
+        if not base:
+            continue
+        base_item = str(entry.get("base_item_ref") or "")
+        candidates.append((base, base_item))
+        instance_id = str(entry.get("instance_id") or "")
+        if instance_id:
+            candidates.append((f"{base}@{instance_id}", base_item))
+    if not candidates:
+        candidates = [
+            (str(raw), "") for raw in actor.get("equipment_refs") or []
+        ]
+    for ref, base_item_ref in candidates:
+        base = ref.split("@", 1)[0]
+        weapon = weapons.get(base.removeprefix("item:"))
+        if not isinstance(weapon, Mapping) and base_item_ref:
+            # 通用附魔层（Weapon +N）借基座武器的双手属性。
+            weapon = weapons.get(base_item_ref.removeprefix("item:"))
         if not isinstance(weapon, Mapping) or not weapon.get("two_handed"):
             continue
         exception = str(weapon.get("two_handed_exception") or "")
@@ -683,6 +819,37 @@ def trait_params(traits: Any, trait_id: str) -> dict[str, Any]:
 # 花什么成本），数值面在实例（`escape_dc` 来自施加者）。两者缺一不可：
 # 只在注册表写 DC 会让不同擒抱者有同一个 DC，只在实例写又会让"能不能挣脱"
 # 变成施加者的自由裁量。
+def declared_escape(
+    registry: Mapping[str, Any], condition_id: str, instance: Any,
+) -> dict[str, Any] | None:
+    """The condition's escape declaration, narrowed by this application.
+
+    ``escape_checks`` on the applied instance (written from the spell's
+    ``condition.escape_checks`` field) keeps only the declared abilities it
+    names.  A Web or Entangle Restrained can only be left with Strength
+    (Athletics), while the generic Restrained condition also offers Dexterity
+    (Acrobatics).  The cost still comes from the condition registry: the spell
+    says what check frees you, not what action it costs.
+    """
+
+    declared = (registry.get(str(condition_id)) or {}).get("escape")
+    if not isinstance(declared, dict):
+        return None
+    checks = [
+        dict(row) for row in declared.get("checks") or []
+        if isinstance(row, dict)
+    ]
+    data = instance if isinstance(instance, Mapping) else {}
+    only = data.get("escape_checks")
+    if isinstance(only, list) and only:
+        allowed = {str(item) for item in only}
+        checks = [row for row in checks if str(row.get("ability")) in allowed]
+    return {
+        "cost": str(declared.get("cost") or "action"),
+        "checks": checks,
+    }
+
+
 def condition_escapes(
     registry: Mapping[str, Any], conditions: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
@@ -690,26 +857,61 @@ def condition_escapes(
 
     A declaration without ``escape_dc`` on the instance is *not* listed: an
     attempt whose DC nobody declared cannot be made, and inventing one here
-    would be the engine deciding a number the stat block never printed.
+    would be the engine deciding a number the stat block never printed.  The
+    one exception is an application a carried state lets its holder leave for
+    movement alone (``auto_escape``): that path never rolls against the DC, so
+    the row is listed with ``escape_dc: None``.
     """
 
     found: list[dict[str, Any]] = []
     for condition_id, entry in conditions.items():
-        declared = (registry.get(str(condition_id)) or {}).get("escape")
-        if not isinstance(declared, dict):
-            continue
         instance = entry if isinstance(entry, dict) else {}
+        declared = declared_escape(registry, str(condition_id), instance)
+        if declared is None:
+            continue
         dc = instance.get("escape_dc")
         if isinstance(dc, bool) or not isinstance(dc, int) or dc <= 0:
-            continue
+            if auto_escape_for(registry, conditions, str(condition_id), instance) is None:
+                continue
+            dc = None
         found.append({
             "condition": str(condition_id),
-            "cost": str(declared.get("cost") or "action"),
-            "checks": [dict(row) for row in declared.get("checks") or []],
+            "cost": declared["cost"],
+            "checks": declared["checks"],
             "escape_dc": dc,
             "source_actor_id": str(instance.get("source_actor_id") or ""),
         })
     return found
+
+
+def auto_escape_for(
+    registry: Mapping[str, Any], conditions: Mapping[str, Any],
+    condition_id: str, instance: Any,
+) -> dict[str, Any] | None:
+    """The carried grant that lets its holder leave this application for movement.
+
+    Freedom of Movement: "the target can spend 5 feet of movement to
+    automatically escape from nonmagical restraints ... a creature imposing the
+    Grappled condition".  The grant names the conditions it covers; the
+    application decides whether it is nonmagical -- one stamped with
+    ``source_spell_ref`` came from a spell and is not covered.  Returns
+    ``{"condition": <granting state>, "movement_ft": n}`` or ``None``.
+    """
+
+    if isinstance(instance, Mapping) and str(instance.get("source_spell_ref") or ""):
+        return None
+    for code in conditions:
+        declared = (registry.get(str(code)) or {}).get("auto_escape")
+        if not isinstance(declared, Mapping):
+            continue
+        codes = declared.get("conditions")
+        if not isinstance(codes, list) or condition_id not in codes:
+            continue
+        movement = declared.get("movement_ft")
+        if isinstance(movement, bool) or not isinstance(movement, int) or movement <= 0:
+            continue
+        return {"condition": str(code), "movement_ft": movement}
+    return None
 
 
 def stand_up_declaration(
@@ -757,6 +959,44 @@ def save_action_target_ids(payload: Mapping[str, Any]) -> list[str]:
     if isinstance(raw, list) and raw:
         return [str(item) for item in raw]
     return [single] if single else []
+
+
+def designated_unaffected(payload: Mapping[str, Any]) -> list[str]:
+    """The creatures a cast designates as unaffected by its area.
+
+    ``unaffected_ids`` is a list of actor ids (Spirit Guardians: "you can
+    designate creatures to be unaffected by it").  Absent means nobody;
+    anything else must be a list of distinct, non-empty strings -- a malformed
+    list is refused here rather than stored as a zone field no reader can
+    interpret.  The argument is the submitted payload, the same shape the
+    target-list helper reads, so no dispatch switch is added.
+    """
+
+    raw = payload.get("unaffected_ids")
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or any(
+        not isinstance(item, str) or not item for item in raw
+    ):
+        raise CombatIntentError("unaffected_ids must be a list of actor ids")
+    if len(set(raw)) != len(raw):
+        raise CombatIntentError("unaffected_ids must not repeat an actor")
+    return [str(item) for item in raw]
+
+
+def reject_origin_override(payload: Mapping[str, Any], intent_type: str) -> None:
+    """Only a direct ``cast_spell`` may name a spell origin (Gaze of Two Minds).
+
+    Weapons, item activations and class capabilities have no caster-space
+    override; accepting the key there would silently ignore it.
+    """
+
+    if intent_type == "cast_spell":
+        return
+    if payload.get("origin_actor_id") is not None:
+        raise CombatIntentError(
+            "origin_actor_id is only valid for cast_spell intents"
+        )
 
 
 REACTION_KINDS = frozenset({"ac_bonus"})

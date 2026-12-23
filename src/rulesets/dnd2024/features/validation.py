@@ -17,6 +17,8 @@ from src.rulesets.bundle import LoadedRulesetBundle
 from src.rulesets.dnd2024.character.primitives import ABILITY_IDS
 from src.rulesets.dnd2024.progression.catalog import Dnd2024ProgressionCatalog
 
+from .grant_integrity import validate_subclass_grants_resolve
+from . import hit_trigger_contract
 from .models import (
     ClassFeatureDefinition,
     ClassFeatureError,
@@ -56,9 +58,8 @@ _RIDER_PARAMETER_KEYS: dict[str, frozenset[str]] = {
         "primal_strike_dice", "range_bonus_ft", "range_minimum_ft",
     }),
 }
-#: 声明"这次攻击算哪一类"的闭集。``weapon`` 是任意武器攻击（近战或远程），
-#: ``melee_weapon`` 是近战武器，``beast_form`` 是荒野形态的野兽攻击。
-_RIDER_ATTACK_KINDS = frozenset({"weapon", "melee_weapon", "unarmed_strike", "beast_form"})
+#: 声明"这次攻击算哪一类"的闭集：武器/近战武器/徒手/野兽形态/契约武器。
+_RIDER_ATTACK_KINDS = frozenset({"weapon", "melee_weapon", "unarmed_strike", "beast_form", "pact_weapon"})
 _OPEN_HAND_CHOICES = frozenset({"addle", "push", "topple"})
 _RIDER_CONDITION_DURATIONS = frozenset({"attacker_next_turn_start", "target_turn_start"})
 
@@ -224,7 +225,7 @@ def validate_declarations(
         validate_speed_parameters(definition)
         validate_movement_parameters(definition)
         validate_overchannel_parameters(definition)
-        validate_hit_rider_parameters(definition)
+        validate_hit_rider_parameters(definition, combat_conditions=combat_conditions, feature_definitions={item.id: item for item in catalog.features_by_key.values()})
         validate_cunning_strike_parameters(definition, combat_conditions)
         validate_deflect_parameters(definition, known_feature_ids)
         validate_check_modifier_parameters(definition, known_skill_ids)
@@ -239,6 +240,10 @@ def validate_declarations(
                     f"{definition.id} references an undeclared class resource: "
                     f"{definition.resource_id}"
                 )
+    validate_subclass_grants_resolve(
+        catalog.features_by_key.values(), progression_catalog,
+    )
+
 
 def validate_owner_grant(
     definition: ClassFeatureDefinition,
@@ -823,18 +828,20 @@ def validate_overchannel_parameters(definition: ClassFeatureDefinition) -> None:
             f"{sorted(FEATURE_USAGE_SCOPES)}"
         )
 
-def validate_hit_rider_parameters(definition: ClassFeatureDefinition) -> None:
+def validate_hit_rider_parameters(definition: ClassFeatureDefinition, *, combat_conditions: Mapping[str, Any] | None = None, feature_definitions: Mapping[str, ClassFeatureDefinition] | None = None) -> None:
     """Fail closed on every hit-rider declaration this slice consumes.
 
     The check is deliberately strict in both directions: an unknown key
     means the author expected behaviour no code implements, and a missing
     key means the code would read a default the SRD never states.  Both
-    are load-time errors rather than silent no-ops.
+    are load-time errors rather than silent no-ops; hit-trigger parameters
+    (S0-HT1) are shape-validated through the contract reader for any declaration.
     """
 
-    expected = _RIDER_PARAMETER_KEYS.get(definition.id)
-    if expected is None:
+    rules = hit_trigger_contract.hit_trigger_rider_rules(definition.id, definition.parameters, _RIDER_PARAMETER_KEYS.get(definition.id))
+    if rules is None:
         return
+    expected, optional = rules
     # 延迟导入：``combat.catalog`` 经物品声明回到 character 包，模块级导入
     # 会把 features <-> character 变成环。这里只在加载期各声明校验时读一次
     # 两个闭集，不承担运行时职责。
@@ -849,8 +856,8 @@ def validate_hit_rider_parameters(definition: ClassFeatureDefinition) -> None:
             f"{definition.id} does not support {', '.join(unknown)}"
         )
     # A separate next-attack effect is optional for declarations that only
-    # grant a persistent success condition.
-    optional = {"on_success_attack_condition"} if definition.id == "stunning_strike" else set()
+    # grant a persistent success condition; contract-module optional blocks
+    # (upgrade pointers, invocation status/preconditions) are optional too.
     missing = sorted(expected - set(parameters) - optional)
     if missing:
         raise ClassFeatureError(
@@ -923,11 +930,12 @@ def validate_hit_rider_parameters(definition: ClassFeatureDefinition) -> None:
         dice("extra_damage")
         one_of("extra_damage_type", DAMAGE_TYPES)
         id_list("attack_kinds", _RIDER_ATTACK_KINDS)
-    elif feature_id in {"divine_strike", "primal_strike"}:
+    elif feature_id in hit_trigger_contract.HIT_TRIGGER_RIDER_IDS:
         dice("damage_dice")
         id_list("damage_types", DAMAGE_TYPES)
         flag("once_per_turn")
         id_list("attack_kinds", _RIDER_ATTACK_KINDS)
+        hit_trigger_contract.validate_hit_trigger_declaration(feature_id, parameters, DICE_RE, combat_conditions or {}, feature_definitions or {})
     elif feature_id == "potent_spellcasting":
         value = parameters["cantrip_source_class"]
         if not isinstance(value, str) or not value.startswith("class:"):
@@ -943,6 +951,8 @@ def validate_hit_rider_parameters(definition: ClassFeatureDefinition) -> None:
         dice("primal_strike_dice")
         positive_int("range_bonus_ft")
         positive_int("range_minimum_ft")
+    elif hit_trigger_contract.hit_trigger_rider_rules(feature_id, parameters, None):
+        hit_trigger_contract.validate_hit_trigger_declaration(feature_id, parameters, DICE_RE, combat_conditions or {}, feature_definitions or {})
 
 #: 诡诈打击的效果 id 与各自的参数键。成本、豁免属性、条件、时长全部逐
 #: 效果读，所以"每个效果的键集"本身就是契约：多一个键说明作者期待了没有

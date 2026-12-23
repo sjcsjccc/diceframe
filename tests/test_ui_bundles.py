@@ -1,0 +1,773 @@
+"""Tests for decoupled Frontend UI Bundle hot-update and local-edit protection."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+from pathlib import Path
+import zipfile
+
+from aiohttp import FormData, web
+from aiohttp.test_utils import TestClient, TestServer
+import pytest
+
+from src.webui.routes.pages import register_pages
+from src.webui.routes.ui_bundles import UI_BUNDLE_MANAGER_KEY, register_ui_bundles
+from src.webui.services.ui_bundles import UI_API_CONTRACT_VERSION, UiBundleManager
+
+
+def _make_bundle_zip(
+    bundle_id: str,
+    version: str,
+    *,
+    index_html: str = "<!doctype html><title>Bundle</title>",
+    api_contract_version: int = UI_API_CONTRACT_VERSION,
+    extra_files: dict[str, bytes] | None = None,
+    tamper_checksum: bool = False,
+) -> bytes:
+    files: dict[str, bytes] = {
+        "index.html": index_html.encode("utf-8"),
+        "assets/app-123.js": b"console.log('ok');",
+        "ui-manifest.json": json.dumps({
+            "id": bundle_id,
+            "version": version,
+            "api_contract_version": api_contract_version,
+            "source": "official",
+        }).encode("utf-8"),
+    }
+    if extra_files:
+        files.update(extra_files)
+    sums = {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
+    if tamper_checksum:
+        sums["index.html"] = "0" * 64
+    files["sha256sums.json"] = json.dumps(sums).encode("utf-8")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for rel, content in files.items():
+            zf.writestr(rel, content)
+    return buf.getvalue()
+
+
+async def _make_client(tmp_path: Path) -> tuple[TestClient, UiBundleManager, Path]:
+    builtin_v2 = tmp_path / "static-v2"
+    builtin_v3 = tmp_path / "static-v3"
+    (builtin_v3 / "assets").mkdir(parents=True)
+    builtin_v2.mkdir(parents=True)
+    (builtin_v3 / "index.html").write_text("<!doctype html><title>Builtin V3</title>", encoding="utf-8")
+    (builtin_v3 / "assets" / "index-builtin.js").write_text("window.__v='builtin';", encoding="utf-8")
+
+    data_dir = tmp_path / "data"
+    manager = UiBundleManager(data_dir, builtin_v3)
+
+    app = web.Application()
+    app["static_v2_dir"] = builtin_v2
+    app[UI_BUNDLE_MANAGER_KEY] = manager
+    register_pages(app)
+    register_ui_bundles(app)
+
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    return client, manager, builtin_v3
+
+
+@pytest.mark.asyncio
+async def test_hot_install_and_serve_without_restart(tmp_path: Path) -> None:
+    client, _mgr, _builtin = await _make_client(tmp_path)
+    try:
+        # Initially serves builtin static-v3
+        r0 = await client.get("/v3-preview/")
+        assert r0.status == 200
+        assert "Builtin V3" in await r0.text()
+
+        # Upload bundle 3.1.0
+        form = FormData()
+        form.add_field("file", _make_bundle_zip("ui-3.1.0", "3.1.0", index_html="<title>Hot 3.1.0</title>"), filename="ui-3.1.0.zip")
+        r_install = await client.post("/api/system/ui-bundle/install", data=form, headers={"X-TRPG-Confirm": "true"})
+        assert r_install.status == 200
+        payload = await r_install.json()
+        assert payload["ok"] is True
+        assert payload["active_id"] == "ui-3.1.0"
+
+        # Immediately serves new bundle on next request (zero restart!)
+        r1 = await client.get("/v3-preview/")
+        assert r1.status == 200
+        assert "Hot 3.1.0" in await r1.text()
+
+        # Rollback restores builtin cleanly
+        r_rb = await client.post("/api/system/ui-bundle/rollback", headers={"X-TRPG-Confirm": "true"})
+        assert r_rb.status == 200
+        r2 = await client.get("/v3-preview/")
+        assert "Builtin V3" in await r2.text()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_local_ai_modification_detected_and_backed_up(tmp_path: Path) -> None:
+    client, manager, _builtin = await _make_client(tmp_path)
+    try:
+        # Install clean 3.1.0
+        form1 = FormData()
+        form1.add_field("file", _make_bundle_zip("ui-3.1.0", "3.1.0", index_html="<title>Clean 3.1.0</title>"), filename="ui-3.1.0.zip")
+        assert (await client.post("/api/system/ui-bundle/install", data=form1, headers={"X-TRPG-Confirm": "true"})).status == 200
+
+        # Simulate user / AI editing the active bundle locally
+        active_index = manager.resolve_active_dir() / "index.html"
+        active_index.write_text("<title>My AI Custom UI</title>", encoding="utf-8")
+        (manager.resolve_active_dir() / "custom-ai-notes.txt").write_text("tweaked", encoding="utf-8")
+
+        # Status must report dirty modifications
+        st = await (await client.get("/api/system/ui-bundle/status")).json()
+        assert st["modification_check"]["dirty"] is True
+        assert "index.html" in st["modification_check"]["modified_files"]
+        assert "custom-ai-notes.txt" in st["modification_check"]["added_files"]
+
+        # Installing 3.2.0 without on_conflict MUST fail closed with 409
+        form2 = FormData()
+        form2.add_field("file", _make_bundle_zip("ui-3.2.0", "3.2.0", index_html="<title>Official 3.2.0</title>"), filename="ui-3.2.0.zip")
+        r_conflict = await client.post("/api/system/ui-bundle/install", data=form2, headers={"X-TRPG-Confirm": "true"})
+        assert r_conflict.status == 409
+        conflict_data = await r_conflict.json()
+        assert conflict_data["error_code"] == "LOCAL_MODIFICATIONS_DETECTED"
+        assert "index.html" in conflict_data["modification_check"]["modified_files"]
+
+        # Installing with on_conflict=backup_and_replace snapshots custom UI & activates 3.2.0
+        form3 = FormData()
+        form3.add_field("on_conflict", "backup_and_replace")
+        form3.add_field("file", _make_bundle_zip("ui-3.2.0", "3.2.0", index_html="<title>Official 3.2.0</title>"), filename="ui-3.2.0.zip")
+        r_ok = await client.post("/api/system/ui-bundle/install", data=form3, headers={"X-TRPG-Confirm": "true"})
+        assert r_ok.status == 200
+        ok_data = await r_ok.json()
+        backup_id = ok_data["backup_id"]
+        assert backup_id and backup_id.startswith("custom-backup-")
+        assert "Official 3.2.0" in await (await client.get("/v3-preview/")).text()
+
+        # User can switch right back to their AI-customized backup!
+        r_back = await client.post(
+            "/api/system/ui-bundle/activate",
+            json={"bundle_id": backup_id},
+            headers={"X-TRPG-Confirm": "true"},
+        )
+        assert r_back.status == 200
+        assert "My AI Custom UI" in await (await client.get("/v3-preview/")).text()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_rejects_incompatible_contract_and_path_traversal(tmp_path: Path) -> None:
+    client, _mgr, _builtin = await _make_client(tmp_path)
+    try:
+        # Incompatible API contract version -> 409
+        form_bad_ver = FormData()
+        form_bad_ver.add_field(
+            "file",
+            _make_bundle_zip("ui-9.0.0", "9.0.0", api_contract_version=UI_API_CONTRACT_VERSION + 5),
+            filename="ui-9.0.0.zip",
+        )
+        r_ver = await client.post("/api/system/ui-bundle/install", data=form_bad_ver, headers={"X-TRPG-Confirm": "true"})
+        assert r_ver.status == 409
+        assert (await r_ver.json())["error_code"] == "INCOMPATIBLE_API_CONTRACT"
+
+        # Path traversal entry -> 400
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("../escape.txt", "evil")
+            zf.writestr("index.html", "hi")
+        form_evil = FormData()
+        form_evil.add_field("file", buf.getvalue(), filename="evil.zip")
+        r_evil = await client.post("/api/system/ui-bundle/install", data=form_evil, headers={"X-TRPG-Confirm": "true"})
+        assert r_evil.status == 400
+        assert (await r_evil.json())["error_code"] == "UNSAFE_ARCHIVE_ENTRY"
+
+        # Tampered checksum -> 400
+        form_tamper = FormData()
+        form_tamper.add_field("file", _make_bundle_zip("ui-tamper", "1.0.0", tamper_checksum=True), filename="tamper.zip")
+        r_tamper = await client.post("/api/system/ui-bundle/install", data=form_tamper, headers={"X-TRPG-Confirm": "true"})
+        assert r_tamper.status == 400
+        assert (await r_tamper.json())["error_code"] == "CHECKSUM_MISMATCH"
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_remote_ui_check_download_and_conflict_staging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from src.webui.routes.ui_bundles import UI_BUNDLE_REMOTE_KEY
+    from src.webui.services.system import NoReleaseError, is_newer_version
+    from src.webui.services.ui_bundles import UiBundleRemoteUpdater
+
+    builtin_v2 = tmp_path / "static-v2"
+    builtin_v3 = tmp_path / "static-v3"
+    builtin_v2.mkdir(parents=True)
+    builtin_v3.mkdir(parents=True)
+    (builtin_v3 / "index.html").write_text("<title>Builtin</title>", encoding="utf-8")
+
+    manager = UiBundleManager(tmp_path / "data", builtin_v3)
+    zip_320 = _make_bundle_zip("ui-3.2.0", "3.2.0", index_html="<title>Remote 3.2.0</title>")
+
+    async def fake_fetch_ui(mirrors, repo, include_prerelease, *, proxy_url="", require_ui_prefix=True):
+        return (
+            {
+                "tag_name": "ui-v3.2.0",
+                "name": "UI v3.2.0",
+                "body": "- Crisp update",
+                "html_url": "https://github.com/diceframe/diceframe/releases/tag/ui-v3.2.0",
+                "published_at": "2026-12-14T00:00:00Z",
+                "prerelease": False,
+                "assets": [
+                    {
+                        "name": "DiceFrame-ui-v3.2.0.zip",
+                        "browser_download_url": "https://example.invalid/DiceFrame-ui-v3.2.0.zip",
+                        "size": len(zip_320),
+                    }
+                ],
+            },
+            {"mode": "mirror", "mirror_name": "TestMirror"},
+        )
+
+    class FakeMirrors:
+        async def download_to_file(self, url, dest, *, max_bytes, on_progress=None, resolve=False):
+            Path(dest).write_bytes(zip_320)
+            if on_progress:
+                on_progress(len(zip_320), len(zip_320))
+            return SimpleNamespace(ok=True, mirror_name="TestMirror", error="")
+
+    remote = UiBundleRemoteUpdater(
+        manager,
+        config_state=lambda: {"update_channel": "stable"},
+        fetch_release=fake_fetch_ui,
+        is_newer=is_newer_version,
+        no_release_error_type=NoReleaseError,
+        mirrors=lambda: FakeMirrors(),
+    )
+
+    app = web.Application()
+    app["static_v2_dir"] = builtin_v2
+    app[UI_BUNDLE_MANAGER_KEY] = manager
+    app[UI_BUNDLE_REMOTE_KEY] = remote
+    register_pages(app)
+    register_ui_bundles(app)
+
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    try:
+        # Install 3.1.0 then locally modify it so remote 3.2.0 triggers conflict staging
+        manager.install_zip(_make_bundle_zip("ui-3.1.0", "3.1.0", index_html="<title>Local 3.1.0</title>"))
+        (manager.resolve_active_dir() / "index.html").write_text("<title>AI Edited 3.1.0</title>", encoding="utf-8")
+
+        chk = await (await client.get("/api/system/ui-bundle/check")).json()
+        assert chk["ok"] is True
+        assert chk["update_available"] is True
+        assert chk["latest_version"] == "3.2.0"
+        assert chk["has_local_modifications"] is True
+
+        dl = await (await client.post("/api/system/ui-bundle/download", json={}, headers={"X-TRPG-Confirm": "true"})).json()
+        assert dl["ok"] is True
+
+        # Wait briefly for background download task to hit conflict state
+        for _ in range(30):
+            st = await (await client.get("/api/system/ui-bundle/status")).json()
+            if st["remote_download"]["state"] in {"conflict", "done", "failed"}:
+                break
+            await asyncio.sleep(0.05)
+
+        assert st["remote_download"]["state"] == "conflict"
+        assert st["remote_download"]["needs_conflict_confirm"] is True
+
+        # Confirm backup & apply staged without redownloading
+        applied = await (
+            await client.post("/api/system/ui-bundle/apply-staged", json={"on_conflict": "backup_and_replace"}, headers={"X-TRPG-Confirm": "true"})
+        ).json()
+        assert applied["ok"] is True
+        assert applied["active_id"] == "ui-3.2.0"
+        assert applied["backup_id"] and applied["backup_id"].startswith("custom-backup-")
+        assert "Remote 3.2.0" in await (await client.get("/v3-preview/")).text()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_silent_auto_sync_applies_clean_and_pauses_on_dirty_signature(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from src.webui.services.system import NoReleaseError, is_newer_version
+    from src.webui.services.ui_bundles import UiBundleRemoteUpdater
+
+    builtin_v3 = tmp_path / "static-v3"
+    builtin_v3.mkdir(parents=True)
+    (builtin_v3 / "index.html").write_text("<title>Builtin</title>", encoding="utf-8")
+
+    manager = UiBundleManager(tmp_path / "data", builtin_v3)
+    zip_320 = _make_bundle_zip("ui-3.2.0", "3.2.0", index_html="<title>Silent 3.2.0</title>")
+    zip_330 = _make_bundle_zip("ui-3.3.0", "3.3.0", index_html="<title>Silent 3.3.0</title>")
+    current_payload = {"tag": "ui-v3.2.0", "zip": zip_320}
+    download_calls = 0
+
+    async def fake_fetch_ui(mirrors, repo, include_prerelease, *, proxy_url="", require_ui_prefix=True):
+        return (
+            {
+                "tag_name": current_payload["tag"],
+                "name": current_payload["tag"],
+                "body": "",
+                "html_url": "https://github.com/diceframe/diceframe/releases",
+                "published_at": "2026-12-20T00:00:00Z",
+                "prerelease": False,
+                "assets": [
+                    {
+                        "name": f"DiceFrame-{current_payload['tag']}.zip",
+                        "browser_download_url": f"https://example.invalid/DiceFrame-{current_payload['tag']}.zip",
+                        "size": len(current_payload["zip"]),
+                    }
+                ],
+            },
+            {"mode": "mirror", "mirror_name": "TestMirror"},
+        )
+
+    class FakeMirrors:
+        async def download_to_file(self, url, dest, *, max_bytes, on_progress=None, resolve=False):
+            nonlocal download_calls
+            download_calls += 1
+            Path(dest).write_bytes(current_payload["zip"])
+            if on_progress:
+                on_progress(len(current_payload["zip"]), len(current_payload["zip"]))
+            return SimpleNamespace(ok=True, mirror_name="TestMirror", error="")
+
+    remote = UiBundleRemoteUpdater(
+        manager,
+        config_state=lambda: {"update_channel": "stable"},
+        fetch_release=fake_fetch_ui,
+        is_newer=is_newer_version,
+        no_release_error_type=NoReleaseError,
+        mirrors=lambda: FakeMirrors(),
+    )
+
+    # 1. Clean active bundle -> silently downloaded & force-applied immediately
+    outcome = await remote.auto_sync_once()
+    assert outcome == "applied"
+    assert manager.status()["active_id"] == "ui-3.2.0"
+    assert remote.download_status()["auto_applied"] is True
+    assert "Silent 3.2.0" in (manager.resolve_active_dir() / "index.html").read_text(encoding="utf-8")
+
+    # 2. User edits local file -> signature mismatch -> pauses & stages without overwriting
+    (manager.resolve_active_dir() / "index.html").write_text("<title>User Custom</title>", encoding="utf-8")
+    current_payload["tag"] = "ui-v3.3.0"
+    current_payload["zip"] = zip_330
+
+    outcome2 = await remote.auto_sync_once()
+    assert outcome2 == "conflict"
+    assert manager.status()["active_id"] == "ui-3.2.0"
+    assert "User Custom" in (manager.resolve_active_dir() / "index.html").read_text(encoding="utf-8")
+    dl_status = remote.download_status()
+    assert dl_status["needs_conflict_confirm"] is True
+    assert "index.html" in (dl_status["modification_report"] or {}).get("modified_files", [])
+
+    # 3. Repeated sync for same dirty release does NOT redownload staged archive
+    calls_before = download_calls
+    assert await remote.auto_sync_once() == "conflict"
+    assert download_calls == calls_before
+
+
+@pytest.mark.asyncio
+async def test_silent_auto_sync_network_failure_and_incompatible_contract(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from src.webui.services.system import NoReleaseError, is_newer_version
+    from src.webui.services.ui_bundles import UiBundleRemoteUpdater
+
+    builtin_v3 = tmp_path / "static-v3"
+    builtin_v3.mkdir(parents=True)
+    (builtin_v3 / "index.html").write_text("<title>Builtin</title>", encoding="utf-8")
+
+    manager = UiBundleManager(tmp_path / "data", builtin_v3)
+    zip_future = _make_bundle_zip("ui-9.0.0", "9.0.0", api_contract_version=UI_API_CONTRACT_VERSION + 3)
+    mode = {"fail_download": True}
+
+    async def fake_fetch_ui(mirrors, repo, include_prerelease, *, proxy_url="", require_ui_prefix=True):
+        return (
+            {
+                "tag_name": "ui-v9.0.0",
+                "name": "UI v9.0.0",
+                "body": "",
+                "html_url": "https://github.com/diceframe/diceframe/releases",
+                "published_at": "2026-12-20T00:00:00Z",
+                "prerelease": False,
+                "assets": [
+                    {
+                        "name": "DiceFrame-ui-v9.0.0.zip",
+                        "browser_download_url": "https://example.invalid/DiceFrame-ui-v9.0.0.zip",
+                        "size": len(zip_future),
+                    }
+                ],
+            },
+            {"mode": "mirror", "mirror_name": "TestMirror"},
+        )
+
+    class FakeMirrors:
+        async def download_to_file(self, url, dest, *, max_bytes, on_progress=None, resolve=False):
+            if mode["fail_download"]:
+                return SimpleNamespace(ok=False, mirror_name="TestMirror", error="network timeout")
+            Path(dest).write_bytes(zip_future)
+            return SimpleNamespace(ok=True, mirror_name="TestMirror", error="")
+
+    remote = UiBundleRemoteUpdater(
+        manager,
+        config_state=lambda: {"update_channel": "stable"},
+        fetch_release=fake_fetch_ui,
+        is_newer=is_newer_version,
+        no_release_error_type=NoReleaseError,
+        mirrors=lambda: FakeMirrors(),
+    )
+
+    # Network failure during silent sync returns retryable_error and stays quiet (state=idle)
+    assert await remote.auto_sync_once() == "retryable_error"
+    st = remote.download_status()
+    assert st["state"] == "idle"
+    assert st["error"] == ""
+    assert "network timeout" in st["last_auto_error"]
+
+    # Incompatible API contract returns incompatible and is remembered so future polls skip it
+    mode["fail_download"] = False
+    assert await remote.auto_sync_once() == "incompatible"
+    assert await remote.auto_sync_once() == "incompatible"
+
+
+@pytest.mark.asyncio
+async def test_remote_ui_bundle_rejects_truncated_download(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from src.webui.services.system import NoReleaseError, is_newer_version
+    from src.webui.services.ui_bundles import UiBundleRemoteUpdater
+
+    builtin_v3 = tmp_path / "static-v3"
+    builtin_v3.mkdir(parents=True)
+    (builtin_v3 / "index.html").write_text("<title>Builtin</title>", encoding="utf-8")
+
+    manager = UiBundleManager(tmp_path / "data", builtin_v3)
+    full_zip = _make_bundle_zip("ui-3.2.0", "3.2.0", index_html="<title>Remote 3.2.0</title>")
+    truncated = full_zip[:-10]
+
+    async def fake_fetch_ui(mirrors, repo, include_prerelease, *, proxy_url="", require_ui_prefix=True):
+        return (
+            {
+                "tag_name": "ui-v3.2.0",
+                "name": "UI v3.2.0",
+                "body": "",
+                "html_url": "https://github.com/diceframe/diceframe/releases",
+                "published_at": "2026-12-14T00:00:00Z",
+                "prerelease": False,
+                "assets": [{
+                    "name": "DiceFrame-ui-v3.2.0.zip",
+                    "browser_download_url": "https://example.invalid/DiceFrame-ui-v3.2.0.zip",
+                    "size": len(full_zip),
+                }],
+            },
+            {"mode": "mirror", "mirror_name": "TestMirror"},
+        )
+
+    class FakeMirrors:
+        async def download_to_file(self, url, dest, *, max_bytes, on_progress=None, resolve=False):
+            Path(dest).write_bytes(truncated)
+            if on_progress:
+                on_progress(len(truncated), len(full_zip))
+            return SimpleNamespace(ok=True, mirror_name="TestMirror", error="")
+
+    remote = UiBundleRemoteUpdater(
+        manager,
+        config_state=lambda: {"update_channel": "stable"},
+        fetch_release=fake_fetch_ui,
+        is_newer=is_newer_version,
+        no_release_error_type=NoReleaseError,
+        mirrors=lambda: FakeMirrors(),
+    )
+    await remote.start_download()
+    await remote._task
+    status = remote.download_status()
+    assert status["state"] == "failed"
+    assert "size mismatch" in status["error"].lower()
+    assert manager.status()["active_id"] in {"", None, "builtin"}
+
+
+@pytest.mark.asyncio
+async def test_root_serves_v3_default_and_legacy_route_injects_sunset_banner(tmp_path: Path) -> None:
+    builtin_v2 = tmp_path / "static-v2"
+    builtin_v3 = tmp_path / "static-v3"
+    (builtin_v2 / "assets").mkdir(parents=True)
+    (builtin_v3 / "assets").mkdir(parents=True)
+    (builtin_v2 / "index.html").write_text("<!doctype html><html><body><div id='app'>V2</div></body></html>", encoding="utf-8")
+    (builtin_v3 / "index.html").write_text("<!doctype html><html><body><div id='app'>V3 Default</div></body></html>", encoding="utf-8")
+    (builtin_v3 / "assets" / "app-v3.js").write_text("console.log('v3');", encoding="utf-8")
+
+    manager = UiBundleManager(tmp_path / "data", builtin_v3)
+    app = web.Application()
+    app["static_v2_dir"] = builtin_v2
+    app[UI_BUNDLE_MANAGER_KEY] = manager
+    register_pages(app)
+    register_ui_bundles(app)
+
+    async with TestClient(TestServer(app)) as client:
+        # Root and /player and /login default to V3
+        for path in ("/", "/player", "/login"):
+            resp = await client.get(path)
+            assert resp.status == 200
+            assert "V3 Default" in await resp.text()
+            assert resp.headers["Cache-Control"] == "no-cache"
+
+        # Root /assets/* serves V3 immutable hashed assets and blocks traversal
+        asset_resp = await client.get("/assets/app-v3.js")
+        assert asset_resp.status == 200
+        assert asset_resp.headers["Cache-Control"] == "public, max-age=31536000, immutable"
+        assert "console.log('v3')" in await asset_resp.text()
+        assert (await client.get("/assets/..%2Findex.html")).status in (403, 404)
+
+        # Hot-installing a bundle immediately updates / as well as /v3-preview/
+        form = FormData()
+        form.add_field("file", _make_bundle_zip("ui-3.5.0", "3.5.0", index_html="<title>Hot Root 3.5</title>"), filename="ui-3.5.0.zip")
+        assert (await client.post("/api/system/ui-bundle/install", data=form, headers={"X-TRPG-Confirm": "true"})).status == 200
+        assert "Hot Root 3.5" in await (await client.get("/")).text()
+
+        # /legacy redirects to /legacy/
+        redir = await client.get("/legacy", allow_redirects=False)
+        assert redir.status == 302
+        assert redir.headers["Location"] == "/legacy/"
+
+        # /legacy/ serves frozen V2 with non-dismissible sunset banner (zh & en)
+        legacy_zh = await client.get("/legacy/", headers={"Accept-Language": "zh-CN,zh;q=0.9"})
+        assert legacy_zh.status == 200
+        body_zh = await legacy_zh.text()
+        assert "df-legacy-sunset-bar" in body_zh
+        assert 'href="/"' in body_zh
+        assert "切回新版 V3" in body_zh
+        assert "<div id='app'>V2</div>" in body_zh
+
+        legacy_en = await client.get("/legacy/", headers={"Accept-Language": "en-US,en;q=0.9"})
+        assert legacy_en.status == 200
+        body_en = await legacy_en.text()
+        assert "Switch back to V3" in body_en
+
+
+@pytest.mark.asyncio
+async def test_root_falls_back_to_v2_when_static_v3_is_absent(tmp_path: Path) -> None:
+    builtin_v2 = tmp_path / "static-v2"
+    builtin_v2.mkdir(parents=True)
+    (builtin_v2 / "index.html").write_text("<!doctype html><body>V2 Fallback</body>", encoding="utf-8")
+
+    app = web.Application()
+    app["static_v2_dir"] = builtin_v2
+    register_pages(app)
+
+    async with TestClient(TestServer(app)) as client:
+        resp = await client.get("/")
+        assert resp.status == 200
+        assert "V2 Fallback" in await resp.text()
+
+
+def test_app_upgrade_resets_and_removes_clean_external_bundle(tmp_path: Path) -> None:
+    from scripts import build_ui_bundle
+
+    builtin_v3 = tmp_path / "static-v3"
+    builtin_v3.mkdir(parents=True)
+    (builtin_v3 / "index.html").write_text("<title>Builtin V3</title>", encoding="utf-8")
+    build_ui_bundle.write_builtin_manifest(builtin_v3)
+    data_dir = tmp_path / "data"
+
+    old = UiBundleManager(data_dir, builtin_v3, app_version="5.0.1")
+    assert old.reconcile_app_version() == "unchanged"
+    old.install_zip(_make_bundle_zip("ui-3.1.0", "3.1.0", index_html="<title>Old UI</title>"))
+    assert old.status()["active_id"] == "ui-3.1.0"
+
+    upgraded = UiBundleManager(data_dir, builtin_v3, app_version="5.0.2")
+    assert upgraded.reconcile_app_version() == "reset_to_builtin"
+    status = upgraded.status()
+    assert status["active_id"] == "builtin"
+    assert status["previous_id"] == "builtin"
+    assert "Builtin V3" in (upgraded.resolve_active_dir() / "index.html").read_text(encoding="utf-8")
+    assert all(item["id"] != "ui-3.1.0" for item in status["bundles"])
+    assert not (data_dir / "ui_bundles" / "ui-3.1.0").exists()
+
+    restart = UiBundleManager(data_dir, builtin_v3, app_version="5.0.2")
+    assert restart.reconcile_app_version() == "unchanged"
+    restart.install_zip(_make_bundle_zip("ui-3.1.5", "3.1.5", index_html="<title>Older UI</title>"))
+    again = UiBundleManager(data_dir, builtin_v3, app_version="5.0.2")
+    assert again.reconcile_app_version() == "unchanged"
+    assert again.status()["active_id"] == "ui-3.1.5"
+
+    next_upgrade = UiBundleManager(data_dir, builtin_v3, app_version="5.0.3")
+    assert next_upgrade.reconcile_app_version() == "reset_to_builtin"
+    assert next_upgrade.status()["active_id"] == "builtin"
+    assert not (data_dir / "ui_bundles" / "ui-3.1.5").exists()
+
+
+def test_app_upgrade_preserves_modified_external_bundle_for_manual_use(tmp_path: Path) -> None:
+    from scripts import build_ui_bundle
+
+    builtin_v3 = tmp_path / "static-v3"
+    builtin_v3.mkdir(parents=True)
+    (builtin_v3 / "index.html").write_text("<title>Builtin V3</title>", encoding="utf-8")
+    build_ui_bundle.write_builtin_manifest(builtin_v3)
+    data_dir = tmp_path / "data"
+
+    old = UiBundleManager(data_dir, builtin_v3, app_version="5.0.1")
+    old.install_zip(_make_bundle_zip("ui-3.1.0", "3.1.0", index_html="<title>Old UI</title>"))
+    (old.resolve_active_dir() / "index.html").write_text("<title>My Custom UI</title>", encoding="utf-8")
+
+    upgraded = UiBundleManager(data_dir, builtin_v3, app_version="5.0.2")
+    assert upgraded.reconcile_app_version() == "reset_to_builtin"
+    status = upgraded.status()
+    assert status["active_id"] == "builtin"
+    assert status["previous_id"] == "ui-3.1.0"
+    assert (data_dir / "ui_bundles" / "ui-3.1.0").is_dir()
+    assert any(item["id"] == "ui-3.1.0" for item in status["bundles"])
+
+    restart = UiBundleManager(data_dir, builtin_v3, app_version="5.0.2")
+    assert restart.reconcile_app_version() == "unchanged"
+    restart.activate("ui-3.1.0")
+    assert "My Custom UI" in (restart.resolve_active_dir() / "index.html").read_text(encoding="utf-8")
+
+    next_upgrade = UiBundleManager(data_dir, builtin_v3, app_version="5.0.3")
+    assert next_upgrade.reconcile_app_version() == "reset_to_builtin"
+    assert next_upgrade.status()["active_id"] == "builtin"
+    assert (data_dir / "ui_bundles" / "ui-3.1.0").is_dir()
+
+
+def test_prune_old_bundles_keeps_active_previous_and_custom_backups(tmp_path: Path) -> None:
+    builtin_v3 = tmp_path / "static-v3"
+    builtin_v3.mkdir(parents=True)
+    (builtin_v3 / "index.html").write_text("<title>Builtin V3</title>", encoding="utf-8")
+    data_dir = tmp_path / "data"
+    manager = UiBundleManager(data_dir, builtin_v3, app_version="5.0.2")
+
+    manager.install_zip(_make_bundle_zip("ui-3.1.0", "3.1.0"))
+    manager.install_zip(_make_bundle_zip("ui-3.2.0", "3.2.0"))
+    latest = manager.install_zip(_make_bundle_zip("ui-3.3.0", "3.3.0"))
+    assert latest["active_id"] == "ui-3.3.0"
+    assert latest["previous_id"] == "ui-3.2.0"
+    ids = {item["id"] for item in latest["bundles"]}
+    assert ids == {"builtin", "ui-3.2.0", "ui-3.3.0"}
+    assert not (data_dir / "ui_bundles" / "ui-3.1.0").exists()
+
+    (manager.resolve_active_dir() / "index.html").write_text("<title>Edited 3.3.0</title>", encoding="utf-8")
+    installed = manager.install_zip(
+        _make_bundle_zip("ui-3.4.0", "3.4.0"), on_conflict="backup_and_replace",
+    )
+    backup_id = installed["backup_id"]
+    assert backup_id and backup_id.startswith("custom-backup-")
+    status = manager.status()
+    assert status["active_id"] == "ui-3.4.0"
+    assert any(item["id"] == backup_id for item in status["bundles"])
+    assert any(item["id"] == "ui-3.3.0" for item in status["bundles"])
+    assert all(item["id"] != "ui-3.2.0" for item in status["bundles"])
+
+
+def test_legacy_pointer_without_app_version_resets_external_bundle(tmp_path: Path) -> None:
+    from scripts import build_ui_bundle
+
+    builtin_v3 = tmp_path / "static-v3"
+    builtin_v3.mkdir(parents=True)
+    (builtin_v3 / "index.html").write_text("<title>Builtin V3</title>", encoding="utf-8")
+    build_ui_bundle.write_builtin_manifest(builtin_v3)
+    data_dir = tmp_path / "data"
+
+    legacy = UiBundleManager(data_dir, builtin_v3)
+    legacy.install_zip(_make_bundle_zip("ui-3.1.0", "3.1.0", index_html="<title>Old UI</title>"))
+    pointer_path = data_dir / "ui_bundles" / "active.json"
+    pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+    pointer.pop("app_version", None)
+    pointer_path.write_text(json.dumps(pointer), encoding="utf-8")
+
+    upgraded = UiBundleManager(data_dir, builtin_v3, app_version="5.0.2")
+    assert upgraded.reconcile_app_version() == "reset_to_builtin"
+    assert upgraded.status()["active_id"] == "builtin"
+    assert upgraded.status()["previous_id"] == "builtin"
+    assert not (data_dir / "ui_bundles" / "ui-3.1.0").exists()
+
+
+def test_builtin_manifest_uses_single_package_version(tmp_path: Path) -> None:
+    from scripts import build_ui_bundle
+    from src.webui.services.ui_bundles import UI_API_CONTRACT_VERSION
+
+    builtin_v3 = tmp_path / "static-v3"
+    builtin_v3.mkdir(parents=True)
+    (builtin_v3 / "index.html").write_text("<title>Builtin V3</title>", encoding="utf-8")
+    manifest_path = build_ui_bundle.write_builtin_manifest(builtin_v3)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    package_version = build_ui_bundle.package_ui_version()
+
+    assert manifest == {
+        "id": "builtin",
+        "version": package_version,
+        "api_contract_version": UI_API_CONTRACT_VERSION,
+        "source": "builtin",
+    }
+    assert build_ui_bundle.API_CONTRACT_VERSION == UI_API_CONTRACT_VERSION
+    assert build_ui_bundle.resolve_ui_version(package_version) == package_version
+    with pytest.raises(SystemExit):
+        build_ui_bundle.resolve_ui_version("9.9.9")
+
+    manager = UiBundleManager(tmp_path / "data", builtin_v3)
+    assert manager.status()["active_version"] == package_version
+
+
+@pytest.mark.asyncio
+async def test_remote_update_does_not_downgrade_newer_builtin_manifest(tmp_path: Path) -> None:
+    from scripts import build_ui_bundle
+    from src.webui.services.system import NoReleaseError, is_newer_version
+    from src.webui.services.ui_bundles import UiBundleRemoteUpdater
+
+    builtin_v3 = tmp_path / "static-v3"
+    builtin_v3.mkdir(parents=True)
+    (builtin_v3 / "index.html").write_text("<title>Builtin V3</title>", encoding="utf-8")
+    build_ui_bundle.write_builtin_manifest(builtin_v3)
+    manager = UiBundleManager(tmp_path / "data", builtin_v3)
+
+    async def fake_fetch_ui(mirrors, repo, include_prerelease, *, proxy_url="", require_ui_prefix=True):
+        return (
+            {
+                "tag_name": "ui-v3.1.0",
+                "name": "UI v3.1.0",
+                "body": "",
+                "html_url": "https://github.com/diceframe/diceframe/releases/tag/ui-v3.1.0",
+                "published_at": "2026-12-20T00:00:00Z",
+                "prerelease": False,
+                "assets": [{
+                    "name": "DiceFrame-ui-v3.1.0.zip",
+                    "browser_download_url": "https://example.invalid/DiceFrame-ui-v3.1.0.zip",
+                    "size": 1,
+                }],
+            },
+            {"mode": "mirror", "mirror_name": "TestMirror"},
+        )
+
+    remote = UiBundleRemoteUpdater(
+        manager,
+        config_state=lambda: {"update_channel": "stable"},
+        fetch_release=fake_fetch_ui,
+        is_newer=is_newer_version,
+        no_release_error_type=NoReleaseError,
+    )
+    result = await remote.check_update(include_prerelease=False)
+    assert result["current_version"] == build_ui_bundle.package_ui_version()
+    assert result["update_available"] is False
+
+
+def test_app_upgrade_keeps_external_bundle_newer_than_builtin(tmp_path: Path) -> None:
+    from scripts import build_ui_bundle
+
+    builtin_v3 = tmp_path / "static-v3"
+    builtin_v3.mkdir(parents=True)
+    (builtin_v3 / "index.html").write_text("<title>Builtin V3</title>", encoding="utf-8")
+    build_ui_bundle.write_builtin_manifest(builtin_v3)
+    data_dir = tmp_path / "data"
+
+    previous = UiBundleManager(data_dir, builtin_v3, app_version="5.0.2")
+    previous.install_zip(_make_bundle_zip("ui-3.3.0", "3.3.0", index_html="<title>Newer UI</title>"))
+    assert previous.status()["active_id"] == "ui-3.3.0"
+
+    upgraded = UiBundleManager(data_dir, builtin_v3, app_version="5.0.3")
+    assert upgraded.reconcile_app_version() == "kept_external"
+    assert upgraded.status()["active_id"] == "ui-3.3.0"
+    assert "Newer UI" in (upgraded.resolve_active_dir() / "index.html").read_text(encoding="utf-8")
+
+    restart = UiBundleManager(data_dir, builtin_v3, app_version="5.0.3")
+    assert restart.reconcile_app_version() == "unchanged"
+    assert restart.status()["active_id"] == "ui-3.3.0"

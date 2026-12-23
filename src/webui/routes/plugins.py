@@ -7,7 +7,7 @@ from aiohttp import web
 from src.plugin_host.package_limits import MAX_PLUGIN_PACKAGE_BYTES
 from src.plugin_host.runtime_protocol import PluginInvocationError, PluginProtocolError
 from src.webui.errors import error_payload
-from src.webui.routes._common import _get_api, _require_confirmed_request
+from src.webui.routes._common import _get_api, _require_confirmed_request, content_disposition_attachment
 from src.webui.services.modules import ModuleInUse
 from src.localization.messages import t
 from src.webui.viewer import viewer_for
@@ -59,7 +59,8 @@ async def api_plugin_detail(request: web.Request) -> web.Response:
 
 async def api_plugin_docs(request: web.Request) -> web.Response:
     try:
-        result = _get_api(request).read_plugin_docs(request.match_info["plugin_id"])
+        locale = str(request.query.get("locale") or "").strip()
+        result = _get_api(request).read_plugin_docs(request.match_info["plugin_id"], locale=locale)
     except KeyError as exc:
         return _failure("webui.routes.plugins.plugin_not_found", exc, code="plugin_not_found", status=404)
     return web.json_response(result, status=200 if result.get("ok") else 404)
@@ -382,7 +383,7 @@ async def api_plugin_export(request: web.Request) -> web.Response:
     return web.Response(
         body=result["payload"],
         content_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": content_disposition_attachment(filename, fallback="content-pack.dfplugin")},
     )
 
 _PLUGIN_ASSET_CONTENT_TYPES = {

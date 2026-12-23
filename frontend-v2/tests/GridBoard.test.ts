@@ -22,7 +22,7 @@ import type { BattlefieldLabels } from '../src/features/rulesets/dnd2024/combat/
 function token(id: string, x: number, y: number, extra: Partial<BattleToken> = {}): BattleToken {
   return {
     id, name: id, side: id.startsWith('enemy:') ? 'enemy' : 'ally',
-    hp: 10, maxHp: 10, hpRatio: 1, conditions: [],
+    hp: 10, maxHp: 10, hpRatio: 1, tempHp: 0, conditions: [],
     coord: { x, y }, footprint: { w: 1, h: 1 }, zoneIds: [],
     isCurrent: false, isDefeated: false, isDying: false, isOwn: false,
     ...extra,
@@ -265,5 +265,73 @@ describe('GridBoard', () => {
     expect(wrapper.find('[data-token="player:a"] .grid-token-preview-ring').exists()).toBe(false)
     expect(wrapper.find('[data-token="enemy:b"] .grid-token-preview-ring').exists()).toBe(true)
     expect(wrapper.find('[data-token="enemy:b"] .grid-token-zone-ring').exists()).toBe(false)
+  })
+
+  it('paints the declared range and refuses clicks outside it while placing', async () => {
+    const wrapper = mountBoard({
+      placement: { armed: true, origin: null, overlay: null },
+      rangeCells: new Set(['4,4', '0,0']),
+      rangeGates: true,
+    })
+
+    // 射程格只是提示层：照着服务端给的格子画，自己不是一个可点层。
+    const rings = wrapper.findAll('[data-range-cell]')
+    expect(rings.map(ring => ring.attributes('data-range-cell')).sort()).toEqual(['0,0', '4,4'])
+    expect(rings[0]!.attributes('pointer-events')).toBe('none')
+
+    // 射程外：灰掉并且点了不 emit（只灰不禁会放过点击）。
+    const far = wrapper.get('[data-place-cell="9,9"]')
+    expect(far.classes()).toContain('grid-placement-cell-disabled')
+    expect(far.attributes('role')).toBeUndefined()
+    expect(far.attributes('tabindex')).toBeUndefined()
+    await far.trigger('click')
+    expect(wrapper.emitted('pickCell')).toBeUndefined()
+
+    // 射程内：照常点击照常 emit。
+    await wrapper.get('[data-place-cell="4,4"]').trigger('click')
+    expect(wrapper.emitted('pickCell')).toEqual([[{ x: 4, y: 4 }, false]])
+    wrapper.unmount()
+  })
+
+  it('leaves the whole board clickable when gating is on but no range is declared', async () => {
+    const wrapper = mountBoard({
+      placement: { armed: true, origin: null, overlay: null },
+      rangeGates: true,
+    })
+
+    // 没有 rangeCells 就不该编造一个空射程把整块板锁死。
+    expect(wrapper.findAll('.grid-placement-cell-disabled')).toHaveLength(0)
+    await wrapper.get('[data-place-cell="9,9"]').trigger('click')
+    expect(wrapper.emitted('pickCell')).toEqual([[{ x: 9, y: 9 }, false]])
+    wrapper.unmount()
+  })
+
+  it('draws the teleport picker and only the chosen teleport marks when asked', async () => {
+    const wrapper = mountBoard({
+      teleportCells: {
+        caster: { x: 6, y: 5 },
+        companions: [
+          { actorId: 'player:ally', cell: { x: 7, y: 5 } },
+          { actorId: 'player:bard', cell: null },
+        ],
+      },
+    })
+
+    expect(wrapper.find('.grid-cell-layer-teleport').exists()).toBe(true)
+    expect(wrapper.findAll('[data-teleport-pick-cell]')).toHaveLength(100)
+    await wrapper.get('[data-teleport-pick-cell="3,2"]').trigger('click')
+    expect(wrapper.emitted('pickCell')).toEqual([[{ x: 3, y: 2 }, false]])
+
+    expect(wrapper.get('[data-teleport-cell="caster"]').attributes('x')).toBe(String(6 * 40 + 3))
+    expect(wrapper.get('[data-teleport-cell="player:ally"]').attributes('x')).toBe(String(7 * 40 + 3))
+    // A companion without a chosen cell gets no mark yet.
+    expect(wrapper.find('[data-teleport-cell="player:bard"]').exists()).toBe(false)
+    expect(wrapper.get('.grid-teleport-marks').attributes('pointer-events')).toBe('none')
+    wrapper.unmount()
+
+    const plain = mountBoard()
+    expect(plain.find('[data-teleport-pick-cell]').exists()).toBe(false)
+    expect(plain.find('[data-teleport-cell]').exists()).toBe(false)
+    plain.unmount()
   })
 })

@@ -9,6 +9,7 @@ from src.rulesets.events import EventBatchError
 
 from . import spatial
 from .reducer_common import EventHandler, ReduceContext
+from .zone_walls import WALL_CHANNEL_FIELDS
 # ``position_delta`` 是几何读法（feet + away_from 与 positions 的关系），所以它
 # 住在 spatial；这里保留原名导出，旧的导入点不必改。
 from .spatial import position_delta
@@ -31,12 +32,37 @@ def _reduce_movement_granted(
         }
 
 
+def _record_diagonal_steps(
+    combat: dict[str, Any], actor_id: str, event: dict[str, Any],
+) -> None:
+    """Advance the turn's diagonal count for a *chosen* step.
+
+    A forced move is pushed, not walked: it is priced by the ruler, so it must
+    not make the creature's next diagonal dearer.  Neither does a move by
+    somebody other than the acting creature -- ``economy`` belongs to the turn's
+    actor, and a creature acting out of turn starts its own count at zero on its
+    own turn anyway.  Both exclusions are the same rule seen from two sides: the
+    count is "diagonals this creature chose to walk this turn".
+    """
+
+    economy = combat.get("economy")
+    if not isinstance(economy, dict) or event.get("forced"):
+        return
+    if str(economy.get("actor_id") or "") != actor_id:
+        return
+    steps = spatial.moved_diagonal_steps(combat, actor_id, event)
+    if steps:
+        economy["diagonal_steps"] = int(economy.get("diagonal_steps", 0) or 0) + steps
+
+
 def _reduce_position_changed(
     snapshot: dict[str, Any], event: dict[str, Any], _ctx: ReduceContext,
 ) -> None:
     combat = snapshot["ruleset_state"]["combat"]
     actor_id = str(event["actor_id"])
     if spatial.is_grid(combat):
+        # Before the cell moves: the count is read from where the mover stands.
+        _record_diagonal_steps(combat, actor_id, event)
         try:
             spatial.apply_move_event(combat, actor_id, event)
         except spatial.SpatialError as exc:
@@ -116,11 +142,10 @@ def _reduce_zone_created(
         "origin": int(event.get("origin", 0) or 0),
         "radius_ft": int(event.get("radius_ft", 0) or 0),
         "magical": bool(event.get("magical")),
+        "darkness": bool(event.get("darkness")),
         "spell_ref": str(event.get("spell_ref") or ""),
         "caster_id": str(event.get("caster_id") or ""),
         "concentration": bool(event.get("concentration")),
-        # 0 = 不按回合递减（Sanctuary 用 expires_at_round / expires_at_minute）；>0 才是按回合。
-        "rounds_left": int(event.get("rounds_left", 10) or 0),
         "ward_type": str(event.get("ward_type") or ""),
         "owner_id": str(event.get("owner_id") or event.get("caster_id") or ""),
         "beneficiaries": str(event.get("beneficiaries") or "all"),
@@ -128,6 +153,15 @@ def _reduce_zone_created(
         # S0-TERRAIN1：这块地面每走一尺多付一尺。移动层读它，结算层不读它
         # （它不产生事件），所以它和 `level` 一样是场地事实而不是结算声明。
         "difficult_terrain": bool(event.get("difficult_terrain")),
+        # S0-SP zone_cells S3：原点怎么跟施法者走、每回合是否只结算一次。
+        # 缺省 fixed / 0 / False，旧事件的区域与从前逐字一致。
+        "anchor": str(event.get("anchor") or "fixed"),
+        "self_driven_ft": int(event.get("self_driven_ft", 0) or 0),
+        "once_per_turn": bool(event.get("once_per_turn")),
+        # S0-SP zone_cells S5（spirit_guardians）：区域内他人速度减半，以及施放
+        # 时点名"不受影响"的名单。两者都是随区域生灭的场地事实。
+        "speed_halved": bool(event.get("speed_halved")),
+        "unaffected": [str(item) for item in event.get("unaffected") or []],
         "resistance_from_owner": bool(event.get("resistance_from_owner")),
         "expires_at_minute": event.get("expires_at_minute"),
         "expires_at_round": event.get("expires_at_round"),
@@ -152,6 +186,12 @@ def _reduce_zone_created(
         zones[zone_id]["origin_point"] = {
             "x": float(point["x"]), "y": float(point["y"]),
         }
+    footprint = event.get("origin_footprint")
+    if isinstance(footprint, dict):
+        zones[zone_id]["origin_footprint"] = {
+            "w": int(footprint.get("w", 1) or 1),
+            "h": int(footprint.get("h", 1) or 1),
+        }
     # 旋转几何：锥的方向、线的长与宽、贴面立方的原点在哪一面。
     # 不落盘就等于区域一入库就换了形状——判定下一次会抛
     # MISSING_AREA_DIRECTION，或者更糟，按默认朝向算出不同答案。
@@ -162,6 +202,16 @@ def _reduce_zone_created(
         zones[zone_id]["origin_mode"] = str(event["origin_mode"])
     if event.get("direction_deg") is not None:
         zones[zone_id]["direction_deg"] = float(event["direction_deg"])
+    # 墙的哪一侧。不落盘的话区域一入库就丢了正反面——而 `wall_side` 缺失的
+    # 含义是"没选定侧"，几何会就此停止外扩，伤害静默地少算一侧。
+    if event.get("wall_side"):
+        zones[zone_id]["wall_side"] = str(event["wall_side"])
+    # S0-GEO15 / GEO6 W2：墙的三个通道事实。只落事件真的带了的键；旧墙事件
+    # 没有这三个键，不补写，读取时按 legacy 默认（不挡路、挡视线/光）解释。
+    if zones[zone_id]["shape"] == "wall":
+        for key in WALL_CHANNEL_FIELDS:
+            if isinstance(event.get(key), bool):
+                zones[zone_id][key] = event[key]
 
 
 def _reduce_zone_removed(
@@ -178,7 +228,20 @@ def _reduce_zone_moved(
     zone = (combat.get("zones") or {}).get(str(event["zone_id"]))
     if not isinstance(zone, dict):
         raise EventBatchError("zone does not exist")
-    zone["origin"] = int(event["origin"])
+    # 二维棋盘只认 origin_point，一维只认 origin：两种投影各改各的，不
+    # 伪造另一个坐标（旧事件只带 origin，走原来那条）。
+    if "origin_point" in event:
+        point = event["origin_point"]
+        if (
+            not isinstance(point, dict)
+            or point.get("x") is None or point.get("y") is None
+        ):
+            raise EventBatchError("zone move needs a complete origin_point")
+        zone["origin_point"] = {
+            "x": float(point["x"]), "y": float(point["y"]),
+        }
+    else:
+        zone["origin"] = int(event["origin"])
     # 移动不重建区域、不刷新时长：只改原点。
 
 
@@ -224,6 +287,26 @@ def _reduce_obscurement_declared(
         }
 
 
+def _reduce_door_changed(
+    snapshot: dict[str, Any], event: dict[str, Any], _ctx: ReduceContext,
+) -> None:
+    """Layer one door's new state over the frozen board.
+
+    The board never changes: it is the start-of-combat snapshot, and a replay
+    that rewrote it would depend on the order the GM happened to open doors
+    in. What changes is this overlay, keyed by the wall's own identity.
+    """
+
+    combat = snapshot["ruleset_state"]["combat"]
+    wall_id = str(event.get("wall_id") or "")
+    state = str(event.get("state") or "")
+    if not wall_id or state not in spatial.DOOR_STATES:
+        # 畸形事件不能给出一扇"不存在的门"或一个叫不出的状态；board 就是
+        # 冻结输入，忽略它等于那扇门保持原样。
+        return
+    combat.setdefault("doors", {})[wall_id] = state
+
+
 SPATIAL_HANDLERS: dict[str, EventHandler] = {
     "dnd2024.movement.granted": _reduce_movement_granted,
     "dnd2024.position.changed": _reduce_position_changed,
@@ -234,4 +317,5 @@ SPATIAL_HANDLERS: dict[str, EventHandler] = {
     "dnd2024.zone.moved": _reduce_zone_moved,
     "dnd2024.zone.settled": _reduce_zone_settled,
     "dnd2024.obscurement.declared": _reduce_obscurement_declared,
+    "dnd2024.door.changed": _reduce_door_changed,
 }

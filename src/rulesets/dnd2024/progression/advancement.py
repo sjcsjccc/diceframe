@@ -9,6 +9,7 @@ from typing import Any, Mapping
 from src.rulesets.bundle import LoadedRulesetBundle
 from src.rulesets.dnd2024.character.attunement import attuned_refs
 from src.rulesets.dnd2024.character.builder import ABILITY_IDS, ability_modifier
+from src.rulesets.dnd2024.character.species_rules import SpeciesTraitResolver
 from src.rulesets.dnd2024.forms import (
     cr_cap, eligible_forms, known_form_count, validate_selection,
 )
@@ -274,6 +275,7 @@ class Dnd2024AdvancementEngine(AdvancementChoicesMixin):
                 "value": f"subclass:{subclass['id']}",
                 "name": self._subclass_name(str(subclass["id"])),
                 "source_ref": str(subclass.get("source_ref") or ""),
+                "description": self.catalog.subclass_summary(str(subclass["id"])),
             }],
             "reason": (
                 f"level {grant_level} granted a subclass and none was selected"
@@ -380,44 +382,9 @@ class Dnd2024AdvancementEngine(AdvancementChoicesMixin):
     def _missing_spell_slots(
         self, class_ref: str, level: int, character: dict[str, Any],
     ) -> list[dict[str, Any]]:
-        snapshot = self.catalog.snapshot(class_ref, level)
-        if not snapshot["slot_profile"]:
-            return []
-        required = Dnd2024SpellSelection(self.bundle).requirements(class_ref, level, character)
-        spellcasting = character.get("spellcasting")
-        spell_class = (
-            spellcasting.get("class") if isinstance(spellcasting, dict) else None
+        return Dnd2024SpellSelection(self.bundle).pending_rows(
+            class_ref, level, character,
         )
-        spell_class = spell_class if isinstance(spell_class, dict) else {}
-
-        checks = (
-            ("cantrip_refs", "cantrip_count", "cantrips"),
-            ("prepared_spell_refs", "prepared_spell_count", "prepared spells"),
-        )
-        # 有法术书的职业才审计法术书数量；"有没有法术书"是内容说的，不是职业名字。
-        policy = PreparationPolicy.for_class(self.bundle, class_ref)
-        if policy is not None and policy.source == "spellbook":
-            checks = (*checks, ("spellbook_refs", "spellbook_minimum", "spellbook spells"))
-
-        missing: list[dict[str, Any]] = []
-        for ref_key, count_key, label in checks:
-            expected = int(required.get(count_key, 0) or 0)
-            actual = len([ref for ref in (spell_class.get(ref_key) or []) if ref])
-            if actual >= expected:
-                continue
-            missing.append({
-                "id": count_key,
-                "kind": "spell_selection",
-                "enforced": True,
-                "required": True,
-                "level": level,
-                "expected": expected,
-                "actual": actual,
-                "reason": (
-                    f"level {level} expects {expected} {label}, {actual} selected"
-                ),
-            })
-        return missing
 
     def _ledger_entries(self, character: dict[str, Any]) -> list[dict[str, Any]] | None:
         """The growth ledger, derived from the audit history.
@@ -548,6 +515,7 @@ class Dnd2024AdvancementEngine(AdvancementChoicesMixin):
                     "value": expected_subclass_ref,
                     "name": self._subclass_name(str(subclass["id"])),
                     "source_ref": str(subclass["source_ref"]),
+                    "description": self.catalog.subclass_summary(str(subclass["id"])),
                 }],
             })
             if not selected_subclass_ref:
@@ -686,6 +654,7 @@ class Dnd2024AdvancementEngine(AdvancementChoicesMixin):
                     "leveled_spells": spell_options["leveled_spells"],
                     "grant_slots": spell_options["grant_slots"],
                     "free_cast_slots": spell_options["free_cast_slots"],
+                    "previous_lists": previous_lists,
                 })
                 spell_choices, spell_errors = spell_selection.validate(
                     class_ref, target_level, raw_spell_choices,
@@ -776,7 +745,7 @@ class Dnd2024AdvancementEngine(AdvancementChoicesMixin):
         )
         errors.extend(choice_errors)
         requirements.extend(choice_requirements)
-        # 按职业表累加名额的选项池（邪术祈唤）：它不在 `_plan_feature_choices`
+        # 按职业表累加名额的选项池（魔能祈唤）：它不在 `_plan_feature_choices`
         # 里，因为那条路径只处理"本级新获得的特性"，而池子每一级都可能再给
         # 一个新名额。
         preview_spellcasting = deepcopy(character.get("spellcasting") or {})
@@ -1039,6 +1008,69 @@ class Dnd2024AdvancementEngine(AdvancementChoicesMixin):
             return {}, errors
         return {"feat_ref": feat_ref, "drop": drop, "add": add, "field": field}, []
 
+    def _first_level_pool_choices(
+        self,
+        character: Mapping[str, Any],
+        preview: Mapping[str, Any],
+        choices: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Fold the level-1 creation pool picks into the first history entry.
+
+        The replay rebuilds level 1 without pool records (a level-1 card only
+        owns them through ``features.feature_choices``), so the first level-up
+        has to record the whole owned set, not only its own picks: otherwise a
+        reloaded level-2 card starts from zero owned and is asked for one pick
+        more than the track grants.
+        """
+
+        if preview.get("from_level") != 1:
+            return choices
+        pool_keys = {
+            (item.owner, item.id, item.choice.id)
+            for item in self._feature_resolver.features_for(character)
+            if item.choice is not None and item.choice.count_track
+        }
+        if not pool_keys:
+            return choices
+
+        def key_of(row: Mapping[str, Any]) -> tuple[str, str, str]:
+            return (
+                str(row.get("owner") or ""),
+                str(row.get("feature_id") or ""),
+                str(row.get("choice_id") or ""),
+            )
+
+        records: dict[tuple[str, str, str], Mapping[str, Any]] = {}
+        feature_state = character.get("features")
+        if isinstance(feature_state, Mapping):
+            for row in feature_state.get("feature_choices") or []:
+                if isinstance(row, Mapping) and key_of(row) in pool_keys:
+                    records[key_of(row)] = row
+        for row in (preview.get("diff") or {}).get("feature_pool_records") or []:
+            if isinstance(row, Mapping) and key_of(row) in pool_keys:
+                records[key_of(row)] = row
+        entries = [
+            deepcopy(row)
+            for row in choices.get("feature_choices") or []
+            if isinstance(row, Mapping) and key_of(row) not in pool_keys
+        ]
+        for key in sorted(pool_keys):
+            record = records.get(key)
+            if record is None:
+                continue
+            entries.append({
+                "owner": key[0],
+                "feature_id": key[1],
+                "choice_id": key[2],
+                "selected_refs": deepcopy(record.get("selected_refs") or []),
+            })
+        if entries:
+            choices["feature_choices"] = entries
+        # The folded set already reflects any replacement done on this level;
+        # replaying the swap against an empty owned list would refuse it.
+        choices.pop("feature_choice_replace", None)
+        return choices
+
     def apply_next_level(
         self,
         payload: dict[str, Any],
@@ -1181,7 +1213,9 @@ class Dnd2024AdvancementEngine(AdvancementChoicesMixin):
         history.append({
             "from_level": preview["from_level"],
             "to_level": target_level,
-            "choices": deepcopy(preview["choices"]),
+            "choices": self._first_level_pool_choices(
+                original, preview, deepcopy(preview["choices"]),
+            ),
             "diff": deepcopy(preview["diff"]),
             "source_ref": preview["source_ref"],
         })
@@ -1424,6 +1458,16 @@ class Dnd2024AdvancementEngine(AdvancementChoicesMixin):
             next_magic["free_cast_slots"] = merged_free
         spellcasting["class"] = next_magic
 
+    def refresh_derived(self, character: dict[str, Any]) -> None:
+        """Recompute every ability-dependent derived cache in place.
+
+        Public entry for out-of-combat operations that move an ability score
+        without a level-up (a permanent item effect): same formulas as the
+        level-up path, so the two can never drift apart.
+        """
+
+        self._update_derived(character)
+
     def _update_derived(self, character: dict[str, Any]) -> None:
         level = int(character["build"]["level"])
         proficiency = 2 + (level - 1) // 4
@@ -1523,6 +1567,13 @@ class Dnd2024AdvancementEngine(AdvancementChoicesMixin):
         equipment = character.get("equipment")
         equipment = equipment if isinstance(equipment, dict) else {}
         equipped_refs = [str(ref) for ref in (equipment.get("item_refs") or [])]
+        # 装备实例条目保留通用附魔层的 base_item_ref；为空时回退旧的 ref 列表。
+        equipped_items = equipment.get("items")
+        equipped = (
+            list(equipped_items)
+            if isinstance(equipped_items, list) and equipped_items
+            else equipped_refs
+        )
         armor_category_refs = [
             str(ref) for ref in (proficiencies.get("armor_category_refs") or [])
         ]
@@ -1530,7 +1581,7 @@ class Dnd2024AdvancementEngine(AdvancementChoicesMixin):
         feat_state = feat_state if isinstance(feat_state, dict) else {}
         owned_refs = feat_state.get("feat_refs")
         derived["armor_class"] = derive_armor_class(
-            abilities, equipped_refs, self.bundle,
+            abilities, equipped, self.bundle,
             armor_category_refs=armor_category_refs,
             unarmored_ability_bonuses=self._feature_resolver.unarmored_ac_bonus_abilities(
                 character
@@ -1542,7 +1593,7 @@ class Dnd2024AdvancementEngine(AdvancementChoicesMixin):
         # 速度与 AC 同源：升级当次就按当前装备与等级重算，不等下一次换装。
         # 力量不足的 -10 也在这里重新判，因为 abilities 可能刚被 ASI 改过。
         armor_training = derive_armor_training_state(
-            abilities, equipped_refs, armor_category_refs, self.bundle,
+            abilities, equipped, armor_category_refs, self.bundle,
         )
         derived["armor_training"] = armor_training
         species_ref = str(
@@ -1551,6 +1602,9 @@ class Dnd2024AdvancementEngine(AdvancementChoicesMixin):
         species = self.bundle.get("species", species_ref) if species_ref else None
         base_speed = int((species or {}).get("speed", 0) or 0)
         if base_speed > 0:
+            base_speed = SpeciesTraitResolver(self.bundle).base_speed(
+                character, base_speed,
+            )
             derived["speed"] = derive_speed(
                 base_speed,
                 feature_bonus=self._feature_resolver.speed_bonus(character),

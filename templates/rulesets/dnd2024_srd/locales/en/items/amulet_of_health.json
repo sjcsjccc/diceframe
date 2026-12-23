@@ -1,0 +1,12 @@
+{
+  "locale_schema_version": 1,
+  "locale": "en",
+  "target": {
+    "kind": "item",
+    "id": "amulet_of_health"
+  },
+  "fields": {
+    "name": "Amulet of Health",
+    "description": "Amulet of Health: while worn, your Constitution score is 19 (no effect if already 19 or higher); requires attunement."
+  }
+}

@@ -11,6 +11,7 @@ from src.rulesets.dnd2024.character.reconciliation import (
     Dnd2024CharacterStateReconciler,
 )
 from src.rulesets.dnd2024.combat import Dnd2024CombatEngine
+from src.rulesets.dnd2024.combat.activation_effects import activation_effect_events
 from src.rulesets.dnd2024.combat.validation import CombatIntentError
 from src.rulesets.dnd2024.exploration.engine import (
     Dnd2024ExplorationEngine,
@@ -67,7 +68,7 @@ def _potion() -> dict:
     return {
         "schema_version": 1, "kind": "item", "id": "potion_of_healing",
         "source_ref": "test:item:potion_of_healing", "automation_level": "deterministic",
-        "item_type": "potion", "consumable": True,
+        "item_type": "potion", "rarity": "common", "consumable": True,
         "activation": {
             "cost": "action", "target": "self",
             "effect": {"mode": "healing", "healing": "2d4+2"},
@@ -82,7 +83,8 @@ def _wand(
     definition = {
         "schema_version": 1, "kind": "item", "id": item_id,
         "source_ref": f"test:item:{item_id}", "automation_level": "deterministic",
-        "item_type": "wand", "consumable": False, "charges": {"max": 3},
+        "item_type": "wand", "rarity": "uncommon", "consumable": False,
+        "charges": {"max": 3},
         "activation": {
             "cost": "bonus_action", "target": "self", "charge_cost": 1,
             "effect": {"mode": "healing", "healing": "1d6+1"},
@@ -170,8 +172,34 @@ def _combat(*, items: list[dict], carry: dict[str, int], equip: list[str]) -> tu
     return engine, instance, sheet
 
 
+def _state_key(target: dict, ref: str) -> str:
+    """S0-ID1：item_state 以实例 id 为键；按展示 ref 找到唯一实例键。"""
+
+    root = target.get("ruleset_character")
+    root = root if isinstance(root, dict) else target
+    for entry in (root.get("equipment") or {}).get("items") or []:
+        if isinstance(entry, dict) and entry.get("item_ref") == ref:
+            return str(entry["instance_id"])
+    for field in ("inventory", "equipment"):
+        for row in target.get(field) or []:
+            if isinstance(row, dict) and row.get("item_ref") == ref:
+                return str(row.get("instance_id") or ref)
+    return ref
+
+
+def _charges(target: dict, ref: str) -> dict:
+    root = target.get("ruleset_character")
+    root = root if isinstance(root, dict) else target
+    return root["equipment"]["item_state"][_state_key(target, ref)]["charges"]
+
+
+def _target(target: dict, ref: str) -> str:
+    key = _state_key(target, ref)
+    return ref if key == ref else f"{ref}@{key}"
+
+
 def _item_state(sheet: dict, ref: str) -> dict:
-    return sheet["ruleset_character"]["equipment"]["item_state"][ref]["charges"]
+    return _charges(sheet, ref)
 
 
 def _invalid(result: dict) -> str:
@@ -357,27 +385,36 @@ def test_exploration_potion_activation_heals_without_touching_spell_slots() -> N
     assert not any(e["type"] == "counterspell" for e in resolved["events"])
 
 
-def test_exploration_rejects_non_potions_and_non_self_targets() -> None:
+def test_exploration_rejects_non_party_targets() -> None:
+    """The rejection that replaced "only the user" is "not a party member".
+
+    ``item_type`` no longer decides legality (IT-4a): a healing effect is
+    mechanically the same whether it is carried in a vial or a charm.  What
+    still decides it is who the effect lands on -- and an id that is not in
+    the party is refused before ``_canonical_of`` can answer a different
+    question.
+
+    The order matters and mirrors combat: an item that declares ``target:
+    "self"`` is refused for aiming elsewhere at all, so the party check is
+    only reachable for an item that declares ``ally``.
+    """
+
     runtime, sheet = _runtime_sheet()
-    _install_item(runtime, _potion())
-    _install_item(runtime, _wand())
-    _carry(sheet, {POTION: 1, WAND: 1})
+    ally_potion = _potion()
+    ally_potion["id"] = "potion_for_ally"
+    ally_potion["activation"] = {**ally_potion["activation"], "target": "ally"}
+    ally_ref = _install_item(runtime, ally_potion)
+    _carry(sheet, {ally_ref: 1})
     _reconcile(runtime, sheet)
     instance = _instance(sheet)
     engine = Dnd2024ExplorationEngine(runtime.load_bundle("en"), "en")
     sheet["ruleset_character"]["resources"]["hp"] = 5
 
-    with pytest.raises(ExplorationIntentError, match="healing potions"):
-        engine._validate(instance, {
-            "intent_id": "wand-outside", "type": "exploration.activate_item",
-            "expected_version": 0, "submitted_by": "gm", "actor_id": "player:gm",
-            "item_ref": WAND,
-        })
-    with pytest.raises(ExplorationIntentError, match="target the user"):
+    with pytest.raises(ExplorationIntentError, match="party member"):
         engine._validate(instance, {
             "intent_id": "potion-other", "type": "exploration.activate_item",
             "expected_version": 0, "submitted_by": "gm", "actor_id": "player:gm",
-            "target_id": "player:other", "item_ref": POTION,
+            "target_id": "player:other", "item_ref": ally_ref,
         })
 
 
@@ -447,6 +484,10 @@ def test_invalid_activation_declarations_fail_closed() -> None:
         (lambda a: a.__setitem__("cost", "reaction"), "cost must be action"),
         (lambda a: a.__setitem__("target", "enemy"), "target must be self or ally"),
         (lambda a: a["effect"].__setitem__("mode", "damage"), "mode must be healing"),
+        (lambda a: a["effect"].__setitem__("mode", ["healing"]), "mode must be healing"),
+        (lambda a: a.__setitem__(
+            "effect", {"mode": "resistance", "resistance": ["fire"], "duration_minutes": 60},
+        ), "must be a damage type"),
         (lambda a: a["effect"].__setitem__("healing", "two d four"), "must be a dice formula"),
         (lambda a: a.__setitem__("charge_cost", 0), "charge_cost must be a positive integer"),
         (lambda a: a.__setitem__("label", "Drink"), "unknown activation field"),
@@ -460,6 +501,50 @@ def test_invalid_activation_declarations_fail_closed() -> None:
     assert validate_consumable_declaration({"consumable": True}) is True
     with pytest.raises(ItemActivationError, match="consumable must be a boolean"):
         validate_consumable_declaration({"consumable": "yes"})
+
+
+def test_the_effect_factory_refuses_an_unknown_mode_instead_of_healing() -> None:
+    with pytest.raises(ItemActivationError, match="unknown activation.effect.mode"):
+        activation_effect_events(
+            {"effect": {"mode": "teleport", "healing": "2d4+2"}},
+            item_ref="item:test_relic", target_id="player:gm",
+            source_actor_id="player:gm",
+            target={"hp": 1, "max_hp": 10, "conditions": {}},
+            rng=SequenceRng([4, 4]), now_minute=0,
+        )
+
+
+@pytest.mark.parametrize("target_id", [[], {}, 0, False])
+def test_exploration_rejects_a_non_string_target_id(target_id: object) -> None:
+    runtime, sheet = _runtime_sheet()
+    _install_item(runtime, _potion())
+    _carry(sheet, {POTION: 1})
+    _reconcile(runtime, sheet)
+    instance = _instance(sheet)
+    engine = Dnd2024ExplorationEngine(runtime.load_bundle("en"), "en")
+
+    resolved = engine.resolve_intent(instance, {
+        "intent_id": f"bad-target-{type(target_id).__name__}",
+        "type": "exploration.activate_item", "expected_version": 0,
+        "submitted_by": "gm", "actor_id": "player:gm",
+        "item_ref": POTION, "target_id": target_id,
+    }, SequenceRng([4, 4]))
+
+    assert "target_id must be a string" in _invalid(resolved)
+
+
+@pytest.mark.parametrize("target_id", [[], {}, 0, False])
+def test_combat_rejects_a_non_string_target_id(target_id: object) -> None:
+    engine, instance, _sheet = _combat(items=[_potion()], carry={POTION: 1}, equip=[])
+
+    resolved = engine.resolve_intent(instance, {
+        "intent_id": f"bad-combat-target-{type(target_id).__name__}",
+        "type": "activate_item", "expected_version": 1,
+        "submitted_by": "gm", "actor_id": "player:gm",
+        "item_ref": POTION, "target_id": target_id,
+    }, SequenceRng([4, 4]))
+
+    assert "target_id must be a string" in _invalid(resolved)
 
 
 def test_charged_item_initialises_spends_and_exhausts_fail_closed() -> None:
@@ -477,9 +562,7 @@ def test_charged_item_initialises_spends_and_exhausts_fail_closed() -> None:
     assert engine.apply_batch(instance, resolved["event_batch"])["applied"] is True
     assert _item_state(instance.get_character_sheet("gm"), WAND)["current"] == 2
 
-    instance.get_character_sheet("gm")["ruleset_character"]["equipment"]["item_state"][WAND][
-        "charges"
-    ]["current"] = 0
+    _charges(instance.get_character_sheet("gm"), WAND)["current"] = 0
     ruleset_runtime.state(instance)["combat"]["economy"]["bonus_action"] = 1
     assert "not enough charges" in _invalid(engine.resolve_intent(instance, {
         "intent_id": "wand-2", "type": "activate_item", "expected_version": 2,
@@ -496,7 +579,9 @@ def test_charged_item_requires_attunement_and_declaration_pairs() -> None:
         "expected_version": 1, "submitted_by": "gm", "actor_id": "player:gm",
         "item_ref": WAND,
     }, SequenceRng([])))
-    instance.get_character_sheet("gm")["ruleset_character"]["attunement"] = {"refs": [WAND]}
+    instance.get_character_sheet("gm")["ruleset_character"]["attunement"] = {
+        "refs": [_target(instance.get_character_sheet("gm"), WAND)],
+    }
 
     attuned = engine.resolve_intent(instance, {
         "intent_id": "wand-attuned", "type": "activate_item",
@@ -538,16 +623,12 @@ def test_charges_reducer_rejects_over_budget_state_and_unknown_fields() -> None:
         "intent_id": "wand-tamper", "type": "activate_item", "expected_version": 1,
         "submitted_by": "gm", "actor_id": "player:gm", "item_ref": WAND,
     }, SequenceRng([4]))
-    instance.get_character_sheet("gm")["ruleset_character"]["equipment"]["item_state"][WAND][
-        "charges"
-    ]["current"] = 9
+    _charges(instance.get_character_sheet("gm"), WAND)["current"] = 9
     with pytest.raises(EventBatchError, match="maximum"):
         engine.apply_batch(instance, resolved["event_batch"])
 
     tampered = dict(resolved["event_batch"])
-    instance.get_character_sheet("gm")["ruleset_character"]["equipment"]["item_state"][WAND][
-        "charges"
-    ]["current"] = 3
+    _charges(instance.get_character_sheet("gm"), WAND)["current"] = 3
     tampered["events"] = [*resolved["event_batch"]["events"], {
         "type": "dnd2024.item.consumed", "actor_id": "player:gm",
         "item_ref": POTION, "amount": 1, "injected": True,
@@ -637,9 +718,11 @@ def test_crossbow_needs_bolts_not_arrows_and_melee_needs_no_ammunition() -> None
     instance.get_character_sheet("gm")["equipment"] = [
         {"name": "item:greatsword", "item_ref": "item:greatsword", "slot": "main_hand", "qty": 1},
     ]
-    instance.get_character_sheet("gm")["ruleset_character"]["equipment"]["item_refs"] = [
-        "item:greatsword",
-    ]
+    canonical = instance.get_character_sheet("gm")["ruleset_character"]
+    canonical["equipment"]["item_refs"] = ["item:greatsword"]
+    canonical["equipment"]["items"] = [{
+        "instance_id": "inst-99", "item_ref": "item:greatsword", "slot": "main_hand",
+    }]
     instance.get_character_sheet("gm")["inventory"] = [
         {"name": ARROWS, "item_ref": ARROWS, "type": "gear", "qty": 1},
     ]
@@ -671,23 +754,19 @@ def test_long_rest_recharges_at_dawn_and_short_rest_does_not(
     _carry(sheet, {WAND: 1, "item:wand_dice": 1})
     _equip(sheet, [WAND, "item:wand_dice"])
     _reconcile(runtime, sheet)
+    wand_key = _state_key(sheet, WAND)
+    dice_key = _state_key(sheet, "item:wand_dice")
     state = sheet["ruleset_character"]["equipment"]["item_state"]
-    state[WAND]["charges"]["current"] = 1
-    state["item:wand_dice"]["charges"]["current"] = 0
+    state[wand_key]["charges"]["current"] = 1
+    state[dice_key]["charges"]["current"] = 0
 
     short = runtime.complete_rest(None, sheet, "short", {})
-    assert short["character"]["ruleset_character"]["equipment"]["item_state"][WAND][
-        "charges"
-    ]["current"] == 1
+    assert _charges(short["character"], WAND)["current"] == 1
     assert not [e for e in short["events"] if e["type"] == "recharge_item"]
 
     long = runtime.complete_rest(None, sheet, "long", {})
-    assert long["character"]["ruleset_character"]["equipment"]["item_state"][WAND][
-        "charges"
-    ]["current"] == 2
-    assert long["character"]["ruleset_character"]["equipment"]["item_state"][
-        "item:wand_dice"
-    ]["charges"]["current"] == 3
+    assert _charges(long["character"], WAND)["current"] == 2
+    assert _charges(long["character"], "item:wand_dice")["current"] == 3
     fixed = next(
         e for e in long["events"]
         if e["type"] == "recharge_item" and e["item_ref"] == WAND
@@ -719,17 +798,15 @@ def test_corrupt_charge_state_is_isolated_and_audited(
     _carry(sheet, {WAND: 1, "item:wand_corrupt": 1})
     _equip(sheet, [WAND, "item:wand_corrupt"])
     _reconcile(runtime, sheet)
-    state = sheet["ruleset_character"]["equipment"]["item_state"]
-    state[WAND]["charges"]["current"] = 0
-    state["item:wand_corrupt"]["charges"]["current"] = 9
+    _charges(sheet, WAND)["current"] = 0
+    _charges(sheet, "item:wand_corrupt")["current"] = 9
 
     long = runtime.complete_rest(None, sheet, "long", {})
-    state = long["character"]["ruleset_character"]["equipment"]["item_state"]
 
     # 一件损坏的旧存档不能中断整次休息，也不能静默改写：
     # 上限收敛为当前内容值，原值保留在审计事件里。
-    assert state[WAND]["charges"]["current"] == 1
-    assert state["item:wand_corrupt"]["charges"]["current"] == 3
+    assert _charges(long["character"], WAND)["current"] == 1
+    assert _charges(long["character"], "item:wand_corrupt")["current"] == 3
     corrupt = next(
         e for e in long["events"]
         if e["type"] == "recharge_item" and e["item_ref"] == "item:wand_corrupt"
@@ -752,18 +829,21 @@ def test_unusable_charge_state_is_skipped_without_failing_the_rest() -> None:
     _carry(sheet, {WAND: 1, "item:wand_bad_value": 1, "item:wand_bad_state": 1})
     _equip(sheet, [WAND, "item:wand_bad_value", "item:wand_bad_state"])
     _reconcile(runtime, sheet)
-    state = sheet["ruleset_character"]["equipment"]["item_state"]
-    state[WAND]["charges"]["current"] = 0
-    state["item:wand_bad_value"]["charges"]["current"] = "3"
-    state["item:wand_bad_state"]["charges"] = ["broken"]
+    _charges(sheet, WAND)["current"] = 0
+    _charges(sheet, "item:wand_bad_value")["current"] = "3"
+    bad_state_key = _state_key(sheet, "item:wand_bad_state")
+    sheet["ruleset_character"]["equipment"]["item_state"][bad_state_key][
+        "charges"
+    ] = ["broken"]
 
     long = runtime.complete_rest(None, sheet, "long", {})
 
-    state = long["character"]["ruleset_character"]["equipment"]["item_state"]
-    assert state[WAND]["charges"]["current"] == 1
+    assert _charges(long["character"], WAND)["current"] == 1
     # 坏值既不被猜成合法值，也不被静默丢弃。
-    assert state["item:wand_bad_value"]["charges"]["current"] == "3"
-    assert state["item:wand_bad_state"]["charges"] == ["broken"]
+    assert _charges(long["character"], "item:wand_bad_value")["current"] == "3"
+    assert long["character"]["ruleset_character"]["equipment"]["item_state"][
+        bad_state_key
+    ]["charges"] == ["broken"]
     skipped = {
         event["item_ref"]: event["reason"]
         for event in long["events"]
@@ -792,20 +872,16 @@ def test_short_rest_recharges_dice_amount(monkeypatch: pytest.MonkeyPatch) -> No
     _carry(sheet, {WAND: 1})
     _equip(sheet, [WAND])
     _reconcile(runtime, sheet)
-    sheet["ruleset_character"]["equipment"]["item_state"][WAND]["charges"]["current"] = 0
+    _charges(sheet, WAND)["current"] = 0
 
     result = runtime.complete_rest(None, sheet, "short", {})
-    charges = result["character"]["ruleset_character"]["equipment"]["item_state"][WAND][
-        "charges"
-    ]
+    charges = _charges(result["character"], WAND)
     assert charges["current"] == 3
     event = next(e for e in result["events"] if e["type"] == "recharge_item")
     assert event["rolls"] == [6]
 
     long = runtime.complete_rest(None, sheet, "long", {})
-    assert long["character"]["ruleset_character"]["equipment"]["item_state"][WAND][
-        "charges"
-    ]["current"] == 0
+    assert _charges(long["character"], WAND)["current"] == 0
     assert not [e for e in long["events"] if e["type"] == "recharge_item"]
 
 
@@ -825,7 +901,7 @@ def test_recharge_declaration_rejects_unknown_keys_and_none_stops_recharge() -> 
     _carry(sheet, {WAND: 1})
     _equip(sheet, [WAND])
     _reconcile(runtime, sheet)
-    sheet["ruleset_character"]["equipment"]["item_state"][WAND]["charges"]["current"] = 0
+    _charges(sheet, WAND)["current"] = 0
     result = runtime.complete_rest(None, sheet, "long", {})
     assert not [e for e in result["events"] if e["type"] == "recharge_item"]
 
@@ -867,6 +943,7 @@ def test_exploration_charged_activation_replay_does_not_consume_twice() -> None:
     _install_item(runtime, _charged_potion())
     _carry(sheet, {"item:charged_potion": 1})
     _reconcile(runtime, sheet)
+    charged_key = _state_key(sheet, "item:charged_potion")
     instance = _instance(sheet)
     engine = Dnd2024ExplorationEngine(runtime.load_bundle("en"), "en")
     sheet["ruleset_character"]["resources"]["hp"] = 5
@@ -881,16 +958,16 @@ def test_exploration_charged_activation_replay_does_not_consume_twice() -> None:
     assert replay["duplicate"] is True
     assert instance.get_character_sheet("gm")["inventory"] == []
     assert instance.get_character_sheet("gm")["ruleset_character"]["resources"]["hp"] == 11
-    assert _item_state(instance.get_character_sheet("gm"), "item:charged_potion")[
-        "current"
-    ] == 1
+    assert instance.get_character_sheet("gm")["ruleset_character"]["equipment"][
+        "item_state"
+    ][charged_key]["charges"]["current"] == 1
 
 
 def _add_companion(
-    instance: GameInstance, sheet: dict, *, item_refs: list[str],
-    item_state: dict | None = None,
+    runtime: Dnd2024Runtime, instance: GameInstance, sheet: dict,
+    *, item_refs: list[str], item_state: dict | None = None,
 ) -> None:
-    """B4：给 companion 一份可被 owned_ref_counts 读到的 canonical 物品。"""
+    """B4：给 companion 一份可被 owned_item_instances 读到的 canonical 物品。"""
 
     canonical = deepcopy(sheet["ruleset_character"])
     canonical["equipment"] = {
@@ -900,6 +977,10 @@ def _add_companion(
     if item_state is not None:
         canonical["equipment"]["item_state"] = deepcopy(item_state)
     canonical["resources"]["hp"] = 5
+    # S0-ID1：canonical-only 记录由 reconcile_canonical 建实例并迁移旧键。
+    Dnd2024CharacterStateReconciler(runtime.load_bundle("en")).reconcile_canonical(
+        canonical,
+    )
     party = ruleset_runtime.state(instance).setdefault("party", {"companions": {}})
     party.setdefault("companions", {})["mira"] = {
         "id": "mira", "name": "Mira", "controller": "ai", "active": True,
@@ -923,7 +1004,7 @@ def test_companion_consumable_activation_fails_before_any_cost_or_event() -> Non
     runtime, sheet = _runtime_sheet()
     _install_item(runtime, _potion())
     instance = _instance(sheet)
-    _add_companion(instance, sheet, item_refs=[POTION])
+    _add_companion(runtime, instance, sheet, item_refs=[POTION])
     engine = Dnd2024CombatEngine(runtime.load_bundle("en"), EncounterAccess.sandbox())
     _start(engine, instance)
     _end_player_turn(engine, instance)
@@ -949,7 +1030,7 @@ def test_companion_charged_activation_without_consumable_is_unchanged() -> None:
     _install_item(runtime, _wand())
     instance = _instance(sheet)
     wand_state = {WAND: {"charges": {"current": 3, "max": 3}}}
-    _add_companion(instance, sheet, item_refs=[WAND], item_state=wand_state)
+    _add_companion(runtime, instance, sheet, item_refs=[WAND], item_state=wand_state)
     engine = Dnd2024CombatEngine(runtime.load_bundle("en"), EncounterAccess.sandbox())
     _start(engine, instance)
     _end_player_turn(engine, instance)
@@ -967,13 +1048,14 @@ def test_companion_charged_activation_without_consumable_is_unchanged() -> None:
     companion = ruleset_runtime.state(instance)["party"]["companions"]["mira"]
     canonical = companion["ruleset_character"]
     assert canonical["resources"]["hp"] == 9
-    assert canonical["equipment"]["item_state"][WAND]["charges"]["current"] == 2
+    assert _charges(canonical, WAND)["current"] == 2
     charge_event = next(
         event for event in resolved["event_batch"]["events"]
         if event["type"] == "dnd2024.item.charge_spent"
     )
     assert charge_event["actor_id"] == "companion:mira"
     assert charge_event["item_ref"] == WAND
+    assert charge_event["instance_id"] == _state_key(canonical, WAND)
 
 
 def test_consumable_with_the_same_display_name_deducts_only_the_target_ref() -> None:
@@ -1003,17 +1085,24 @@ def test_reconcile_initialises_once_and_never_resets_used_charges() -> None:
     _carry(sheet, {WAND: 1})
     _reconcile(runtime, sheet)
     assert _item_state(sheet, WAND) == {"current": 3}
-    sheet["ruleset_character"]["equipment"]["item_state"][WAND]["charges"]["current"] = 1
+    wand_key = _state_key(sheet, WAND)
+    _charges(sheet, WAND)["current"] = 1
     assert Dnd2024CharacterStateReconciler(runtime.load_bundle("en")).reconcile(
         sheet, frozenset({"equipment"}),
     ) is None
     assert _item_state(sheet, WAND)["current"] == 1
 
-    # 装备组合变化后再次 reconcile 仍不得重置既有充能。
+    # 装备组合变化后再次 reconcile 仍不得重置既有充能；换下来的那一行
+    # 保留自己的实例身份，否则旧充能状态会变成无主键（fail closed）。
+    wand_row = next(
+        row for row in sheet["inventory"] if row.get("item_ref") == WAND
+    )
+    sheet["inventory"] = [row for row in sheet["inventory"] if row is not wand_row]
     sheet["equipment"] = [
-        {"name": WAND, "item_ref": WAND, "slot": "main_hand", "qty": 1},
+        {**wand_row, "slot": "main_hand", "qty": 1},
         {"name": "item:greatsword", "item_ref": "item:greatsword", "slot": "off_hand", "qty": 1},
     ]
+    assert wand_row["instance_id"] == wand_key
     sheet["ruleset_character"]["equipment"]["item_refs"] = [WAND, "item:greatsword"]
     Dnd2024CharacterStateReconciler(runtime.load_bundle("en")).reconcile(
         sheet, frozenset({"equipment"}),
@@ -1031,9 +1120,9 @@ def test_reconcile_initialises_once_and_never_resets_used_charges() -> None:
     assert _item_state(sheet, WAND)["current"] == 1
 
 
-def test_charged_duplicates_are_rejected_in_combat_and_exploration() -> None:
+def test_charged_duplicates_need_an_addressed_instance_in_combat_and_exploration() -> None:
     engine, instance, _sheet = _combat(items=[_wand()], carry={WAND: 2}, equip=[])
-    assert "multiple copies" in _invalid(engine.resolve_intent(instance, {
+    assert "instances" in _invalid(engine.resolve_intent(instance, {
         "intent_id": "dup-combat", "type": "activate_item", "expected_version": 1,
         "submitted_by": "gm", "actor_id": "player:gm", "item_ref": WAND,
     }, SequenceRng([])))
@@ -1044,7 +1133,7 @@ def test_charged_duplicates_are_rejected_in_combat_and_exploration() -> None:
     _reconcile(runtime, explore_sheet)
     exploration = Dnd2024ExplorationEngine(runtime.load_bundle("en"), "en")
     explore_instance = _instance(explore_sheet)
-    assert "multiple copies" in _invalid(exploration.resolve_intent(explore_instance, {
+    assert "instances" in _invalid(exploration.resolve_intent(explore_instance, {
         "intent_id": "dup-explore", "type": "exploration.activate_item",
         "expected_version": 0, "submitted_by": "gm", "actor_id": "player:gm",
         "item_ref": "item:charged_potion",

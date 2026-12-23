@@ -71,6 +71,12 @@ def _barbarian_sheet(runtime: Dnd2024Runtime, *, level: int = 5) -> dict:
     feats = sheet["ruleset_character"]["features"].setdefault("feat_refs", [])
     if "feat:savage_attacker" in feats:
         feats.remove("feat:savage_attacker")
+    # 这些用例测试野蛮人特性，不是兽人「坚韧不屈」；先用掉物种次数，
+    # 避免首次 0 HP 被自动改写成 1 HP（物种特性有专门用例覆盖）。
+    species_resources = sheet["ruleset_character"]["resources"].get("species") or {}
+    endurance = species_resources.get("relentless_endurance")
+    if isinstance(endurance, dict):
+        endurance["current"] = 0
     return sheet
 
 
@@ -224,6 +230,8 @@ def test_dexterity_and_ranged_attacks_gain_no_rage_damage() -> None:
     engine, instance = _instance(level=5)
     _enter_rage(engine, instance)
     dexterity = (int(_player(instance)["abilities"]["dex"]) - 10) // 2
+    # 短弓是远程武器：目标拉到 5 尺外，只验狂暴加值不落在敏捷/远程攻击上。
+    ruleset_runtime.state(instance)["combat"]["positions"]["enemy:goblin-1"] = 30
 
     events = _apply(
         engine, instance, _attack_intent(engine, instance, "item:shortbow"),

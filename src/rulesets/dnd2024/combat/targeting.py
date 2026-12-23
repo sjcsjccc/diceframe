@@ -16,19 +16,16 @@ This is deliberately not an optimizer; the task book records why (§8.6).
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from typing import Any, Iterator, Mapping, Sequence
 
 from . import apex, spatial
+from .apex import AIM_DIRECTIONS
 from .area_settlement import anchored_on_target, spares_caster
 
-#: 会转的形状只有 8 个方向可挑（S0-GEO5 §3 D5）。
-#:
-#: 8 而不是 16 或自由角：相邻档位命中同一批人的情况太多（判定是"多边形 ∩ 足迹的
-#: 正面积"），更细的档位唯一的效果是让"同一局面必选同一边"变脆。需要更细是实测
-#: 之后的事，任务书 §6 记着这条未决。
-AIM_DIRECTIONS: tuple[float, ...] = (0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0)
+_targeting_logger = logging.getLogger("trpg")
 
 
 @dataclass(frozen=True)
@@ -76,7 +73,7 @@ def takes_chosen_targets(effect: Mapping[str, Any]) -> bool:
       ``holder_turn_start: chosen`` rule is the holder's own turn, not a name the
       caster gives now, and asking for it at cast time would be a prompt with no
       effect.
-    - ``designated`` needs a name too (``area_settlement._subjects`` reads
+    - ``designated`` needs a name too (``settlement_declarations.declared_subjects`` reads
       ``zone.target_id`` for it), so it is the same question as ``chosen``.
 
     Lives here because two callers ask it for opposite reasons: the view projects
@@ -386,6 +383,58 @@ def _snap_half(value: float) -> float:
     """
 
     return math.floor(value * 2 + 0.5) / 2
+
+
+def safe_area_candidates(
+    combat: Mapping[str, Any],
+    actor_id: str,
+    effect: Mapping[str, Any],
+    hostiles: Sequence[str],
+    allies: Sequence[str],
+) -> list[AreaCandidate]:
+    """Safe area-placement candidates on a grid, swallowing missing-position gaps."""
+
+    area = {
+        "shape": str(effect.get("shape") or "sphere"),
+        "size_ft": int(effect.get("size_ft") or 0),
+        "length_ft": int(effect.get("length_ft") or 0),
+        "width_ft": int(effect.get("width_ft") or 0),
+        "origin_mode": str(effect.get("origin_mode") or "center"),
+        "settlements": effect.get("settlements") or (),
+    }
+    try:
+        candidates = area_candidates(
+            combat, area, hostiles=hostiles, allies=allies, caster_id=actor_id,
+        )
+    except spatial.SpatialError:
+        _targeting_logger.warning("area candidates skipped: no usable grid position", exc_info=True)
+        return []
+    return [candidate for candidate in candidates if candidate.safe]
+
+
+def area_placements_for_effect(
+    combat: Mapping[str, Any],
+    actor_id: str,
+    effect: Mapping[str, Any],
+    all_targets: Sequence[Mapping[str, Any]],
+    caster_side: str,
+) -> list[dict[str, Any]] | None:
+    """Return safe placement options for an area spell, or ``None`` when non-placeable."""
+
+    if (
+        takes_chosen_targets(effect)
+        or not (anchored_on_target(effect) or apex.needs_direction(effect))
+        or not spatial.is_grid(combat)
+    ):
+        return None
+    hostiles, allies = area_sides(all_targets, caster_side, actor_id)
+    if len(hostiles) < 2:
+        return []
+    return [
+        placement_fields(candidate, effect)
+        for candidate in safe_area_candidates(combat, actor_id, effect, hostiles, allies)
+        if candidate.hostile_hits
+    ]
 
 
 def _distance(

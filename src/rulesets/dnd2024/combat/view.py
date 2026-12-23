@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from collections.abc import Mapping
 from typing import Any
-from .triggered_spells import free_cast_resource
+from .invocation_effects import free_cast_blocked_reason, free_cast_offered, free_cast_scope, spell_slot_route
 
 from src.engine.modules import ruleset_runtime
 from src.rulesets.dnd2024.features import CombatCapabilityView
 from ..character.builder import ability_modifier
-from ..character.derivation import derive_armor_class
-from ..forms import (
-    FormState, FormStateError, StatPanel, assume_form, inactive_refs_for,
-    merged_refs_for, panel_from_view, restrictions,
+from ..character.item_targets import canonical_equipment_items
+from ..character.pact_weapon import (
+    carried_pact_weapon_instance,
+    carried_pact_weapon_ref,
+)
+from ..items.worn import apply_worn_projection
+from .form_view import CombatFormViewMixin
+from src.rulesets.dnd2024.features.attack_declarations import (
+    PACT_OF_THE_BLADE,
+    declared_weapon_target,
 )
 from src.rulesets.dnd2024.features.combat import martial_arts_profile
 from src.rulesets.dnd2024.features.resources import (
@@ -24,14 +31,22 @@ from src.rulesets.dnd2024.features.resources import (
 from src.rulesets.dnd2024.spells.casting import spell_caster, spellcasting_projection
 
 from . import statblock
+from .statblock_view import statblock_actor_view
+from .action_adapter import spell_target_limit
 from .area_settlement import anchored_on_target
+from .spell_shapes import SPELL_MODE_SHAPES, Resolution, Window, ZoneKind, shape_of
 from .apex import needs_direction
-from .check_modes import marked_target_id, sense_declarations
-from .obscurement import affecting_zones, zone_contains
+from .check_modes import condition_granted_speed, marked_target_id, sense_declarations, species_senses
+from .chain_familiar import chain_familiar_forms_for_spell
+from .obscurement import actor_light_tier, affecting_zones, zone_contains
 from .check_windows import LUCKY_RESOURCE
+from .equipment_view import (
+    declared_attack_profile, default_hands, weapon_profile_inputs,
+)
 from .primitives import (
     slot_available,
     world_minutes,
+    current_turn_slot,
     DIVINE_SENSE_CONDITION,
     FEATURE_STATE_KEYS,
     CombatIntentError,
@@ -48,17 +63,14 @@ from .primitives import (
 from .targeting import takes_chosen_targets
 
 
-BENEFICIAL_MODES = frozenset({"healing", "buff", "stabilize", "temp_hp", "teleport", "revive"})
-
-
 def _target_side(mode: str) -> str:
-    """Server-owned target side for a spell effect, matching validation."""
+    """Server-owned target side for a spell effect, matching validation.
 
-    if mode in BENEFICIAL_MODES:
-        return "ally"
-    if mode == "dispel":
-        return "any"
-    return "enemy"
+    这张分类此前在 `validation_spells` 里还有一份内联副本（"只能对友方"那条
+    检查）；两份都对，但不保证同时改。现在两份都读 `spell_shapes` 的 `side`。
+    """
+
+    return SPELL_MODE_SHAPES[mode].side.value
 
 
 #: 事件类型 → 它把哪个字段写成"被点名的生物"。
@@ -122,10 +134,40 @@ def preview_affected(result: dict[str, Any]) -> list[str]:
     return affected
 
 
-class CombatViewMixin:
+def project_combat_view(instance: Any) -> dict[str, Any] | None:
+    """Read-only combat turn view derived from ``ruleset_state["combat"]``.
+
+    Lives here rather than beside the runtime: it reads nothing but the combat
+    slice, and the engine registers it as this runtime's projector.
+    """
+
+    combat = ruleset_runtime.read_state(instance).get("combat")
+    if not isinstance(combat, Mapping):
+        return None
+    active = combat.get("status") == "active"
+    try:
+        turn_index = int(combat.get("turn_index", 0) or 0)
+    except (TypeError, ValueError):
+        turn_index = 0
+    view = {
+        "combat_state": "active" if active else "none",
+        "combat_active": active,
+        "initiative_order": list(combat.get("initiative") or []),
+        "initiative_current": turn_index,
+    }
+    if active:
+        slot = current_turn_slot(combat) if type(combat.get("turn_index")) is int else None
+        view["current_actor_id"] = str(slot["actor_id"]) if slot is not None else ""
+    return view
+
+
+class CombatViewMixin(CombatFormViewMixin):
     """Project canonical combat state into presentation-safe actor views."""
 
     __slots__ = ()
+
+    # Supplied by the engine that composes this mixin.
+    features: Any
 
     def _companion(self, instance: Any, raw_id: str) -> dict[str, Any]:
         """从 DND party companion 权威状态读取一个活跃的 AI 队友。"""
@@ -147,6 +189,25 @@ class CombatViewMixin:
             companion_id: companion
             for companion_id, companion in companions.items()
             if isinstance(companion, dict) and companion.get("active", True)
+        }
+
+    def _summon(self, instance: Any, raw_id: str) -> dict[str, Any]:
+        """从 ruleset_state.party.summons 读取一个活跃的召唤物记录。"""
+        record = self._active_summons(instance).get(raw_id)
+        if not isinstance(record, dict):
+            raise CombatIntentError("summon actor does not exist")
+        return record
+
+    def _active_summons(self, instance: Any) -> dict[str, dict[str, Any]]:
+        state = ruleset_runtime.read_state(instance)
+        party = state.get("party") if isinstance(state, dict) else None
+        summons = party.get("summons") if isinstance(party, dict) else None
+        if not isinstance(summons, dict):
+            return {}
+        return {
+            summon_id: record
+            for summon_id, record in summons.items()
+            if isinstance(record, dict)
         }
 
     def _build_base_actor_view(
@@ -178,74 +239,35 @@ class CombatViewMixin:
             view["actor_id"] = _companion_actor(raw_id)
             view["kind"] = "companion"
             view = self._with_hands(combat, view)
+            view = self._shaped_view(view, character)
             return view, character
+        if kind == "summon":
+            record = self._summon(instance, raw_id)
+            entry = {
+                **deepcopy(record.get("derived") or {}),
+                "hp": int(record.get("hp", 0) or 0),
+                "max_hp": int(record.get("max_hp", 0) or 0),
+                "conditions": record.get("conditions") or {},
+                "usage": record.get("usage") or {},
+            }
+            view = statblock_actor_view(
+                actor_id, kind="summon", side="party", entry=entry,
+            )
+            view["summon_id"] = raw_id
+            view["name"] = str((record.get("derived") or {}).get("name") or raw_id)
+            view["owner_actor_id"] = str(record.get("owner_actor_id") or "")
+            view["summon_kind"] = str(record.get("summon_kind") or "")
+            view["can_attack"] = bool(record.get("can_attack", True))
+            if "form_id" in record:
+                view["form_id"] = str(record["form_id"])
+            return view, None
         if kind == "enemy":
             enemy = combat.get("enemies", {}).get(raw_id)
             if not isinstance(enemy, dict):
                 raise CombatIntentError("enemy actor does not exist")
-            # S0-MM9B：当前形态覆盖尺寸与速度。形态是这一场战斗里的状态，
-            # 与 Wild Shape 那种角色级变形不是一回事（见 enemy_forms.py）。
-            form = enemy.get("form")
-            form = form if isinstance(form, dict) else {}
-            view = {
-                "actor_id": actor_id, "kind": "enemy", "id": raw_id, "side": "enemy",
-                "hp": int(enemy.get("hp", 0) or 0),
-                "max_hp": int(enemy.get("max_hp", 0) or 0),
-                "armor_class": int(enemy.get("armor_class", 10) or 10),
-                "speed": int(enemy.get("speed", 30) or 30),
-                "abilities": deepcopy(enemy.get("abilities") or {}),
-                "saving_throws": deepcopy(enemy.get("saving_throws") or {}),
-                "attacks": deepcopy(enemy.get("attacks") or []),
-                # S0-MM3b：动作容器随 stat block 一起投影——Multiattack 不是
-                # 攻击，但它的每一下都引用上面的攻击表。
-                "actions": deepcopy(enemy.get("actions") or []),
-                # S0-MM3c：动作的使用账要能读回——recharge 与 per_day 的可用性
-                # 不是可以现算的事实，它由 reducer 记账。
-                "usage": deepcopy(enemy.get("usage") or {}),
-                # S0-MM3d：特质随 stat block 投影，消费者（豁免优势、集群
-                # 战术、传奇抗性、飞行经过）都从这一份读，不各自解析文本。
-                "traits": deepcopy(enemy.get("traits") or []),
-                **({"reactions": deepcopy(enemy["reactions"])}
-                   if enemy.get("reactions") else {}),
-                "conditions": deepcopy(enemy.get("conditions") or {}),
-                "death_saves": {}, "equipment_refs": [], "spell_refs": [], "slots": {},
-                "weapon_category_refs": [],
-                "proficiency_bonus": int(enemy.get("proficiency_bonus") or 0),
-                "creature_type": str(enemy.get("creature_type") or ""),
-                "counterspell_dc": int(enemy.get("counterspell_dc", 0) or 0),
-                # S0-MM1：stat block 的事实必须能被读回。缺省一律"未知/空"，
-                # 不猜一个 medium 或 30 尺——消费方对未知 fail closed。
-                "size": str(form.get("size") or enemy.get("size") or ""),
-                "speeds": deepcopy(
-                    {**(
-                        enemy.get("speeds")
-                        or {"walk": int(enemy.get("speed", 30) or 30)}
-                    ), **(form.get("speeds") or {})}
-                ),
-                "senses": deepcopy(enemy.get("senses") or {}),
-                "resist_damage_types": list(enemy.get("resist_damage_types") or []),
-                "immune_damage_types": list(enemy.get("immune_damage_types") or []),
-                "vulnerable_damage_types": list(
-                    enemy.get("vulnerable_damage_types") or []
-                ),
-                "condition_immunities": list(enemy.get("condition_immunities") or []),
-                "cr": str(enemy.get("cr") or ""),
-                "xp": int(enemy.get("xp", 0) or 0),
-                # S0-MM2：技能的生效值来自 stat block（声明即覆盖），六个
-                # 非特质字段一并投影，避免"校验过了、视图读不到"。
-                "skill_values": deepcopy(enemy.get("skills") or {}),
-                "skill_refs": [], "concentration": None,
-                "languages": list(enemy.get("languages") or []),
-                "subtype": str(enemy.get("subtype") or ""),
-                "hit_dice": str(enemy.get("hit_dice") or ""),
-                "passive_perception": int(enemy.get("passive_perception") or 0),
-                **({"form": deepcopy(form)} if form else {}),
-            }
-            if form.get("speeds"):
-                # `speed` 是移动结算读的那一个值；形态改了速度就得同步，否则
-                # 视图说 20 尺、回合预算还是 30 尺。口径与敌人生成一致：步行
-                # 与飞行取高者，攀爬/游泳不参与（见 statblock.movement_budget）。
-                view["speed"] = statblock.movement_budget(form["speeds"]) or view["speed"]
+            return statblock_actor_view(
+                actor_id, kind="enemy", side="enemy", entry=enemy,
+            ), None
             return view, None
         raise CombatIntentError("actor_id is invalid")
 
@@ -269,6 +291,12 @@ class CombatViewMixin:
         views.extend(
             self._base_actor_view(instance, combat, _companion_actor(companion_id))
             for companion_id in sorted(self._active_companions(instance))
+        )
+        views.extend(
+            self._base_actor_view(
+                instance, combat, str(self._active_summons(instance)[summon_id]["actor_id"]),
+            )
+            for summon_id in sorted(self._active_summons(instance))
         )
         return views
 
@@ -307,6 +335,18 @@ class CombatViewMixin:
             view["actor_id"] = _companion_actor(raw_id)
             view["kind"] = "companion"
             return view
+        if kind == "summon":
+            record = self._active_summons(instance).get(raw_id)
+            if not isinstance(record, dict):
+                raise CombatIntentError("summon actor does not exist")
+            derived = record.get("derived") or {}
+            return {
+                "actor_id": actor_id, "kind": "summon",
+                "hp": int(record.get("hp", 0) or 0),
+                "speed": int(derived.get("speed", 30) or 30),
+                "conditions": deepcopy(record.get("conditions") or {}),
+                "build": {},
+            }
         enemy = enemies[raw_id]
         return {
             "actor_id": actor_id, "kind": "enemy", "hp": enemy["hp"],
@@ -355,120 +395,6 @@ class CombatViewMixin:
                 "condition": [],
             },
         }
-
-    def _shaped_view(
-        self, view: dict[str, Any], character: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Apply an active shape-shift to the actor view.
-
-        The composition lives in ``forms.panel`` so this method only does the two
-        things combat owns: find the stat block by ref, and put the result back
-        into the view's existing keys.  Nothing here decides *which* slots a form
-        replaces -- that is the effect's policy table.
-        """
-
-        forms = character.get("forms")
-        active = forms.get("active") if isinstance(forms, dict) else None
-        if not isinstance(active, dict):
-            return view
-        entry = self._statblock_by_ref(str(active.get("form_ref") or ""))
-        if entry is None:
-            # 找不到形态不能静默回退：那样"变形中"的角色会拿着人类面板继续打，
-            # 而所有消费者都以为他在野兽形态里。抛出来让人看见。
-            raise CombatIntentError(
-                f"active form is missing from the catalogue: {active.get('form_ref')!r}"
-            )
-        try:
-            state = FormState.from_payload(active)
-        except FormStateError as exc:
-            raise CombatIntentError(f"active form state is invalid: {exc}") from exc
-        equipment = character.get("equipment") or {}
-        item_refs = equipment.get("item_refs") or []
-        merged_refs = merged_refs_for(state, item_refs)
-        inactive_refs = inactive_refs_for(state, item_refs)
-        character_panel = panel_from_view(view)
-        if inactive_refs:
-            # merged / dropped 装备在形态内都没有穿戴效果，所以"你自己的 AC"要按
-            # **去掉它们**重算，而不是把一个含护甲加值的数拿去和形态 AC 比高。
-            character_panel = StatPanel(
-                **{
-                    **character_panel.__dict__,
-                    "armor_class": self._armor_class_without(character, inactive_refs),
-                }
-            )
-        merged = assume_form(character_panel, entry, state)
-        limits = restrictions(state)
-        view = {
-            **view,
-            "abilities": dict(merged.abilities),
-            "armor_class": merged.armor_class,
-            "speed": int(merged.speeds.get("walk", view.get("speed", 0)) or 0),
-            "saving_throws": dict(merged.saving_throws),
-            "skill_values": dict(merged.skills),
-            "attacks": list(merged.attacks),
-            "max_hp": merged.hp,
-            "hit_dice": merged.hit_dice,
-            "size": merged.size,
-            "creature_type": merged.creature_type,
-            "form_ref": state.form_ref,
-            # 形态的特质是 stat block 的一部分：消费者（抗魔、集群战术、flyby…）
-            # 读的是同一个 traits 列表，不另开一份。
-            "traits": deepcopy(entry.get("traits") or []),
-            "form_assumed_at_minute": int(state.assumed_at_minute),
-            "form_duration_hours": int(state.duration_hours),
-            "form_sources": dict(merged.sources),
-            "spellcasting_allowed": bool(limits["spellcasting"]),
-            # merged 的装备在形态内**没有效果**：把 ref 投影出去，让 AC/攻击/
-            # 熟练的消费者排除它们，而不是从一个已含加值的数里减。
-            "merged_item_refs": merged_refs,
-        }
-        # 逐件过滤形态内不再穿戴的装备（merge 与 drop 均不可用）：混合模式下
-        # 不能只看全局布尔，否则 merge/drop 的装备仍会残留在 equipment_refs 与
-        # hands 中。
-        inactive_set = set(inactive_refs)
-        if not limits["equipment_effects"]:
-            view["equipment_refs"] = []
-            view["hands"] = {"left": None, "right": None}
-        elif inactive_set:
-            view["equipment_refs"] = [
-                ref for ref in (view.get("equipment_refs") or [])
-                if str(ref) not in inactive_set
-            ]
-            raw_hands = view.get("hands")
-            if isinstance(raw_hands, dict):
-                view["hands"] = {
-                    side: (
-                        held if held is not None and str(held) not in inactive_set else None
-                    )
-                    for side, held in raw_hands.items()
-                }
-        if not limits["spellcasting"]:
-            view["spell_refs"] = []
-            view["class_spell_refs"] = []
-            view["spell_grants"] = []
-            view["free_cast_slots"] = []
-            view["slots"] = {}
-        return view
-
-    def _armor_class_without(
-        self, character: dict[str, Any], merged_refs: list[str],
-    ) -> int:
-        """AC 重算：只排除 merged 装备，其余输入与角色派生一致。
-
-        无甲防御（武僧/野蛮人）的额外能力加值这里没有传：druid 没有它，而漏传
-        只会**低估**自己的 AC，绝不会让形态凭空变强（取高时更保守）。
-        """
-
-        equipment = character.get("equipment")
-        refs = [
-            str(ref) for ref in (equipment or {}).get("item_refs") or []
-            if str(ref) not in merged_refs
-        ]
-        proficiencies = character.get("proficiencies") or {}
-        return derive_armor_class(
-            character.get("abilities") or {}, refs, self.bundle,
-            armor_category_refs=proficiencies.get("armor_category_refs") or [],
-        )
 
     def _ward_resistance_type(
         self, combat: dict[str, Any], actor_id: str, character: dict[str, Any],
@@ -551,9 +477,50 @@ class CombatViewMixin:
                     return dict(entry)
         return None
 
+    def _statblock_summon_forms(
+        self, effect: Mapping[str, Any], actor: dict[str, Any], spell_ref: str,
+    ) -> list[dict[str, str]]:
+        pool = effect.get("summon_form_pool") or {}
+        options: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for catalog in self.bundle.list("monster_catalog"):
+            for entry in catalog.get("entries") or []:
+                if (
+                    str(entry.get("creature_type") or "") != str(pool.get("creature_type") or "")
+                    or str(entry.get("cr") or "") != str(pool.get("cr") or "")
+                ):
+                    continue
+                form_id = str(entry.get("id") or "")
+                if not form_id or form_id in seen:
+                    continue
+                seen.add(form_id)
+                options.append({
+                    "id": form_id, "name": str(entry.get("name") or form_id),
+                })
+        extra_forms = chain_familiar_forms_for_spell(
+            self.features, self._feature_character(actor), spell_ref,
+        )
+        for form_ref in extra_forms:
+            if form_ref in seen:
+                continue
+            entry = self._statblock_by_ref(form_ref)
+            if entry is None:
+                continue
+            seen.add(form_ref)
+            options.append({
+                "id": form_ref,
+                "name": str(entry.get("name") or form_ref),
+                "creature_type": str(entry.get("creature_type") or ""),
+            })
+        return options
+
     def _player_view(
         self, uid: str, character: dict[str, Any], now_minutes: int = 0,
     ) -> dict[str, Any]:
+        # Lazy import: the field package imports the combat engine at module
+        # load, so a top-level import here would close that cycle.
+        from src.rulesets.dnd2024.field.long_effects_view import project_long_effects
+
         class_magic = character.get("spellcasting", {}).get("class")
         class_magic = class_magic if isinstance(class_magic, dict) else {}
         conditions = character.get("conditions")
@@ -590,38 +557,60 @@ class CombatViewMixin:
         # 固定环阶、recharge、剩余次数与所选法术，结算时按 (slot, level)
         # 匹配一个来源。
         free_cast_slots = casting["free_cast_slots"]
+        derived = character.get("derived") or {}
+        derived_speed = max(0, int(derived.get("speed", 30) or 30))
+        # 长时效果里携带的形态事实（大型形态的 +10 速度与体形）只在持续期成立：
+        # project_long_effects 已经按世界时钟裁掉过期项，视图与规则读同一份。
+        long_effects = project_long_effects(character, now_minutes, True)
+        speed_bonus = 0
+        size_override = ""
+        for effect in long_effects.values():
+            detail = effect.get("detail") if isinstance(effect, dict) else None
+            if not isinstance(detail, dict):
+                continue
+            bonus = detail.get("speed_bonus")
+            if isinstance(bonus, int) and not isinstance(bonus, bool) and bonus > speed_bonus:
+                speed_bonus = bonus
+            declared_size = str(detail.get("size") or "")
+            if declared_size:
+                size_override = declared_size
+        effective_speed = derived_speed + speed_bonus
         view: dict[str, Any] = {
             "actor_id": _player_actor(uid), "kind": "player", "id": uid, "side": "party",
             # 尺寸是角色卡上的事实（species 的 size_options），也是"击倒只对
             # Medium 或更小生效"这类 rider 门槛的唯一依据。缺省留空表示未知，
             # 有门槛的 rider 对未知尺寸 fail closed。
-            "size": str(
+            "size": size_override or str(
                 ((character.get("identity") or {}).get("size") or "")
             ),
+            # 物种身份随视图走：战斗里的静态物种规则（抗性、豁免优势、受擒
+            # 检定优势）都从它解析；`_feature_character` 把它带进切片。
+            "species_ref": str(
+                (character.get("sources") or {}).get("species_ref")
+                or (character.get("identity") or {}).get("species_ref")
+                or ""
+            ),
+            "alignment": str((character.get("identity") or {}).get("alignment") or "neutral"),
             "hp": int(resources.get("hp", 0) or 0),
             "max_hp": int(resources.get("max_hp", 0) or 0),
             "temp_hp": int(resources.get("temp_hp", 0) or 0),
+            # S0-F34d：Hit Point Dice 剩余数与骰型是角色卡事实，战斗内消费
+            # （声明式命中选项的 Hit Die 治疗）与视图都要读同一份投影。
+            "hit_dice": deepcopy(resources.get("hit_dice") or {}),
             "armor_class": int(character.get("derived", {}).get("armor_class", 10) or 10),
             # 护甲力量惩罚已经由 ``derive_speed`` 扣过一次。战斗侧若在这里
             # 再减一遍 ``armor_training.speed_penalty``，角色卡与战斗就会报出
             # 两个不同的速度（力量 8 穿链甲：卡 20 尺、战斗 10 尺），而两边
             # 都不报错。派生值只有一份，投影只搬不重算。
-            "speed": max(0, int(character.get("derived", {}).get("speed", 30) or 30)),
-            # 飞行不住在静态派生里：它来自 long_effects（每个来源取最高），
-            # 到期按世界时钟的绝对分钟判定。
-            "fly_speed": fly_speed_from(character, now_minutes),
+            "speed": effective_speed,
+            # 游泳速度是深水计价唯一要看的东西；派生只此一份，条件授予（speed_grants）取高。
+            "swim_speed": max(0, int(derived.get("swim_speed", 0) or 0), condition_granted_speed(self.catalog.conditions, conditions, effective_speed, "swim")),
+            # 飞行不住静态派生里：long_effects 取最高（按世界时钟到期），条件授予并入。
+            "fly_speed": max(fly_speed_from(character, now_minutes), condition_granted_speed(self.catalog.conditions, conditions, effective_speed, "fly")),
             # 过期项不投出去：同一份视图里 fly_speed 已按到期判定归零，
-            # long_effects 若原样搬出去，两个字段会互相矛盾。
-            "long_effects": {
-                effect_id: deepcopy(effect)
-                for effect_id, effect in (character.get("long_effects") or {}).items()
-                if not (
-                    isinstance(effect, dict)
-                    and isinstance(effect.get("expires_at"), int)
-                    and not isinstance(effect.get("expires_at"), bool)
-                    and now_minutes >= effect["expires_at"]
-                )
-            },
+            # long_effects 若原样搬出去，两个字段会互相矛盾。演员视图是
+            # 内部/GM 视图，GM-only 条目不在这里裁剪。
+            "long_effects": long_effects,
             "armor_training": deepcopy(
                 character.get("derived", {}).get("armor_training") or {}
             ),
@@ -638,6 +627,23 @@ class CombatViewMixin:
                 character.get("proficiencies", {}).get("weapon_category_refs") or []
             ),
             "equipment_refs": list(character.get("equipment", {}).get("item_refs") or []),
+            # 逐实例的装备投影：武器攻击、契约刃与形态过滤都以它为准；上面
+            # 的 equipment_refs 只是旧读者用的去重兼容视图。
+            "equipment_items": deepcopy(canonical_equipment_items(character)),
+            # Pact of the Blade 的绑定是角色卡事实（`ruleset_character.pact_weapon`）。
+            # 投影的是"还在装备清单里的"那个实例：卖出或丢弃之后 Cha、熟练与
+            # 类型选择必须同时消失，而不是等下一次协调才发现。同一个判断里也
+            # 要求特性还在——升级时换掉这条祈唤，残留的绑定不该继续生效。
+            "pact_weapon_ref": (
+                carried_pact_weapon_ref(character)
+                if self.features.has_feature(character, PACT_OF_THE_BLADE)
+                else ""
+            ),
+            "pact_weapon_instance": (
+                carried_pact_weapon_instance(character)
+                if self.features.has_feature(character, PACT_OF_THE_BLADE)
+                else ""
+            ),
             "spell_refs": casting["spell_refs"],
             "class_spell_refs": casting["class_spell_refs"],
             "slots": deepcopy(class_magic.get("slots_current") or {}),
@@ -690,6 +696,7 @@ class CombatViewMixin:
                 },
             },
             "class_resources": deepcopy(feature_projection["class_resources"]),
+            "species_resources": deepcopy(resources.get("species") or {}),
             "martial_arts_die": str(feature_projection["unarmed_damage_die"]),
             # Heroic Inspiration is a character-scoped flag: a turn-start grant
             # that combat could not read back would be re-granted every round.
@@ -715,8 +722,11 @@ class CombatViewMixin:
         # S0-F18 §4.2.4：感官是角色自己的属性，必须在 actor view 里。挂在
         # cast_spell 那一行会让"法术用尽 / 不在自己回合"时整条感官消失，
         # 而 Blindsight 30 与能否施法无关。
-        view["senses"] = sense_declarations(self, view)
-        return view
+        # S0-GEO8：角色的物种也能授予感官（黑暗视觉）。它不来自特性——
+        # `features_for` 只走 by_class——所以必须在这里按 `sources.species_ref`
+        # 查实体补上，否则"精灵在黑暗里看得见"这条规则没有任何东西去实现。
+        view["senses"] = sense_declarations(self, view, declared=species_senses(self, character))
+        return apply_worn_projection(view, character, self.bundle)
 
     @staticmethod
     def _spell_caster(actor: dict[str, Any], spell_ref: str) -> dict[str, Any]:
@@ -748,52 +758,9 @@ class CombatViewMixin:
         return exception == "mounted" and bool(actor.get("mounted"))
 
     def _default_hands(self, actor: dict[str, Any]) -> dict[str, Any]:
-        """Derive the opening grip from the equipment list.
-
-        ``equipment`` is a loadout, not a pose: it says what the character
-        carries by default.  This derivation is what turns it into two hands,
-        once per encounter, and only a declared swap may change it afterwards.
-        A two-handed weapon wins both hands; otherwise one-handed weapons fill
-        the right hand first, and shields take whatever hand is left.
-        """
-
-        two_handed: str = ""
-        one_handed: list[str] = []
-        shields: list[str] = []
-        for raw in actor.get("equipment_refs") or []:
-            ref = str(raw)
-            weapon_id = ref.removeprefix("item:")
-            weapon = self.catalog.weapons.get(weapon_id)
-            if isinstance(weapon, dict):
-                if weapon.get("two_handed") and not self._hand_exception_applies(actor, weapon):
-                    two_handed = two_handed or ref
-                else:
-                    one_handed.append(ref)
-                continue
-            item = self.bundle.get("item", weapon_id) or {}
-            if item.get("item_type") == "shield":
-                shields.append(ref)
-        if two_handed:
-            if shields:
-                # 盾牌是绑在手臂上的：戴着盾就不可能把两只手都交给双手武器。
-                # 这种"实际握不住"的姿势要如实表达出来，让校验拒绝，而不是
-                # 在投影里把盾悄悄摘掉。
-                return {"left": shields[0], "right": two_handed}
-            return {"left": two_handed, "right": two_handed}
-        hands: dict[str, Any] = {"left": None, "right": None}
-        for ref in one_handed:
-            if hands["right"] is None:
-                hands["right"] = ref
-            elif hands["left"] is None:
-                hands["left"] = ref
-            else:
-                break
-        for ref in shields:
-            if hands["left"] is None:
-                hands["left"] = ref
-            elif hands["right"] is None:
-                hands["right"] = ref
-        return hands
+        return default_hands(
+            actor, self.catalog, self.bundle, self._hand_exception_applies,
+        )
 
     def hands_for(self, combat: dict[str, Any], actor: dict[str, Any]) -> dict[str, Any]:
         """The actor's current grip: a declared swap, else the opening grip.
@@ -831,7 +798,7 @@ class CombatViewMixin:
         and only for the refs the feature boundary reported as benefiting.
         """
 
-        if actor["kind"] == "enemy":
+        if actor["kind"] in {"enemy", "summon"}:
             return deepcopy(actor["attacks"])
         if actor.get("form_ref"):
             # 野兽形态的攻击来自 stat block：命中加值、伤害段、射程都在里面，
@@ -843,25 +810,43 @@ class CombatViewMixin:
         benefitting = {
             str(ref) for ref in actor.get("martial_arts_weapon_refs") or []
         }
+        bonded = str(actor.get("pact_weapon_ref") or "")
+        bonded_instance = str(actor.get("pact_weapon_instance") or "")
         result = []
-        for ref in actor["equipment_refs"]:
-            weapon_id = str(ref).removeprefix("item:")
-            weapon = self.catalog.weapons.get(weapon_id)
-            if weapon:
-                item = self.bundle.get("item", weapon_id) or {}
+        for ref, base_ref, instance_id, weapon_id, weapon, name in weapon_profile_inputs(
+            actor, self.bundle, self.catalog.weapons,
+        ):
+            profile = {
+                "weapon_ref": ref,
+                "item_ref": base_ref,
+                "instance_id": instance_id,
+                "id": weapon_id,
+                **deepcopy(weapon),
+                "name": name,
+            }
+            if base_ref in benefitting or ref in benefitting:
+                profile = martial_arts_profile(
+                    profile,
+                    damage_die=str(actor.get("martial_arts_die") or ""),
+                    ability_choice=actor.get("unarmed_ability_choice") or (),
+                )
+            is_bonded = (
+                bool(bonded_instance) and instance_id == bonded_instance
+            ) or (
+                not bonded_instance and not instance_id and bool(bonded)
+                and base_ref == bonded
+            )
+            if is_bonded:
+                # 契约刃：魅力**可以**替代力量/敏捷，不是必须。V1 与 Martial
+                # Arts 同一条口径——给出候选项，由 `attack_ability()` 取修正
+                # 值最高者；因为 Cha 不会比 Str/Dex 更差，这等价于"用魅力"，
+                # 却不需要在意图里加个开关，也不会让客户端传 modifier 进来。
                 profile = {
-                    "weapon_ref": ref,
-                    "id": weapon_id,
-                    **deepcopy(weapon),
-                    "name": str(item.get("name") or weapon.get("name") or weapon_id),
+                    **profile,
+                    "ability_choice": ["str", "dex", "cha"],
+                    "pact_weapon": True,
                 }
-                if str(ref) in benefitting:
-                    profile = martial_arts_profile(
-                        profile,
-                        damage_die=str(actor.get("martial_arts_die") or ""),
-                        ability_choice=actor.get("unarmed_ability_choice") or (),
-                    )
-                result.append(profile)
+            result.append(profile)
         unarmed = self._unarmed_strike(actor)
         if unarmed is not None:
             result.append(unarmed)
@@ -926,13 +911,13 @@ class CombatViewMixin:
             "consecrations_supported": False,
         }
 
-    def _spell_statuses(self, instance, actor, economy, trigger=None, *, is_current=True):
+    def _spell_statuses(self, instance, actor, economy, *, is_current=True):
         """Known spells remain visible even when no cast is currently legal."""
         if actor["kind"] not in {"player", "companion"}:
             return []
         available = {
             row["spell_ref"]
-            for row in self._available_spells(instance, actor, economy, trigger)
+            for row in self._available_spells(instance, actor, economy)
         }
         statuses = []
         for ref in actor["spell_refs"]:
@@ -947,15 +932,13 @@ class CombatViewMixin:
                 reason = "not_your_turn"
             elif "rage" in actor["conditions"]:
                 reason = "raging"
-            elif effect["mode"] == "reaction_defense":
+            elif shape_of(effect).window is Window.ON_BEING_HIT:
                 reason = "requires_being_hit"
-            elif effect["mode"] == "triggered_damage" and not trigger:
+            elif shape_of(effect).window is Window.ON_HIT:
                 reason = "requires_melee_hit"
-            elif trigger and effect["mode"] != "triggered_damage":
-                reason = "finish_melee_hit"
             elif ref not in available:
                 cost = "bonus_action" if str(spell["casting_time"]).startswith("Bonus Action") else "action"
-                reason = "action_spent" if not slot_available(economy, cost) else "slot_already_spent" if economy.get("slot_spell_cast") else "no_spell_slot"
+                reason = "action_spent" if not slot_available(economy, cost) else "slot_already_spent" if economy.get("slot_spell_cast") else free_cast_blocked_reason(self.features, self._feature_character(actor), actor, ref, int(spell["level"]), actor_light_tier(ruleset_runtime.read_state(instance).get("combat") or {}, str(actor["actor_id"]))) or "no_spell_slot"
             statuses.append({"spell_ref": ref, "name": spell["name"], "blocked_reason": reason})
         return statuses
 
@@ -983,6 +966,8 @@ class CombatViewMixin:
         return {
             **effective,
             "weapon_ref": UNARMED_STRIKE_REF,
+            "item_ref": UNARMED_STRIKE_REF,
+            "instance_id": None,
             "id": UNARMED_STRIKE_REF,
             "name": self.catalog.labels.get(UNARMED_STRIKE_REF) or UNARMED_STRIKE_REF,
             "unarmed": True,
@@ -999,7 +984,7 @@ class CombatViewMixin:
         declare a profile the actor does not actually have.
         """
 
-        if actor["kind"] == "enemy":
+        if actor["kind"] in {"enemy", "summon"}:
             attack_id = str(intent.get("attack_id") or "")
             return next(
                 (deepcopy(item) for item in actor["attacks"] if item.get("id") == attack_id),
@@ -1016,14 +1001,9 @@ class CombatViewMixin:
                 ),
                 None,
             )
-        weapon_ref = str(intent.get("weapon_ref") or "")
-        return next(
-            (
-                item for item in self._available_attacks(actor)
-                if item["weapon_ref"] == weapon_ref
-            ),
-            None,
-        )
+        weapon_ref = declared_weapon_target(intent)
+        found = declared_attack_profile(self._available_attacks(actor), weapon_ref)
+        return None if found is None else dict(found)
 
     def _declared_action(
         self, actor: dict[str, Any], intent: dict[str, Any],
@@ -1043,6 +1023,38 @@ class CombatViewMixin:
                 # 所以"界面不该显示"和"引擎会拒绝"不可能分叉。
                 return None
             return deepcopy(action)
+        return self._granted_action(actor, action_id)
+
+    def _granted_action(
+        self, actor: dict[str, Any], action_id: str,
+    ) -> dict[str, Any] | None:
+        """一条**状态**授予的动词，长得和 stat block 的 convert_action 一样。
+
+        怪物把"用附赠动作做 Disengage"写在自己的 ``actions`` 里（S0-MM10A）；
+        法术没有那份列表，但它同样可以授权一个动词（Expeditious Retreat 的
+        "附赠动作 Dash"）。两者在解析口汇合，校验与结算因此读同一份答案。
+
+        回落**不**放宽未知 id：只有某个正在携带的状态真的声明了这个 id，
+        这里才返回声明。手上没这条状态时，同一个 id 立刻变得非法——这就是
+        "专注断了，附赠 Dash 也没了"在代码里的样子。
+        """
+
+        if not action_id:
+            return None
+        for code, entry in (actor.get("conditions") or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            declared = self.catalog.effects.get(str(code)) or {}
+            for row in declared.get("convert_actions") or []:
+                if not isinstance(row, dict) or str(row.get("id") or "") != action_id:
+                    continue
+                return {
+                    "id": action_id,
+                    "kind": "convert_action",
+                    "cost": str(row.get("cost") or "action"),
+                    "grants": [str(verb) for verb in row.get("grants") or []],
+                    "source_ref": str(declared.get("source_ref") or ""),
+                }
         return None
 
     def _multiattack_parts(
@@ -1188,9 +1200,13 @@ class CombatViewMixin:
                 features[feature_id] = deepcopy(stored)
         return {
             "build": actor.get("build") or {},
+            "species_ref": str(actor.get("species_ref") or ""),
             "features": features,
             "abilities": actor.get("abilities") or {},
-            "resources": {"class": class_state},
+            "resources": {
+                "class": class_state, "hit_dice": deepcopy(actor.get("hit_dice") or {}),
+                "species": deepcopy(actor.get("species_resources") or {}),
+            },
             "spellcasting": {"class": {
                 "slots_current": actor.get("slots") or {},
                 "slots_max": actor.get("slots_max") or {},
@@ -1218,7 +1234,6 @@ class CombatViewMixin:
 
     def _available_spells(
         self, instance: Any, actor: dict[str, Any], economy: dict[str, Any],
-        trigger: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         if actor["kind"] not in {"player", "companion"}:
             return []
@@ -1226,15 +1241,16 @@ class CombatViewMixin:
             # 狂暴期间不能施法（SRD 5.2.1 Rage: No Concentration or Spells）。
             return []
         result = []
+        character_level = int((actor.get("build") or {}).get("level", 1) or 1)
         for ref in actor["spell_refs"]:
             spell = self.spells.get(ref)
             effect = self.catalog.spell_effects.get(str(ref).removeprefix("spell:"))
             if spell is None or effect is None:
                 continue
-            if effect["mode"] == "triggered_damage" and not trigger:
-                continue
-            if effect["mode"] == "reaction_defense":
-                # 只能在被攻击命中时，通过 hit_reaction_spell 决策施放。
+            # 只有 CAST 窗口的法术能经 cast_spell 直施；ON_HIT 与 ON_BEING_HIT
+            # 各自只在自己的窗口（命中触发 / 受击反应）里出现。
+            shape = shape_of(effect)
+            if shape.window is not Window.CAST:
                 continue
             cost = "bonus_action" if str(spell["casting_time"]).startswith("Bonus Action") else "action"
             if not slot_available(economy, cost):
@@ -1243,14 +1259,22 @@ class CombatViewMixin:
                 int(level) for level, count in actor["slots"].items()
                 if int(count) > 0 and int(level) >= int(spell["level"]) and not economy.get("slot_spell_cast")
             ] if spell["level"] > 0 else [0]
-            if spell["level"] > 0 and not economy.get("slot_spell_cast"):
+            slot_route = spell_slot_route(actor, ref)
+            if spell["level"] > 0 and not slot_route:
+                # 免槽行让法术"可以施放"，但它**不是**法术位路径（Armor of
+                # Shadows 的 Mage Armor 只能免费放）。列出一个服务端会拒的槽
+                # 比不列更糟：玩家点了才知道不行。
+                available_slots = []
+            if spell["level"] > 0 and slot_route and not economy.get("slot_spell_cast"):
                 # 临时槽在普通槽表之外，但施法时它是真槽：不并进来，玩家就
                 # 看得到"我造了个槽"却选不了它。
                 for level, count in (actor.get("font_slots") or {}).items():
                     if int(count) > 0 and int(level) >= int(spell["level"]):
                         available_slots.append(int(level))
-            if spell["level"] > 0 and free_cast_resource(
-                actor, ref, int(spell["level"]),
+            if spell["level"] > 0 and free_cast_offered(
+                self.features, self._feature_character(actor), actor, ref,
+                int(spell["level"]),
+                actor_light_tier(ruleset_runtime.read_state(instance).get("combat") or {}, str(actor["actor_id"])),
             ):
                 available_slots.insert(0, 0)
             available_slots = sorted(set(available_slots))
@@ -1263,13 +1287,47 @@ class CombatViewMixin:
                     "casting_time": spell["casting_time"], "range": spell_range,
                     "mode": effect["mode"], "available_slot_levels": available_slots,
                     "target_side": _target_side(effect["mode"]),
-                    "target_count": int(effect.get("target_count", 1) or 1),
+                    "target_count": spell_target_limit(
+                        effect, spell, int(spell["level"]),
+                        character_level=character_level,
+                    ),
                     "upcast_target_count": int(effect.get("upcast_target_count", 0) or 0),
                     "repeat_targets": bool(effect.get("repeat_targets", False)),
                 }
+                if "summon_kind" in effect:
+                    row["summon_kind"] = str(effect.get("summon_kind") or "")
+                    if effect.get("summon_creature_types"):
+                        row["summon_creature_types"] = [
+                            str(item) for item in effect.get("summon_creature_types") or []
+                        ]
+                    if str(effect.get("summon_kind") or "") == "statblock":
+                        row["summon_forms"] = self._statblock_summon_forms(
+                            effect, actor, ref,
+                        )
+                    template_id = str(effect.get("summon_template") or "")
+                    template = (
+                        (self.catalog.summon_templates or {}).get(template_id)
+                        if template_id else None
+                    )
+                    forms = template.get("forms") if isinstance(template, Mapping) else None
+                    if isinstance(forms, list) and forms:
+                        row["summon_forms"] = [
+                            {"id": str(item.get("id") or ""), "name": str(item.get("name") or "")}
+                            for item in forms if isinstance(item, Mapping)
+                        ]
                 if effect.get("target_scope"):
                     row["target_scope"] = effect["target_scope"]
-                if effect["mode"] == "area":
+                elif not spell_slot_route(actor, ref):
+                    # 这个法术对这名角色没有别的施放路径，只有免槽行：每一行都
+                    # 自限时，面板就不该把盟友列成候选（Armor of Shadows）。
+                    # 反过来说，法术本身没被改动——法师的 Mage Armor 仍可给盟友。
+                    scope = free_cast_scope(
+                        self.features, self._feature_character(actor),
+                        list(actor.get("free_cast_slots") or ()), ref,
+                    )
+                    if scope:
+                        row["target_scope"] = scope
+                if shape.zone is ZoneKind.SETTLED:
                     # 区域法术的"对谁"不由目标列表决定，由几何决定；而几何里有一项
                     # 施放时才定：贴面立方（"originating from you"）朝哪边展开。
                     # 不投影出去，面板只能把它当成"选个目标"的普通法术——雷鸣波
@@ -1309,9 +1367,7 @@ class CombatViewMixin:
                     row["range_base"] = int(effect["range"])
                 if effect.get("resist_choice"):
                     row["resist_choice"] = list(effect["resist_choice"])
-                if effect["mode"] == "triggered_damage":
-                    row["trigger_target_id"] = trigger["target_id"]
-                if effect["mode"] == "spell_attack":
+                if shape.resolution is Resolution.ATTACK:
                     # Lucky is a feat resource, so it never appears in the
                     # actor's class-resource rows; ask the same authoritative
                     # pool lookup the attack/death-save declarations use.
@@ -1335,7 +1391,17 @@ class CombatViewMixin:
                 # `class_refs` 里的 Wizard，不是 `school == evocation`。
                 row["overchannel_available"] = bool(
                     max_slot and effect.get("damage")
-                    and effect["mode"] in {"spell_attack", "saving_throw", "automatic_damage"}
+                    # 三格：攻击、豁免、自动。`AUTOMATIC` 那一格装 11 个 mode，
+                    # 其中只有 `automatic_damage` 与 `triggered_damage` 带
+                    # `damage`，所以这里实际收进来的是这两族——比 main 按 mode
+                    # 名点名时多出触发型（今天不可达：三条触发法术都是 paladin，
+                    # 而下面认的是 Wizard）。区域不在这里，而 `validation_spells`
+                    # 的同类判断要把区域收进来再单独验"是否即时结算"——两者问的
+                    # 不是同一个问题：那边问"这条规则能不能用"，这里问"面板要不要
+                    # 显示这个按钮"。
+                    and shape.resolution in {
+                        Resolution.ATTACK, Resolution.SAVE, Resolution.AUTOMATIC,
+                    }
                     and OVERCHANNEL_SPELL_CLASS in spell["class_refs"]
                     and eligible_slots
                 )
@@ -1358,6 +1424,16 @@ class CombatViewMixin:
                 "actor_id": view["actor_id"], "kind": "companion", "side": "party", "hp": view["hp"],
                 "max_hp": view["max_hp"], "position": self._position(combat, view["actor_id"]),
                 "name": str(self._companion(instance, companion_id).get("name") or companion_id),
+                "is_dead": "dead" in view.get("conditions", {}),
+            })
+        for summon_id in sorted(self._active_summons(instance)):
+            actor_id = str(self._active_summons(instance)[summon_id]["actor_id"])
+            view = self._actor_view(instance, combat, actor_id)
+            targets.append({
+                "actor_id": view["actor_id"], "kind": "summon", "side": "party",
+                "hp": view["hp"], "max_hp": view["max_hp"],
+                "position": self._position(combat, view["actor_id"]),
+                "name": str(view.get("name") or summon_id),
                 "is_dead": "dead" in view.get("conditions", {}),
             })
         for enemy_id in combat.get("enemies", {}):

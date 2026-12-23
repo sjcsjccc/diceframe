@@ -79,8 +79,15 @@ SAME_DOMAIN_SERVICE_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("src.webui.services.resource_recovery", "src.webui.services.recovery_projection"),
     ("src.webui.services.characters", "src.webui.services.standing_portraits"),
     ("src.webui.services.ruleset_gameplay", "src.webui.services.ruleset_transactions"),
-    ("src.webui.services.ruleset_rest", "src.webui.services.world_time"),
-    ("src.webui.services.ruleset_ritual", "src.webui.services.world_time"),
+    # 休息 / 仪式 / 旅行 / 战斗外 field 动作都必须走 ``advance_game_time``，但它
+    # 已经下沉到 ``src.engine.world_events``（``commands`` 也要用同一个门，webui
+    # 服务不能被低层反向依赖），所以这条协作不再是 webui 服务之间的边。
+    # 旅行必须选"这一局正在显示的那张图"，而选图逻辑只有 maps 有。复制一份
+    # 选择器会让面板画 A 图、队伍走 B 图。
+    ("src.webui.services.ruleset_travel", "src.webui.services.maps"),
+    # 场景修订与旅行同属「规则集动作」世界事务：替换场景必须复用旅行服务的
+    # 同一份地图/旅程上下文（否则重掷用的表与环境可能和来时那一程不同）。
+    ("src.webui.services.ruleset_scene", "src.webui.services.ruleset_travel"),
     ("src.webui.services.game_controls", "src.webui.services.check_decisions"),
     ("src.webui.services.game_preferences", "src.webui.services.check_decisions"),
 })
@@ -234,11 +241,13 @@ IMPORT_CYCLE_ALLOWLIST: frozenset[frozenset[str]] = frozenset({
         "src.rulesets.dnd2024.combat.validation_spells",
         "src.rulesets.dnd2024.combat.view",
     }),
-    # dnd2024: combat.catalog <-> items activation/charges (3 modules)
+    # dnd2024: combat.catalog <-> items activation (2 modules).
+    # IT-8 shrank this SCC: items/charges no longer borrows DICE_RE from
+    # combat.catalog (recharge has its own dice regex).  The entry is
+    # shrink-only, so the old 3-module frozenset is replaced rather than kept.
     frozenset({
         "src.rulesets.dnd2024.combat.catalog",
         "src.rulesets.dnd2024.items.activation",
-        "src.rulesets.dnd2024.items.charges",
     }),
     # webui: package <-> api <-> domain assembly (5 modules)
     # #974 severed content recovery / ui_actions edges; #975 extracted

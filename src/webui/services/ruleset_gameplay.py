@@ -12,7 +12,7 @@ import secrets
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Mapping
 
 from src.webui.ruleset_draft_validation import validate_draft_shape
 from src.adventures import binding_matches
@@ -20,6 +20,7 @@ from src.engine import module_hooks, progression
 from src.engine.module_state import ModuleStateError
 from src.engine.modules import (
     adventure_runtime_state,
+    combat_transcript,
     economy_state,
     ruleset_runtime,
     session_stats,
@@ -29,16 +30,14 @@ from src.engine.staged_transaction import fork_domain_state
 from src.tactical_scene.codec import decode_tactical_scene_document
 from src.tactical_scene.contract import TacticalSceneContractError
 from src.tactical_scene.ops import PLACEABLE_UPDATE, TacticalSceneOpError
+from src.webui.scene_board import scene_ambient, scene_lights
 from src.webui.services.tactical_scene_ops import Broadcast, _broadcast_projection
 from src.engine.action_gate import (
     GateRequest, ROUND_PROCESSING, SOURCE_INTENT, STRUCTURED_INTENT_POLICY,
     check_not_judging, check_seat_exists, evaluate,
 )
-from src.rulesets.automation import (
-    advance_automatic_intents,
-    append_public_timeline_entry,
-    is_public_story_milestone,
-)
+from src.rulesets.automation import advance_automatic_intents
+from src.rulesets.combat_narration import narrate_combat_batches, project_applied_batch
 from src.rulesets.contracts import (
     AdventureBindingMigrationRuntime,
     AuthoritativeIntentHooks,
@@ -108,6 +107,8 @@ class RulesetGameplayDependencies:
     #   同 intent 重试命中同一收据，不重算也不产生"新骰面"。
     # 需要确定性回放的部署可显式注入 rng_factory。
     rng_factory: Callable[[], Any] = _RNG_UNSET
+    # 共享世界时钟推进钩子；与 rest/ritual/travel 同一接缝。
+    advance_adventure_world: Callable[[Any], Any] | None = None
 
     def __post_init__(self) -> None:
         if self.rng_factory is _RNG_UNSET:
@@ -175,11 +176,22 @@ def current_hosted_seat(dependencies: RulesetGameplayDependencies, instance: Any
     return actor.removeprefix("player:") if actor.startswith("player:") else None
 
 
+async def _narrate_combat_beats(
+    dependencies: RulesetGameplayDependencies, runtime: Any, instance: Any, batches: list[dict[str, Any]],
+) -> None:
+    await narrate_combat_batches(
+        runtime, instance, batches,
+        resolve_llm_client=dependencies.resolve_llm_client,
+        save_instance=dependencies.save_instance,
+        is_combat_active=lambda target: _active_combat(target) is not None,
+    )
+
+
 def _project_public_batch(
     runtime: Any, instance: Any, batch: dict[str, Any], applied: dict[str, Any],
 ) -> None:
-    if applied.get("applied") and is_public_story_milestone(runtime, batch):
-        append_public_timeline_entry(runtime, instance, batch)
+    if applied.get("applied"):
+        project_applied_batch(runtime, instance, batch)
 
 
 def _automatic_segment(
@@ -290,6 +302,8 @@ async def _response(
     *, requester_is_gm: bool = False, result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     view = await _await_runtime_call(runtime, "gameplay_view", instance, requester_id, requester_is_gm)
+    if isinstance(view, dict):
+        view["combat_transcript"] = combat_transcript.visible(instance)
     actions = await _await_runtime_call(runtime, "available_intents", instance, requester_id)
     payload: dict[str, Any] = {
         "ok": True,
@@ -362,26 +376,27 @@ async def _ensure_compatible_adventure_binding(
     if not binding:
         return None
     try:
+        args = (
+            str(binding.get("adventure_id") or ""),
+            runtime,
+            str(getattr(instance, "world_id", "") or ""),
+            str(getattr(instance, "language", "") or ""),
+            str(binding.get("source_kind") or ""),
+            str(binding.get("source_id") or ""),
+        )
         try:
             expected = dependencies.resolve_adventure_binding(
-                str(binding.get("adventure_id") or ""),
-                runtime,
-                str(getattr(instance, "world_id", "") or ""),
-                str(getattr(instance, "language", "") or ""),
-                str(binding.get("source_kind") or ""),
-                str(binding.get("source_id") or ""),
+                *args, rule_id=str(getattr(instance, "rule_id", "") or ""),
             )
         except TypeError:
-            # Older standalone harnesses expose the original four-argument
-            # resolver.  Production composition always uses the source-aware
-            # signature above; this compatibility branch cannot select a
-            # source in a real WebAPI process.
-            expected = dependencies.resolve_adventure_binding(
-                str(binding.get("adventure_id") or ""),
-                runtime,
-                str(getattr(instance, "world_id", "") or ""),
-                str(getattr(instance, "language", "") or ""),
-            )
+            try:
+                expected = dependencies.resolve_adventure_binding(*args)
+            except TypeError:
+                # Older standalone harnesses expose the original four-argument
+                # resolver.  Production composition always uses the rule-aware
+                # signature above; this branch cannot select a rule in a real
+                # WebAPI process.
+                expected = dependencies.resolve_adventure_binding(*args[:4])
     except ValueError as exc:
         return _error("INCOMPATIBLE_ADVENTURE", str(exc))
     # FIX-02 §4.2：形状感知比较——旧存档的 5 字段绑定与重新解析出的来源感知
@@ -442,10 +457,7 @@ async def plan_temporary_encounter(
         request = view_data.get("encounter_request")
         if isinstance(combat, dict) and combat.get("status") == "active":
             return _error("COMBAT_ACTIVE", t("webui.services.ruleset_gameplay.combat_in_progress"))
-        request_pending = (
-            isinstance(request, dict)
-            and str(request.get("status") or "") == "pending"
-        )
+        request_pending = isinstance(request, dict) and request.get("status") == "pending"
         # 标准自由对局没有叙事层 encounter_request；GM 从战斗工具
         # 明确点击 AI 生成时，sandbox capability 本身就是授权条件。
         # 活动冒险的未准备状态仍必须有待处理敌情，不能静默绕过剧情门槛。
@@ -548,17 +560,79 @@ def _token_actor_id(token: Any) -> str:
     return ""
 
 
+def _scene_board_terrain(document: Mapping[str, Any]) -> dict[str, Any]:
+    """The map's own ground, as the scene recorded it.
+
+    It lives in ``flags`` because that is where a scene says something only one
+    ruleset understands; the host does not interpret it, it only moves it into
+    the board the ruleset reads.  Cells that are not a pair of integers are
+    dropped here rather than refused: the ruleset already validates whatever
+    reaches its board, and a hand-edited scene that names a stray cell should
+    not make the whole combat unstartable.
+
+    Empty for every scene that predates the layer, which is what keeps old
+    saves replaying unchanged.  A level whose list is empty is dropped, so the
+    board never claims "this map is clear here" -- it simply says nothing.
+    """
+
+    flags = document.get("flags") or {}
+    block = (flags.get("dnd2024") or {}).get("board_terrain") or {}
+    if not isinstance(block, Mapping):
+        return {}
+    terrain: dict[str, Any] = {}
+    difficult = _int_cells(block.get("difficult"))
+    if difficult:
+        terrain["difficult"] = difficult
+    obscured = block.get("obscured")
+    if isinstance(obscured, Mapping):
+        levels = {
+            str(level): cells
+            for level, raw_cells in obscured.items()
+            if (cells := _int_cells(raw_cells))
+        }
+        if levels:
+            terrain["obscured"] = levels
+    deep_water = _int_cells(block.get("deep_water"))
+    if deep_water:
+        terrain["deep_water"] = deep_water
+    return terrain
+
+
+def _int_cells(raw: Any) -> list[list[int]]:
+    """Whole cells from a stored list, dropping anything that is not one."""
+
+    if not isinstance(raw, list):
+        return []
+    cells: list[list[int]] = []
+    for cell in raw:
+        if not isinstance(cell, (list, tuple)) or len(cell) != 2:
+            continue
+        x, y = cell
+        if isinstance(x, int) and isinstance(y, int):
+            cells.append([x, y])
+    return cells
+
+
 def _scene_grid_start(
     instance: Any,
     runtime: Any | None = None,
+    *,
+    scene_ref: str = "",
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Take the bound scene's square grid snapshot for an explicit combat.start.
 
     The ruleset never imports the scene package; this application service hands
     the grid over as plain data.  Pixels are converted to cells here.
+
+    ``scene_ref`` names the board explicitly, which is how an encounter map is
+    used without ever making it active.  An unknown ref is an error rather than
+    a fall back to the active scene: a caller that asked for a board and got a
+    different one has no way to notice, and the fight would start on the map
+    the party was exploring.
     """
 
-    scene_ref = tactical_scene.active_scene_ref(instance)
+    if not scene_ref:
+        scene_ref = tactical_scene.active_scene_ref(instance)
     if not isinstance(scene_ref, str) or not scene_ref:
         raise _SceneBoardError("no active Tactical Scene is bound")
     raw = tactical_scene.scenes(instance).get(scene_ref)
@@ -581,17 +655,29 @@ def _scene_grid_start(
         raise _SceneBoardError("the bound scene has no complete grid cells")
     distance = float(grid.get("distance") or 0.0)
     cell_size = int(round(distance)) if distance > 0 else 5
-    walls: list[dict[str, float]] = []
-    for wall in (document["placeables"].get("walls") or {}).values():
+    walls: list[dict[str, Any]] = []
+    for key, wall in (document["placeables"].get("walls") or {}).items():
         restrictions = wall.get("restrictions") or {}
-        if int(restrictions.get("move", 0) or 0) == 0:
-            continue
         endpoints = wall.get("endpoints") or {}
         walls.append({
+            # The wall's stable identity, not its coordinates: a GM can drag an
+            # endpoint mid-campaign, and a door state must survive that.
+            "id": str(wall.get("canonical_id") or key),
             "x0": float(endpoints["x0"]) / cell_px,
             "y0": float(endpoints["y0"]) / cell_px,
             "x1": float(endpoints["x1"]) / cell_px,
             "y1": float(endpoints["y1"]) / cell_px,
+            # 装配层不解释墙的语义，只回答「零不零」。FVTT 把 restriction 存成
+            # 0/10/20/30/40（v12）或 0/1/2（早期导出），两套语汇唯一的共同点
+            # 是「零 = 不挡」，所以归零在这一处发生，引擎往后只认布尔。
+            "blocks_movement": int(restrictions.get("move", 0) or 0) != 0,
+            "blocks_sight": int(restrictions.get("sight", 0) or 0) != 0,
+            "blocks_light": int(restrictions.get("light", 0) or 0) != 0,
+            # 门同样保留原始整数：`door` 是类型（0 无 / 1 门 / 2 暗门），
+            # `door_state` 是状态（0 关 / 1 开 / 2 锁）。把它们变成词是
+            # `normalize_board` 的事，那一步才知道「开」意味着四通道归零。
+            "door": int(wall.get("door", 0) or 0) != 0,
+            "door_state": int(wall.get("door_state", 0) or 0),
         })
     positions: dict[str, dict[str, Any]] = {}
     for token in (document["placeables"].get("tokens") or {}).values():
@@ -614,9 +700,17 @@ def _scene_grid_start(
     distance_metric = str(
         getattr(runtime, "distance_metric", "") or "grid"
     )
+    terrain = _scene_board_terrain(document)
     board = {
         "id": scene_ref, "width": width, "height": height,
         "cell_size": cell_size, "distance_metric": distance_metric, "walls": walls,
+        # Only a scene that marks ground carries a terrain block; absence is
+        # "this map has none", which is every board that predates it.
+        **({"terrain": terrain} if terrain else {}),
+        # The scene's baseline light and its lamps travel with the walls: all
+        # are scene facts frozen here for a replay that has no scene to read.
+        "ambient": scene_ambient(document),
+        "lights": scene_lights(document, cell_px),
         # The revision captured here is the write-back fence: if the scene
         # moves under the combat, the final positions are not written back.
         "scene_revision": tactical_scene.revision(instance),
@@ -637,13 +731,41 @@ def _bind_grid_start_input(runtime: Any, instance: Any, intent: dict[str, Any]) 
     modes = getattr(getattr(runtime, "capabilities", None), "combat_spatial_modes", ())
     if "grid" not in modes:
         return _error("SPATIAL_MODE_UNAVAILABLE", "this rules runtime does not declare grid combat")
+    requested = str(intent.pop("scene_ref", "") or "").strip()
+    if requested and not _encounter_map_scene(instance, requested):
+        # The ref only chooses which board to read; the board itself still comes
+        # from the scene.  Refusing anything without the wilderness flag keeps a
+        # client from opening a scene the encounter compiler never built.
+        return _error(
+            "TACTICAL_SCENE_BOARD_UNAVAILABLE",
+            t("webui.services.ruleset_gameplay.scene_ref_not_an_encounter_map"),
+        )
     try:
-        board, positions = _scene_grid_start(instance, runtime)
+        board, positions = _scene_grid_start(instance, runtime, scene_ref=requested)
     except _SceneBoardError as exc:
         return _error("TACTICAL_SCENE_BOARD_UNAVAILABLE", str(exc))
     intent["board"] = board
     intent["spatial_positions"] = positions
     return None
+
+
+def _encounter_map_scene(instance: Any, scene_ref: str) -> bool:
+    """Whether ``scene_ref`` is an encounter map this game owns.
+
+    Two conditions, both already recorded by the compiler: the scene exists in
+    this instance, and it was built from a wilderness map definition.  A scene
+    the GM authored by hand is not one of these, so it can only be started the
+    old way, through ``active_scene_ref``.
+    """
+
+    raw = tactical_scene.scenes(instance).get(scene_ref)
+    if not isinstance(raw, dict):
+        return False
+    flags = raw.get("flags") or {}
+    block = flags.get("dnd2024") if isinstance(flags, dict) else None
+    if not isinstance(block, dict):
+        return False
+    return isinstance(block.get("wilderness_variant"), dict)
 
 
 def _ended_grid_combat(instance: Any) -> dict[str, Any] | None:
@@ -1041,11 +1163,12 @@ async def submit_intent(
         'adventure.completion_suggestion.dismiss',
     }
     instance, rule, runtime, effective_requester, error = _context(
-        dependencies, game_key, requester_id, requester_is_gm,
-        adventure_command=is_adventure_command,
-    )
+        dependencies, game_key, requester_id, requester_is_gm, adventure_command=is_adventure_command)
     if error:
         return error
+    # 续走是 GM 的世界事务：关场景、结算耗时并推进时钟，不能走通用意图入口。
+    if isinstance(body, dict) and str(body.get("type") or "") == "travel.resume":
+        return _error("TRAVEL_REQUIRES_TRAVEL_ENDPOINT", "travel.resume must be submitted through the travel endpoint")
     # Adventure v2 completion is a GM-authorized application command that
     # deliberately reuses the normal authenticated intent endpoint.  It is not
     # a ruleset runtime event and therefore must be dispatched before the
@@ -1172,6 +1295,7 @@ async def submit_intent(
                 requester_is_gm,
                 combat_was_active=bool(planned.get("combat_was_active", False)),
             )
+            await _narrate_combat_beats(dependencies, runtime, instance, planned.get("batches") or [])
         return await _response_for_live_instance(
             dependencies, rule, runtime, instance, effective_requester,
             requester_is_gm=requester_is_gm, result=result,
@@ -1190,6 +1314,7 @@ async def submit_intent(
         save_instance=dependencies.save_instance,
         rng_factory=dependencies.rng_factory,
         is_combat_active=lambda target: _active_combat(target) is not None,
+        advance_adventure_world=dependencies.advance_adventure_world,
     )
     if not outcome.ok:
         return outcome.error or _error("INTENT_REJECTED", "intent was rejected")
@@ -1203,6 +1328,7 @@ async def submit_intent(
             dependencies, instance, outcome.intent, result, requester_is_gm,
             combat_was_active=outcome.combat_was_active,
         )
+        await _narrate_combat_beats(dependencies, runtime, instance, list(outcome.memory_batches or []))
     return await _response_for_live_instance(
         dependencies, rule, runtime, instance, effective_requester,
         requester_is_gm=requester_is_gm, result=result,
@@ -1293,6 +1419,7 @@ async def resume_authoritative_combat(
         )
         if planned.get("ok") and planned.get("resumed"):
             await _project_batch_memory(dependencies, runtime, instance, planned["batches"])
+            await _narrate_combat_beats(dependencies, runtime, instance, planned.get("batches") or [])
             return {"ok": True, "handled": True, "resumed": True,
                     "automatic_event_batches": planned["result"]["automatic_event_batches"],
                     "automatic_results": planned["result"]["automatic_results"]}
@@ -1329,6 +1456,7 @@ async def resume_authoritative_combat(
     await _project_batch_memory(
         dependencies, runtime, projection_target, automatic_batches,
     )
+    await _narrate_combat_beats(dependencies, runtime, instance, automatic_batches)
     # Seat-control callers are not necessarily the GM: project as that seat.
     return {
         "ok": True,

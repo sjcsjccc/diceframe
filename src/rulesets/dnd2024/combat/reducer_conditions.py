@@ -9,6 +9,8 @@ from src.rulesets.dnd2024.spells.feat_spells import concentration_holder
 from src.rulesets.events import EventBatchError
 
 from .primitives import actor_kind as _actor_kind
+from src.rulesets.dnd2024.features.resources import effective_character_size
+from .footprints import space_available
 from .spatial import fits_board, footprint_for_size, is_grid
 from .reducer_common import (
     EventHandler,
@@ -16,6 +18,7 @@ from .reducer_common import (
     canonical_actor_character,
     release_grapples_of,
 )
+from .reducer_summons import dismiss_owned
 
 
 def _reduce_long_effect(
@@ -35,33 +38,85 @@ def _reduce_long_effect(
         raise EventBatchError(f"{event_type} needs an effect id")
     effects = character.setdefault("long_effects", {})
     if event_type == "dnd2024.long_effect.ended":
-        effects.pop(effect_id, None)
+        removed = effects.pop(effect_id, None)
         if not effects:
             character.pop("long_effects", None)
+        detail = removed.get("detail") if isinstance(removed, dict) else None
+        if isinstance(detail, dict) and detail.get("size"):
+            _sync_size_footprint(
+                snapshot, str(event["actor_id"]),
+                effective_character_size(character),
+            )
         return
     payload = event.get("effect") or {}
     if not isinstance(payload, dict) or not payload:
         raise EventBatchError(
             "long_effect.applied needs an effect payload"
         )
+    if "expires_at" not in payload:
+        raise EventBatchError(
+            "long_effect.applied needs an expires_at (int or null)"
+        )
     expires = payload.get("expires_at")
-    if isinstance(expires, bool) or not isinstance(expires, int):
-        # 缺失或非整数的到期时间会让 _expired 永远判"未过期"，
+    if expires is None:
+        # 永久效果必须自带显式的时长标记：单写 null 会让一份漏填时长的
+        # 载荷悄悄变成永不结束的效果。
+        if payload.get("duration") not in {"until_dispelled", "permanent"}:
+            raise EventBatchError(
+                "a permanent long_effect needs duration until_dispelled or permanent"
+            )
+    elif isinstance(expires, bool) or not isinstance(expires, int):
+        # 非整数的到期时间会让 _expired 永远判"未过期"，
         # 效果就此永生。宁可拒绝一个形状不对的载荷。
         raise EventBatchError(
-            "long_effect.applied needs an integer expires_at"
+            "long_effect.applied needs an integer expires_at or null"
         )
+    if "visibility" in payload and payload.get("visibility") not in {"public", "gm"}:
+        raise EventBatchError("long_effect.applied visibility must be public or gm")
+    if "kind" in payload and not isinstance(payload.get("kind"), str):
+        raise EventBatchError("long_effect.applied kind must be a string")
+    if "source" in payload and not isinstance(payload.get("source"), dict):
+        raise EventBatchError("long_effect.applied source must be an object")
     if not isinstance(effects, dict):
         raise EventBatchError("long_effects is not an object")
     existing = effects.get(effect_id)
     if isinstance(existing, dict):
         # 重放同一条 applied 不能续期：到期时间只能由新的、更晚的
-        # 施加推进，否则回放历史事件就能让效果原地续命。
-        previous = existing.get("expires_at")
-        if isinstance(previous, int) and not isinstance(previous, bool):
-            if expires <= previous:
+        # 施加推进，否则回放历史事件就能让效果原地续命。永久条目也不能
+        # 被任何 applied 覆盖——只有有限到期可以显式推进为永久。
+        if "expires_at" in existing:
+            previous = existing.get("expires_at")
+            if previous is None:
+                return
+            if (
+                isinstance(previous, int)
+                and not isinstance(previous, bool)
+                and expires is not None
+                and expires <= previous
+            ):
                 return
     effects[effect_id] = dict(payload)
+    detail = payload.get("detail")
+    if isinstance(detail, dict) and detail.get("size"):
+        _sync_size_footprint(snapshot, str(event["actor_id"]), str(detail["size"]))
+
+
+def _sync_size_footprint(
+    snapshot: dict[str, Any], actor_id: str, size: str,
+) -> None:
+    """Keep a player's grid footprint in step with an active size effect."""
+
+    combat = snapshot["ruleset_state"]["combat"]
+    if not is_grid(combat):
+        return
+    positions = combat.get("spatial_position")
+    position = positions.get(actor_id) if isinstance(positions, dict) else None
+    if not isinstance(position, dict):
+        return
+    updated = {**position, "footprint": footprint_for_size(size)}
+    if not space_available(combat, actor_id, updated):
+        raise EventBatchError("the new form does not fit on the board")
+    positions[actor_id] = updated
 
 
 def _reduce_form_change(
@@ -71,9 +126,14 @@ def _reduce_form_change(
     # 跨遭遇、跨存档。写进 combat 会在下一场战斗里凭空变回原形。
     event_type = str(event["type"])
     kind, raw_id = _actor_kind(str(event["actor_id"]))
-    if kind != "player" or raw_id not in snapshot["characters"]:
+    if kind == "player":
+        if raw_id not in snapshot["characters"]:
+            raise EventBatchError("only an existing player can change shape")
+    elif kind != "companion":
         raise EventBatchError("only an existing player can change shape")
-    character = snapshot["characters"][raw_id]
+    # 形态落在 party 角色（player 与 companion）的 canonical 上：Polymorph 可
+    # 以对伙伴施放，不能因为容器只认玩家就把它写成"没人变形"。
+    character = canonical_actor_character(snapshot, kind, raw_id)
     forms = character.get("forms")
     if not isinstance(forms, dict):
         forms = {}
@@ -147,7 +207,7 @@ def _reduce_condition_applied(
     }
     if str(event["condition"]) in {"incapacitated", "dead"}:
         # 抓人者失去行动能力就等于松手：Movable 是"抓人者带着它走"，
-        # 没有抓人者就没有这条规则。被擒抱者的条件与账本一起清掉，
+        # 没有抓人者就没有这条规则。受擒者的条件与账本一起清掉，
         # 否则它会永远挂着一个没人抓的 grappled。
         release_grapples_of(
             snapshot, combat, str(event["target_id"]), ctx.conditions_of,
@@ -188,6 +248,16 @@ def _reduce_concentration_started(
     snapshot: dict[str, Any], event: dict[str, Any], _ctx: ReduceContext,
 ) -> None:
     kind, raw_id = _actor_kind(str(event["actor_id"]))
+    if kind == "enemy":
+        combat = snapshot["ruleset_state"]["combat"]
+        enemy = (combat.get("enemies") or {}).get(raw_id)
+        if not isinstance(enemy, dict):
+            raise EventBatchError("concentration needs an enemy actor")
+        enemy["concentration"] = {
+            "spell_ref": event["spell_ref"],
+            "target_ids": deepcopy(event["target_ids"]),
+        }
+        return
     if kind in {"player", "companion"}:
         instance: dict[str, Any] = {
             "spell_ref": event["spell_ref"],
@@ -235,16 +305,45 @@ def _reduce_concentration_ended(
     combat = snapshot["ruleset_state"]["combat"]
     owner = str(event["actor_id"])
     zones = combat.get("zones") or {}
+    # 专注断裂删区域是状态事实（这条事件已经进了流，重放一致）；不发
+    # `zone.removed`，也不记账到只写不读的 `expired_zones`。
     for zone_id, zone in list(zones.items()):
         if str(zone.get("caster_id") or "") == owner and zone.get("concentration"):
             zones.pop(zone_id, None)
-            combat.setdefault("expired_zones", []).append(zone_id)
     kind, raw_id = _actor_kind(owner)
-    if kind in {"player", "companion"}:
+    if kind == "enemy":
+        enemy = (combat.get("enemies") or {}).get(raw_id)
+        if isinstance(enemy, dict):
+            enemy["concentration"] = None
+    elif kind in {"player", "companion"}:
         concentration_holder(canonical_actor_character(snapshot, kind, raw_id))[
             "concentration"
         ] = None
     ctx.remove_concentration_conditions(snapshot, combat, owner)
+    # 专注结束即回原形：形态的来源（`source_actor_id`）记在 active 上，所以
+    # 回滚也在这里按来源扫一遍，而不是靠事件流再补一条（旧存档 / 多来源同批
+    # 结束都能覆盖）。只清 active，保留 known 等角色级选择。
+    party_characters = list((snapshot.get("characters") or {}).values())
+    companions = (
+        ((snapshot.get("ruleset_state") or {}).get("party") or {}).get("companions") or {}
+    )
+    party_characters.extend(
+        companion.get("ruleset_character")
+        for companion in companions.values()
+        if isinstance(companion, dict)
+        and isinstance(companion.get("ruleset_character"), dict)
+    )
+    for character in party_characters:
+        forms = character.get("forms")
+        active = forms.get("active") if isinstance(forms, dict) else None
+        if not isinstance(active, dict):
+            continue
+        if str(active.get("source_actor_id") or "") != owner:
+            continue
+        forms.pop("active", None)
+        if not forms:
+            character.pop("forms", None)
+    dismiss_owned(snapshot, combat, owner, "spell_end")
 
 
 CONDITION_HANDLERS: dict[str, EventHandler] = {

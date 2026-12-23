@@ -8,11 +8,27 @@ from src.engine.modules import ruleset_runtime
 
 from ..character.builder import ability_modifier
 from ..character.derivation import proficiency_bonus
-from ..features.attack_declarations import SACRED_WEAPON, declaration_value
+from ..character.item_targets import (
+    ItemTargetError,
+    canonical_equipment_items,
+    item_definition_id,
+    resolve_item_target_in,
+    split_target,
+    target_for_instance,
+)
+from ..items.composition import resolve_item, resolve_weapon_profile
+from ..features.attack_declarations import (
+    PACT_OF_THE_BLADE,
+    PACT_WEAPON_DAMAGE_KEY,
+    SACRED_WEAPON,
+    declaration_value,
+)
+from ..features.capability_range import capability_range_lookup
 from ..features.resources import long_effect_active, resource_state
 from .action_adapter import (
     formula_node_from_dice_formula,
     roll_damage_node,
+    spell_ability_modifier,
     spell_formula_node,
 )
 from .effect_items import (
@@ -27,8 +43,10 @@ from .effect_items import (
     render_effect,
     render_effect_items,
 )
+from ..timeunits import duration_turns, rounds_to_minutes
+from .check_modes import extra_action_can_pay
+from .pact_conjure import validate_conjure_payload
 from .primitives import (
-    ONE_MINUTE_ROUNDS,
     PERSISTENT_RAGE_DURATION,
     RAGE_MAX_ROUNDS,
     SACRED_WEAPON_CONDITION,
@@ -38,7 +56,7 @@ from .primitives import (
     WORLD_CLOCK_DURATIONS,
     CombatIntentError,
     actor_kind as _actor_kind,
-    duration_turns,
+    canonical as _canonical,
     stamp_expiry_tier,
     world_minutes,
 )
@@ -46,10 +64,40 @@ from .primitives import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from src.rulesets.bundle import LoadedRulesetBundle
+
     from ..features.resolver import Dnd2024ClassFeatureResolver
 
 #: 已经有专属到期处理器的状态码，通用世界时钟扫描必须跳过它们。
 _OWN_EXPIRY_HANDLERS = WORLD_CLOCK_DURATIONS | {SUPERIOR_DEFENSE_CONDITION}
+
+
+def world_clock_expired_codes(conditions: Any, now: int) -> set[str]:
+    """The world-clock states that have run out, as of ``now``.
+
+    到期判定只写这一处：战斗的每次意图清扫（``_world_clock_expired_conditions``）
+    与脱战的意图清扫（``exploration.engine``）都调它，所以"什么时候算过期"
+    不会在两个引擎里各说各话。三条口径：
+
+    * 只认 ``int`` 的 ``expires_at_minute``——``bool`` 会被读成 1 分钟；
+    * ``now >= expires_at_minute`` 即到期（恰好等于到期分钟就失效）；
+    * 有专属处理器的码不归这里管（``_OWN_EXPIRY_HANDLERS``）：它们各自到期，
+      两处都删同一份就是重复记账。
+    """
+
+    if not isinstance(conditions, dict):
+        return set()
+    return {
+        str(code)
+        for code, meta in conditions.items()
+        if (
+            isinstance(meta, dict)
+            and code not in _OWN_EXPIRY_HANDLERS
+            and isinstance(meta.get("expires_at_minute"), int)
+            and not isinstance(meta.get("expires_at_minute"), bool)
+            and now >= meta["expires_at_minute"]
+        )
+    }
 
 
 def _duration_minutes(duration_code: str) -> int:
@@ -67,12 +115,13 @@ def _duration_minutes(duration_code: str) -> int:
     """
 
     turns = duration_turns(duration_code)
-    return turns // ONE_MINUTE_ROUNDS if turns and turns >= ONE_MINUTE_ROUNDS else 0
+    return rounds_to_minutes(turns) if turns else 0
 
 
 def stamp_persistent_effect(
     applied: dict[str, Any], entry: dict[str, Any], target: dict[str, Any],
     duration_code: str, slot_level: int, *, now_minute: int, spell_level: int,
+    caster: dict[str, Any] | None = None,
 ) -> None:
     """Put a spell-made state's *facts* on the instance being applied.
 
@@ -86,9 +135,14 @@ def stamp_persistent_effect(
       replaces the base AC, the second floors the final AC;
     * ``tick`` -- the dice, the spell level and the slot level are known at
       cast time; the handler that runs at the holder's turn end should not
-      have to guess which level the spell was cast at;
+      have to guess which level the spell was cast at. A **temp HP** tick
+      (Heroism) bakes the caster's spellcasting ability modifier for the same
+      reason: ``caster`` is the one thing the turn boundary cannot look up;
     * ``expires_at_minute`` -- an hour-long buff ends on the world clock,
-      not on a turn counter. Without this it has no ending at all (GAP-59).
+      not on a turn counter. Without this it has no ending at all (GAP-59);
+    * ``bright_light_radius`` (S0-SP9) -- the declaration's own scale, copied
+      so the event stream can say "this thing is lit" without a second clock
+      to put it out. Reported, never consulted: no rule in the repo reads it.
 
     Two Acid Arrows on one target is the reason ``ticks`` is a list: the
     condition map is keyed by code, so a second application would otherwise
@@ -114,6 +168,10 @@ def stamp_persistent_effect(
             abilities = target.get("abilities") or {}
             value += ability_modifier(int(abilities.get("dex", 10) or 10))
         applied[field] = value
+    bonus = entry.get("armor_class_bonus")
+    if isinstance(bonus, int) and not isinstance(bonus, bool):
+        # S0-MV S1：平加值也烤进实例，AC 路径按实例求和、不认状态名。
+        applied["armor_class_bonus"] = bonus
     tick = entry.get("tick")
     if isinstance(tick, dict):
         # 没有法术环阶就不能记录一条 tick：`spell_formula_node` 会把环阶 0
@@ -129,16 +187,50 @@ def stamp_persistent_effect(
             )
         existing = (target.get("conditions") or {}).get(str(applied["condition"]))
         pending = list(existing.get("ticks") or []) if isinstance(existing, dict) else []
-        pending.append({
-            "at": str(tick.get("at") or ""),
-            "damage": str(tick.get("damage") or ""),
-            "damage_type": str(tick.get("damage_type") or ""),
-            "upcast_damage": str(tick.get("upcast_damage") or ""),
-            "slot_level": int(slot_level),
-            # 法术环阶与槽位环阶分开记：升环用槽位，戏法判定只看法术本身。
-            "spell_level": int(spell_level),
-            "source_actor_id": str(applied.get("source_actor_id") or ""),
-        })
+        edge = str(tick.get("at") or "")
+        if tick.get("temp_hp") is not None:
+            # 回合边界上授予临时生命值（Heroism）：量是"施法者的施法属性调整
+            # 值"，那是盖章当刻施法者的事实——读实例的那一侧手里只有受害者的
+            # 视图，没有施法者可查。目录已经把值域关成 `spell_ability`。
+            if str(tick.get("temp_hp") or "") != "spell_ability" or caster is None:
+                raise CombatIntentError(
+                    "a temp HP tick needs its caster's spellcasting ability"
+                )
+            row = {
+                "at": edge,
+                "temp_hp": spell_ability_modifier(caster),
+                "source_actor_id": str(applied.get("source_actor_id") or ""),
+            }
+        else:
+            row = {
+                "at": edge,
+                "damage": str(tick.get("damage") or ""),
+                "damage_type": str(tick.get("damage_type") or ""),
+                "upcast_damage": str(tick.get("upcast_damage") or ""),
+                "slot_level": int(slot_level),
+                # 法术环阶与槽位环阶分开记：升环用槽位，戏法判定只看法术本身。
+                "spell_level": int(spell_level),
+                "source_actor_id": str(applied.get("source_actor_id") or ""),
+            }
+        if tick.get("persist"):
+            # S0-SP8：付完这一次之后条件还留不留。只在为真时写：`acid_arrow`
+            # 的 tick 行因此仍是七个键，存档形状与行为都不变（缺键 = 付完即删）。
+            row["persist"] = True
+            # 一条 `persist` 行不是"一次性付款凭据"，而是**一条状态**：同名
+            # 条件只有一个时长、一次豁免清空。让它按发数累积，就把"N 份伤害、
+            # 1 次豁免"焊在一起——三刀下去，每回合 3d6，而豁免成功一次全清。
+            # 所以同一时点上重掷只刷新（行被替换，`turns_remaining` 与槽位由
+            # 新事件整条覆盖），不叠层。`acid_arrow` 的行没有 `persist`，
+            # 两发酸液仍然各付各的：那才是凭据该有的样子。
+            pending = [
+                kept for kept in pending
+                if not (
+                    isinstance(kept, dict)
+                    and kept.get("persist")
+                    and kept.get("at") == edge
+                )
+            ]
+        pending.append(row)
         applied["ticks"] = pending
     if (
         not applied.get("concentration_owner")
@@ -150,6 +242,27 @@ def stamp_persistent_effect(
         minutes = _duration_minutes(duration_code)
         if minutes:
             applied["expires_at_minute"] = now_minute + minutes
+    radius = entry.get("bright_light_radius")
+    if radius is not None:
+        # S0-SP9：这条状态让它自己发亮。与 Sacred Weapon 同口径——**只报事实、
+        # 不参与判定**：仓库里至今没有一条读光照的规则（遮蔽、视线、黑暗视觉
+        # 都另算），所以写进事件让视图讲清"它在发亮"，而不是发明一套判定。
+        # 贴在 `condition.applied` 上，光就随状态一起消失，不需要第二个时钟。
+        applied["bright_light_radius"] = int(radius)
+    hazard = entry.get("hit_extra_damage")
+    if isinstance(hazard, dict):
+        # S0-SP10：状态给每一次命中加的骰（Divine Favor）。骰式**原样搬进实例**：
+        # 读它的地方是每一次攻击命中，那里没有 spell 可查；而这张状态不随槽位
+        # 变化（Divine Favor 在 2024 与 2014 都没有 higher-level 条目），所以
+        # "烤成字符串"就是照抄声明——升环公式在这里没有位置，别为一个不存在的
+        # 升环留一条没人走的支路。
+        applied["hit_extra_damage"] = {
+            "dice": str(hazard.get("dice") or ""),
+            "damage_type": str(hazard.get("damage_type") or ""),
+            "attack_kinds": [str(kind) for kind in hazard.get("attack_kinds") or ()],
+            # 谁给的：命中抬头的 `owner_ref` 用它，和猎手印记一样是 `spell:` 引用。
+            "source_ref": str(entry.get("source_ref") or ""),
+        }
 
 
 def drop_world_clock_conditions(
@@ -201,6 +314,8 @@ class CombatOngoingEffectsMixin:
     if TYPE_CHECKING:
         # Implemented by the shared combat authority and view mixins.
         features: Dnd2024ClassFeatureResolver
+        bundle: LoadedRulesetBundle
+        catalog: Any
         _logical_minutes: Callable[[Any], int]
         _feature_character: Callable[[dict[str, Any]], dict[str, Any]]
         _actor_view: Callable[[Any, dict[str, Any], str], dict[str, Any]]
@@ -210,8 +325,12 @@ class CombatOngoingEffectsMixin:
         _condition_immunity_blocker: Callable[[Any, dict[str, Any], dict[str, Any], str], dict[str, str] | None]
         _condition_gain_cleanup_events: Callable[[Any, dict[str, Any], str], list[dict[str, Any]]]
         _rider_move_events: Callable[[dict[str, Any], dict[str, Any], str, dict[str, Any]], list[dict[str, Any]]]
-        _saving_throw_check: Callable[[Any, dict[str, Any], dict[str, Any], str, str, int, str, list[dict[str, Any]], Any], dict[str, Any]]
+        def _saving_throw_check(
+            self, instance: Any, combat: dict[str, Any], actor: dict[str, Any],
+            actor_id: str, ability: str, dc: int, source_actor_id: str, events: list[dict[str, Any]], rng: Any,
+            *, against_spell: bool = False, forced_outcome: str = "", purpose: Any = "") -> dict[str, Any]: ...
         _resist_damage: Callable[[dict[str, Any], int, str], tuple[int, str]]
+        _spell_end_trigger_events: Callable[[dict[str, Any], str], list[dict[str, Any]]]
         _concentration_events: Callable[
             [Any, dict[str, Any], dict[str, Any], int, Any], list[dict[str, Any]]
         ]
@@ -435,7 +554,7 @@ class CombatOngoingEffectsMixin:
     def _stamp_persistent_effect(
         self, instance: Any, applied: dict[str, Any], entry: dict[str, Any],
         target: dict[str, Any], duration_code: str, slot_level: int,
-        spell_level: int,
+        spell_level: int, *, caster: dict[str, Any] | None = None,
     ) -> None:
         """The combat cast's stamp: the same facts, against this world clock."""
 
@@ -443,6 +562,7 @@ class CombatOngoingEffectsMixin:
             applied, entry, target, duration_code, slot_level,
             now_minute=self._logical_minutes(instance),
             spell_level=spell_level,
+            caster=caster,
         )
 
     def _superior_defense_expiry_events(
@@ -497,22 +617,37 @@ class CombatOngoingEffectsMixin:
     def _persistent_tick_events(
         self, instance: Any, combat: dict[str, Any], actor_id: str, rng: Any,
         *, prior_events: Sequence[dict[str, Any]] = (),
+        at: str = "holder_turn_end",
     ) -> list[dict[str, Any]]:
-        """Settle a spell-made state's damage at the holder's turn end.
+        """Settle a spell-made state's damage at one of the holder's two edges.
 
-        Acid Arrow is the carrier: "2d4 Acid damage at the end of its next
-        turn". The state was written when the arrow hit; this is where it pays
-        out. Rolling happens **here**, not in the reducer's expiry sweep: that
-        layer has no rng, and it removes conditions by silent ``pop`` (GAP-60),
-        so a damage roll there would be both non-deterministic and unlogged.
+        Acid Arrow is the carrier for ``holder_turn_end``: "2d4 Acid damage at
+        the end of its next turn".  Searing Smite is the carrier for
+        ``holder_turn_start``: "at the start of each of its turns, the target
+        takes 1d6 Fire damage".  Heroism is the carrier for a *grant* at the
+        same edge: "gains Temporary Hit Points equal to your spellcasting
+        ability modifier at the start of each of its turns" -- its row says
+        ``temp_hp`` instead of dice, and pays a temp HP grant rather than
+        damage (the amount was baked at cast time).  The state was written
+        when the spell landed; this is where it pays out.  Rolling happens
+        **here**, not in the reducer's expiry sweep: that layer has no rng,
+        and it removes conditions by silent ``pop`` (GAP-60), so a damage roll
+        there would be both non-deterministic and unlogged.
 
-        The whole condition is removed after its ticks fire: the state exists
-        only to carry that one payment.
+        ``at`` selects the edge, and a row whose ``at`` differs is skipped --
+        two rows on one condition (a start tick and an end tick) must not both
+        fire at the same moment.
 
-        ``prior_events`` is the same turn-end's earlier output. A repeat save
-        that already removed the condition in this very tick must not be paid
-        as well -- the save that ended it is the reason there is nothing left
-        to damage.
+        Whether the condition survives is the row's ``persist``.  Acid Arrow's
+        condition exists only to carry that one payment, so it is removed after
+        the tick fires; Searing Smite's carries a repeated save and its own
+        ten-round life, so it is kept and the save (run by the caller, after
+        this) decides.  A condition with any surviving row at this edge is kept.
+
+        ``prior_events`` is the same edge's earlier output.  A repeat save that
+        already removed the condition in this very tick must not be paid as
+        well -- the save that ended it is the reason there is nothing left to
+        damage.
         """
 
         skip = {
@@ -530,6 +665,10 @@ class CombatOngoingEffectsMixin:
         total_dealt = 0
         defeat_source = ""
         defeated = False
+        # 谁在这次结算里真的把伤害打了出去。同一批只记一次：两条 tick 由
+        # 同一个人付，答案只能是"他打了伤害"这一个事实，不能变成两条
+        # `concentration.ended`。
+        dealt_by: set[str] = set()
         for condition_id, meta in list((target.get("conditions") or {}).items()):
             if not isinstance(meta, dict):
                 continue
@@ -538,8 +677,34 @@ class CombatOngoingEffectsMixin:
             ticks = meta.get("ticks")
             if not isinstance(ticks, list) or not ticks:
                 continue
+            # `paid` 与 `keep` 是两个问题：这条条件在这个时点有没有付款、
+            # 付完还留不留。一个开始 tick 的条件在回合结束被读到时，一次
+            # 都没进循环——那不是"付完了，可以删"，是"这个时点不属于它"。
+            paid = False
+            keep = False
             for row in ticks:
-                if not isinstance(row, dict) or row.get("at") != "holder_turn_end":
+                if not isinstance(row, dict) or row.get("at") != at:
+                    continue
+                paid = True
+                keep = keep or bool(row.get("persist"))
+                grant = row.get("temp_hp")
+                if grant is not None:
+                    # 这一行是"回合边界给临时生命值"（Heroism），不是伤害：量已经
+                    # 在盖章时烤成整数（施法者的施法属性调整值），这里没有骰可掷。
+                    # 0 点不产生事件，但这一行照样算"已付款"——重复豁免与条件
+                    # 寿命照旧由 persist / 时长决定。
+                    if (
+                        isinstance(grant, bool)
+                        or not isinstance(grant, int)
+                        or grant <= 0
+                    ):
+                        continue
+                    events.append({
+                        "type": "resource.changed", "resource": "temp_hp",
+                        "target_id": actor_id,
+                        "source_actor_id": str(row.get("source_actor_id") or ""),
+                        "delta": grant, "amount": grant,
+                    })
                     continue
                 spell_level = row.get("spell_level")
                 if (
@@ -567,6 +732,8 @@ class CombatOngoingEffectsMixin:
                     "type": "resource.changed", "resource": "hp",
                     "target_id": actor_id, "delta": -damage, "amount": damage,
                     "damage_type": damage_type, "critical": False, "rolls": rolls,
+                    # 付款人是当初写下这条 tick 的人（`source_actor_id` 在行上）。
+                    "source_actor_id": str(row.get("source_actor_id") or ""),
                 }
                 if resistance:
                     event["resisted"] = True
@@ -578,8 +745,19 @@ class CombatOngoingEffectsMixin:
                 events.extend(self._concentration_events(
                     instance, combat, target, damage, rng,
                 ))
+                # `damage_dealt` 的调用点。攻击检定与施法各自的批次里已经先
+                # 触发过一次（`attack_roll` / `spell_cast`），只有回合边界上
+                # 的持续伤害是"没有攻击、也没有施法"的伤害：它由几个回合前
+                # 施放的效应在别人回合的边界上付出来。付款人不是当前行动者，
+                # 是写下这条 tick 的人。
+                dealer_id = str(row.get("source_actor_id") or "")
+                if dealer_id and dealer_id not in dealt_by:
+                    dealt_by.add(dealer_id)
+                    events.extend(
+                        self._damage_dealt_end_events(instance, combat, dealer_id),
+                    )
                 total_dealt += damage
-                defeat_source = str(row.get("source_actor_id") or "")
+                defeat_source = dealer_id
                 if (
                     target.get("kind") == "enemy"
                     and int(target.get("hp", 0) or 0) - total_dealt <= 0
@@ -589,6 +767,13 @@ class CombatOngoingEffectsMixin:
                     events.extend(self._enemy_zero_hp_feature_events(
                         instance, combat, defeat_source, target, total_dealt,
                     ))
+            if not paid:
+                continue
+            if keep:
+                # S0-SP8：这条状态有自己的寿命（`turns_remaining`）和延续方式
+                # （回合开始的豁免）。付完款就删会把"还烧不烧"这个判决一起
+                # 删掉，目标从此既不再受伤也不再有豁免。
+                continue
             events.append({
                 "type": "condition.removed", "target_id": actor_id,
                 "condition": condition_id, "reason": "tick resolved",
@@ -596,6 +781,27 @@ class CombatOngoingEffectsMixin:
         if defeated and self._last_hostile_defeated(combat, target, total_dealt):
             events.append({"type": "dnd2024.combat.ended", "reason": "victory"})
         return events
+
+    def _damage_dealt_end_events(
+        self, instance: Any, combat: dict[str, Any], dealer_id: str,
+    ) -> list[dict[str, Any]]:
+        """The ``damage_dealt`` call site: this creature has just dealt damage.
+
+        Only a persistent tick needs it: an attack roll and a spell cast already
+        fire inside the batch that produces their damage, so a weapon hit or a
+        cast never reaches here.  A payout on someone else's turn boundary has
+        neither behind it, and it is the first point that can say who dealt it.
+
+        The view is the dealer's *pre-resolution* one for the same reason the
+        other codes read it there: a state this very payout stamped must not be
+        ended by the damage of the payout that stamped it.
+        """
+
+        try:
+            view = self._actor_view(instance, combat, dealer_id)
+        except CombatIntentError:
+            return []
+        return self._spell_end_trigger_events(view, "damage_dealt")
 
     def _world_clock_expired_conditions(
         self, instance: Any, combat: dict[str, Any],
@@ -616,17 +822,7 @@ class CombatOngoingEffectsMixin:
                 view = self._actor_view(instance, combat, identifier)
             except CombatIntentError:
                 continue
-            codes = {
-                str(code)
-                for code, meta in (view.get("conditions") or {}).items()
-                if (
-                    isinstance(meta, dict)
-                    and code not in _OWN_EXPIRY_HANDLERS
-                    and isinstance(meta.get("expires_at_minute"), int)
-                    and not isinstance(meta.get("expires_at_minute"), bool)
-                    and now >= meta["expires_at_minute"]
-                )
-            }
+            codes = world_clock_expired_codes(view.get("conditions"), now)
             if codes:
                 expired[identifier] = codes
         return expired
@@ -808,9 +1004,12 @@ class CombatOngoingEffectsMixin:
         if len(set(targets)) != len(targets):
             return "Intimidating Presence cannot target the same creature twice"
         character = self._feature_character(actor)
-        range_ft = int(self.features.feature_value(
-            character, capability.feature_id, "target_range_ft", 30,
-        ) or 30)
+        range_ft = capability_range_lookup(
+            str(capability.id),
+            lambda key, default: self.features.feature_value(
+                character, capability.feature_id, key, default,
+            ),
+        )
         eligible = 0
         for target_id in targets:
             if target_id == actor_id:
@@ -856,9 +1055,12 @@ class CombatOngoingEffectsMixin:
                 "Intimidating Presence needs one"
             )
         condition = str(items[0]["condition"].get("code") or "")
-        range_ft = int(self.features.feature_value(
-            character, feature_id, "target_range_ft", 30,
-        ) or 30)
+        range_ft = capability_range_lookup(
+            str(capability.id),
+            lambda key, default: self.features.feature_value(
+                character, feature_id, key, default,
+            ),
+        )
         dc_ability = str(self.features.feature_value(
             character, feature_id, "dc_ability", "str",
         ) or "str")
@@ -885,7 +1087,7 @@ class CombatOngoingEffectsMixin:
             # 传说抗性都在其中结算，不再绕开豁免管线手写 d20。
             check = self._saving_throw_check(
                 instance, combat, target, target_id,
-                save_ability, dc, actor_id, events, rng,
+                save_ability, dc, actor_id, events, rng, purpose=condition,
             )
             check["feature_id"] = feature_id
             check["channel_effect"] = "intimidating_presence"
@@ -914,6 +1116,205 @@ class CombatOngoingEffectsMixin:
                 extra=(("channel_effect", "intimidating_presence"),),
             ))
         return events
+
+    # ---- Pact of the Blade -------------------------------------------------
+    #
+    # The bond names one carried ref.  Everything below re-derives that from
+    # the sheet instead of trusting the panel: the candidate list is a
+    # convenience, and a client that submits a ref it was never offered must be
+    # refused for the same reason the panel hid it.
+
+    def _bondable_instances(
+        self, instance: Any, actor: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Every equipped melee weapon instance this actor may bond right now.
+
+        A pact weapon is a Simple or Martial *Melee* weapon the character has
+        equipped.  Two copies of the same weapon are two distinct options;
+        the other qualification rules stay server-side.
+        """
+
+        kind, raw_id = _actor_kind(str(actor["actor_id"]))
+        if kind != "player" or raw_id not in (getattr(instance, "players", {}) or {}):
+            return []
+        sheet = instance.get_character_sheet(raw_id)
+        canonical = _canonical(sheet)
+        options: list[dict[str, Any]] = []
+        for entry in canonical_equipment_items(canonical):
+            if entry.get("conjured"):
+                # 规则集生成的 conjured 实例只属于 conjure 绑定，不是可绑定持有物。
+                continue
+            ref = str(entry.get("item_ref") or "")
+            base_ref = str(entry.get("base_item_ref") or "")
+            weapon = resolve_weapon_profile(
+                self.bundle, self.catalog.weapons, ref, base_ref,
+            )
+            if weapon is None or bool(weapon.get("ranged")):
+                continue
+            if str(weapon.get("category") or "") not in {"simple", "martial"}:
+                continue
+            instance_id = str(entry.get("instance_id") or "")
+            item = resolve_item(self.bundle, ref, base_ref) or {}
+            options.append({
+                "item_ref": ref,
+                "instance_id": instance_id,
+                "item_target": (
+                    target_for_instance(ref, instance_id) if instance_id else ref
+                ),
+                "name": str(item.get("name") or weapon.get("name") or ref),
+            })
+        return options
+
+    def _resolve_pact_bind(
+        self, payload_field: str, instance: Any, actor: dict[str, Any],
+        intent: dict[str, Any],
+    ) -> tuple[str, str, str]:
+        raw = str(intent.get(payload_field) or "")
+        if not raw.startswith("item:"):
+            return "", "", "a pact weapon must be a simple or martial weapon"
+        try:
+            base, _embedded = split_target(raw)
+        except ItemTargetError as exc:
+            return "", "", str(exc)
+        weapon = self.catalog.weapons.get(item_definition_id(base))
+        if weapon is None:
+            # 通用附魔层（Weapon +N）按已装备实例的基座武器类别判定。
+            base_item = ""
+            kind, raw_id = _actor_kind(str(actor["actor_id"]))
+            if kind == "player" and raw_id in (getattr(instance, "players", {}) or {}):
+                sheet = instance.get_character_sheet(raw_id)
+                base_item = next((
+                    str(entry.get("base_item_ref") or "")
+                    for entry in canonical_equipment_items(_canonical(sheet))
+                    if str(entry.get("item_ref") or "") == base
+                    and not entry.get("conjured")
+                    and entry.get("base_item_ref")
+                ), "")
+            weapon = resolve_weapon_profile(
+                self.bundle, self.catalog.weapons, base, base_item,
+            ) if base_item else None
+        if weapon is None:
+            return "", "", "a pact weapon must be a simple or martial weapon"
+        if bool(weapon.get("ranged")):
+            return "", "", "a pact weapon must be a melee weapon"
+        if str(weapon.get("category") or "") not in {"simple", "martial"}:
+            return "", "", "a pact weapon must be a simple or martial weapon"
+        kind, raw_id = _actor_kind(str(actor["actor_id"]))
+        if kind != "player" or raw_id not in (getattr(instance, "players", {}) or {}):
+            return "", "", "a pact weapon must be a weapon you own"
+        sheet = instance.get_character_sheet(raw_id)
+        items = canonical_equipment_items(_canonical(sheet))
+        entries = [
+            {
+                "instance_id": entry.get("instance_id"),
+                "item_ref": str(entry.get("item_ref") or ""),
+            }
+            for entry in items
+            if not entry.get("conjured")
+        ]
+        try:
+            resolved = resolve_item_target_in(entries, raw)
+        except ItemTargetError as exc:
+            return "", "", str(exc)
+        if resolved is None:
+            return "", "", "the pact weapon is not in your equipment"
+        return (
+            str(resolved.get("instance_id") or ""),
+            str(resolved.get("item_ref") or ""),
+            "",
+        )
+
+    def _validate_pact_weapon_bind(
+        self, payload_field: str, instance: Any, actor: dict[str, Any],
+        intent: dict[str, Any],
+    ) -> str:
+        """Why this weapon cannot become the pact weapon, or ``""``."""
+
+        _instance, _ref, error = self._resolve_pact_bind(
+            payload_field, instance, actor, intent,
+        )
+        return error
+
+    def _pact_weapon_bind_events(
+        self, payload_field: str, actor: dict[str, Any], intent: dict[str, Any],
+        instance: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Record the bond.  Re-binding is the SRD's own way to end the old one."""
+
+        item_ref = ""
+        instance_id = ""
+        if instance is not None:
+            instance_id, item_ref, error = self._resolve_pact_bind(
+                payload_field, instance, actor, intent,
+            )
+            if error:
+                raise CombatIntentError(error)
+        if not item_ref:
+            raw = str(intent.get(payload_field) or "")
+            item_ref = raw.split("@", 1)[0]
+        return [{
+            "type": "dnd2024.pact_weapon.bound",
+            "actor_id": str(actor["actor_id"]),
+            "item_ref": item_ref,
+            **({"instance_id": instance_id} if instance_id else {}),
+        }]
+
+    def _validate_pact_weapon_conjure(
+        self, payload_field: str, instance: Any, actor: dict[str, Any],
+        intent: dict[str, Any],
+    ) -> str:
+        """Why this weapon type cannot be conjured as the pact weapon, or ``""``."""
+
+        kind, raw_id = _actor_kind(str(actor["actor_id"]))
+        if kind != "player" or raw_id not in (getattr(instance, "players", {}) or {}):
+            return "only a player can conjure a pact weapon"
+        _ref, error = validate_conjure_payload(self.catalog, payload_field, intent)
+        return error
+
+    def _pact_weapon_conjure_events(
+        self, payload_field: str, actor: dict[str, Any], intent: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Conjure and bond one weapon type; the reducer mints its instance."""
+
+        item_ref, error = validate_conjure_payload(self.catalog, payload_field, intent)
+        if error:
+            raise CombatIntentError(error)
+        return [{
+            "type": "dnd2024.pact_weapon.conjured",
+            "actor_id": str(actor["actor_id"]),
+            "item_ref": item_ref,
+        }]
+
+    def _validate_pact_weapon_damage(
+        self, intent: dict[str, Any], actor: dict[str, Any], weapon: dict[str, Any],
+    ) -> None:
+        """The three-way damage choice applies to the bonded weapon only.
+
+        Declared per attack rather than stored: the SRD gives the choice
+        "whenever you attack with the bonded weapon", so nothing about "this
+        weapon deals Psychic" may survive into the next swing.  The closed set
+        comes from the declaration, not from the engine -- the same field tells
+        the panel what to offer.
+        """
+
+        choice = intent.get(PACT_WEAPON_DAMAGE_KEY)
+        if choice is None:
+            return
+        if not weapon.get("pact_weapon"):
+            raise CombatIntentError("this attack does not use the pact weapon")
+        character = self._feature_character(actor)
+        allowed = [
+            str(value) for value in (
+                self.features.feature_value(
+                    character, PACT_OF_THE_BLADE, "pact_weapon_damage_types",
+                    ["necrotic", "psychic", "radiant"],
+                ) or []
+            )
+        ]
+        if str(choice) not in allowed:
+            raise CombatIntentError(
+                "the declared pact weapon damage type is not available"
+            )
 
     def _validate_sacred_weapon(
         self, intent: dict[str, Any], actor: dict[str, Any],
@@ -957,6 +1358,7 @@ class CombatOngoingEffectsMixin:
             if (
                 int(economy.get("action", 0) or 0) < 1
                 and int(economy.get("surge_action", 0) or 0) < 1
+                and not extra_action_can_pay(economy, "attack")
             ):
                 raise CombatIntentError("sacred weapon requires the Attack action")
             pool = resource_state(character, "channel_divinity")

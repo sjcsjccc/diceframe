@@ -25,6 +25,7 @@ from .effect_items import (
     render_effect,
 )
 from .area_settlement import move_entry_events
+from .obscurement import zone_speed_halved
 from .primitives import (
     CombatIntentError, ONE_MINUTE_DURATION, ONE_MINUTE_ROUNDS, UNARMED_STRIKE_REF,
     canonical as _canonical, current_turn_slot as _current_turn_slot,
@@ -51,10 +52,19 @@ class CombatMartialActionsMixin:
         _feature_character: Callable[[dict[str, Any]], dict[str, Any]]
         _feature_used_this_turn: Callable[[dict[str, Any], str, str], bool]
         _reduce_event: Callable[[dict[str, Any], dict[str, Any]], None]
-        _validate_attack: Callable[[Any, dict[str, Any], dict[str, Any], dict[str, Any]], None]
+
+        def _validate_attack(
+            self, instance: Any, combat: dict[str, Any], intent: dict[str, Any],
+            actor: dict[str, Any], *, spends_attack_action: bool = True,
+        ) -> None: ...
         _strength_total_replacement: Callable[[dict[str, Any], str, int], tuple[int, dict[str, Any]]]
         _consume_save_markers: Callable[[str, dict[str, Any]], list[dict[str, Any]]]
-        _saving_throw_check: Callable[[Any, dict[str, Any], dict[str, Any], str, str, int, str, list[dict[str, Any]], Any], dict[str, Any]]
+        def _saving_throw_check(
+            self, instance: Any, combat: dict[str, Any], actor: dict[str, Any],
+            actor_id: str, ability: str, dc: int, source_actor_id: str,
+            events: list[dict[str, Any]], rng: Any, *, against_spell: bool = False,
+            forced_outcome: str = "", purpose: Any = "",
+        ) -> dict[str, Any]: ...
         _brutal_effect_events: Callable[
             [Any, dict[str, Any], str, dict[str, Any], dict[str, Any], Any],
             list[dict[str, Any]],
@@ -91,10 +101,10 @@ class CombatMartialActionsMixin:
             "target_id": target_id,
             "weapon_ref": UNARMED_STRIKE_REF,
             **{key: intent[key] for key in (
-                "unarmed_damage_type", "rider_damage_type",
+                "unarmed_damage_type",
             ) if key in intent},
             **granted_strike_selection(intent),
-        }, rider_actor)
+        }, rider_actor, spends_attack_action=False)
 
     def _capability_unarmed_strike_events(
         self, instance: Any, intent: dict[str, Any], actor: dict[str, Any],
@@ -116,7 +126,7 @@ class CombatMartialActionsMixin:
                 "actor_id": actor_id, "target_id": target_id,
                 "weapon_ref": UNARMED_STRIKE_REF,
                 **{key: intent[key] for key in (
-                    "unarmed_damage_type", "rider_damage_type",
+                    "unarmed_damage_type",
                 ) if key in intent},
                 # The first eligible hit consumes the declaration; a miss does not.
                 **granted_strike_selection(intent, already_used=self._feature_used_this_turn(
@@ -130,7 +140,10 @@ class CombatMartialActionsMixin:
                 > int(weapon.get("long_range") or weapon.get("range", 5))
             ):
                 break
-            self._validate_attack(staged, current_combat, strike_intent, current_actor)
+            self._validate_attack(
+                staged, current_combat, strike_intent, current_actor,
+                spends_attack_action=False,
+            )
             if intent.get("open_hand_choice"):
                 strike_intent["open_hand_choice"] = intent["open_hand_choice"]
             pending = self._attack_events(
@@ -250,6 +263,7 @@ class CombatMartialActionsMixin:
         allowance = effective_speed(
             self.catalog.conditions, actor.get("conditions") or {},
             int(actor.get("speed", 30) or 30),
+            zone_halved=zone_speed_halved(combat, str(actor["actor_id"])),
         ) // 2
         if distance <= 0 or abs(distance) > allowance:
             raise CombatIntentError("granted movement exceeds half your speed")
@@ -636,6 +650,7 @@ class CombatMartialActionsMixin:
             check = self._saving_throw_check(
                 instance, combat, target, target_id, ability, dc, attacker_id,
                 events, rng,
+                purpose=condition,
             )
             check["source_feature"] = str(effect.get("feature_id") or "")
             total, replacement = self._strength_total_replacement(
@@ -731,6 +746,7 @@ class CombatMartialActionsMixin:
         speed = max(0, int(attacker.get("speed", 0) or 0))
         speed = effective_speed(
             self.catalog.conditions, attacker.get("conditions") or {}, speed,
+            zone_halved=zone_speed_halved(combat, actor_id),
         )
         divisor = int(effect.get("speed_divisor") or 0)
         if divisor <= 0:
@@ -781,8 +797,12 @@ class CombatMartialActionsMixin:
             return []
         if not ability or (choice == "push" and distance <= 0):
             return []
+        pending_condition = (
+            str(row.get("topple_condition") or "") if choice == "topple" else ""
+        )
         check = self._saving_throw_check(
             instance, combat, target, target_id, ability, dc, attacker_id, events, rng,
+            purpose=pending_condition,
         )
         check["source_feature"] = "open_hand_technique"
         total, replacement = self._strength_total_replacement(
@@ -811,7 +831,7 @@ class CombatMartialActionsMixin:
             events.append(pushed)
             events.extend(move_entry_events(self, instance, combat, pushed, rng=rng))
         else:
-            condition = str(row.get("topple_condition") or "")
+            condition = pending_condition
             if condition:
                 events.extend(render_effect(
                     # Prone 的结束是"站起来"（花一半移动力），不是整场战斗。

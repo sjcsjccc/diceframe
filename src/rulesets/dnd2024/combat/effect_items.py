@@ -5,9 +5,11 @@
 
 形状分两层：
 
-* **原子载荷**（15 个）：``damage`` ``heal`` ``temp_hp`` ``extra_damage``
+* **原子载荷**（18 个）：``damage`` ``heal`` ``temp_hp`` ``extra_damage``
   ``condition`` ``remove_condition`` ``push`` ``teleport`` ``modifier`` ``mark``
-  ``grant`` ``zone`` ``dispel`` ``revive`` ``area``。每个自带闭集。
+  ``grant`` ``zone`` ``dispel`` ``revive`` ``area`` ``end_concentration`` ``form`` ``summon``。每个
+  自带闭集。``end_concentration`` 不落状态，它结束目标正在维持的那段专注
+  （Sleet Storm 的"have the Prone condition and lose Concentration"）。
   ``zone`` 是"留下来的一个遮蔽/几何事实"，``area`` 是"这块地在什么时候对谁结算
   什么"——雾墙与火球都有形状，但只有后者的形状带逐次结算。
 * **维度**（5 个）：``scope`` ``gate`` ``lifetime`` ``upkeep`` ``face``。
@@ -27,11 +29,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Container, Sequence
+from collections.abc import Container, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
+from ..character.primitives import ABILITY_IDS, DAMAGE_TYPES
+from .effect_legacy import (
+    LEGACY_ONLY_FIELDS,
+    LEGACY_RIDER_KINDS,
+    legacy_to_v2,
+    looks_like_v2 as _looks_like_v2,
+)
+from .modifier_values import validate_modifier_values
+from .healing_declarations import FULL_HEALING
 from .primitives import CombatIntentError
 from .spatial import AREA_GEOMETRY_KEYS
 
@@ -44,26 +55,28 @@ from .spatial import AREA_GEOMETRY_KEYS
 #: `magic_missile` 的每一发、每次单独应用都是各掷；`fireball` 的"each creature
 #: takes 8d6"才是共享。它放在 payload 而不是应用点，因为这是规则事实——放应用点
 #: 会让同一份内容在不同调用方行为不同，而内容作者无从表达。
-DAMAGE_FIELDS = frozenset({
-    "dice", "type", "type_choice", "half_on_success", "parts", "shared_roll",
-})
-HEAL_FIELDS = frozenset({"dice", "add_ability"})
+DAMAGE_FIELDS = frozenset({"dice", "type", "type_choice", "type_by_alignment", "half_on_success", "parts", "shared_roll"})
+HEAL_FIELDS = frozenset({"dice", "full", "add_ability", "prone_reaction_stand"})
 TEMP_HP_FIELDS = frozenset({"dice", "flat"})
+#: ``extra_damage`` 的 ``type`` 是法术 ``damage_type`` 在归一那一刻的副本，结算里
+#: **没有读者**：额外那一段并进同一棵伤害树，抗性/免疫按整棵树一个类型定价
+#: （见 `hit_triggers._hit_trigger_spell_damage`）。留着是因为效应项要能自述
+#: "这段是什么伤害"；真出现额外段与本体不同型的法术，该拆第二个伤害事件，不是
+#: 在这里给 readers 加分支。
 EXTRA_DAMAGE_FIELDS = frozenset({"dice", "type", "vs_creature_types"})
-CONDITION_FIELDS = frozenset({"code", "escape_dc", "meta"})
+CONDITION_FIELDS = frozenset({"code", "escape_dc", "escape_checks", "while_in_zone", "meta"})
 PUSH_FIELDS = frozenset({"feet", "size_at_most"})
 TELEPORT_FIELDS = frozenset({"feet"})
+FORM_FIELDS = frozenset({"creature_type", "ends_on_temp_hp"})
+SUMMON_FIELDS = frozenset({"kind"})
 MODIFIER_FIELDS = frozenset({
     "armor_class", "resistance", "resistance_choice", "resistance_except",
     "obscurement", "speed", "roll", "sense", "light", "attack_bonus",
     "immune_conditions",
 })
-MARK_FIELDS = frozenset({
-    "damage", "type", "kind", "duration_hours", "hours_by_slot",
-    "retarget_ft", "grants_skills",
-})
+MARK_FIELDS = frozenset({"damage", "type", "kind", "duration_hours", "hours_by_slot", "retarget_ft", "grants_skills"})
 GRANT_FIELDS = frozenset({"resource", "amount"})
-ZONE_FIELDS = frozenset({"obscurement", "radius_ft", "magical"})
+ZONE_FIELDS = frozenset({"obscurement", "radius_ft", "magical", "darkness"})
 #: 区域（AoE）：几何子键与 `settlements` 一起回答"这块地是什么形状、谁在里面、
 #: 什么时候挨什么"。**这不是第二个读取者**：结算引擎读的是目录原文
 #: （`catalog._validate_area_effect` 在装载期把关），本载荷只把同一段声明收进
@@ -72,10 +85,19 @@ ZONE_FIELDS = frozenset({"obscurement", "radius_ft", "magical"})
 #: 一个答案），再加 `settlements`——它回答"谁、什么时候、挨什么"，不是几何。
 #: **有序元组是权威**：载荷的键序就是这里的顺序。用 frozenset 直接构造字典会让
 #: 键序随 `PYTHONHASHSEED` 变，而这个仓库把键序当契约（见 ENGINEERING_RULES）。
-AREA_ORDER = (*AREA_GEOMETRY_KEYS, "settlements", "difficult_terrain")
+#: S0-SP fill：区域的遮蔽等级与 `difficult_terrain` 同为场地事实，随 `area`
+#: 载荷一起归一（`obscuring_zone` 那边同一个字段归一成 `zone.obscurement`）。
+AREA_ORDER = (
+    *AREA_GEOMETRY_KEYS, "settlements", "difficult_terrain", "level",
+    "anchor", "self_driven_ft", "once_per_turn", "speed_halved",
+    "designates_unaffected", "blocks_movement", "blocks_sight", "blocks_light",
+)
 AREA_FIELDS = frozenset(AREA_ORDER)
 DISPEL_FIELDS = frozenset({"max_level", "check_ability"})
 REVIVE_FIELDS = frozenset({"hp", "stabilized_only"})
+#: 失去专注：不是一种状态，而是一次后果——结束目标正在维持的那段专注。
+#: 没有参数：谁的专注、由谁结束都已在来源与目标里，载荷自己不再说一遍。
+END_CONCENTRATION_FIELDS: frozenset[str] = frozenset()
 
 #: 每个原子载荷的字段闭集。值是 ``None`` 的载荷取列表或标量（见 ``_check``）。
 PAYLOAD_FIELDS: dict[str, frozenset[str] | None] = {
@@ -87,6 +109,8 @@ PAYLOAD_FIELDS: dict[str, frozenset[str] | None] = {
     "remove_condition": None,
     "push": PUSH_FIELDS,
     "teleport": TELEPORT_FIELDS,
+    "form": FORM_FIELDS,
+    "summon": SUMMON_FIELDS,
     "modifier": MODIFIER_FIELDS,
     "mark": MARK_FIELDS,
     "grant": GRANT_FIELDS,
@@ -94,6 +118,7 @@ PAYLOAD_FIELDS: dict[str, frozenset[str] | None] = {
     "area": AREA_FIELDS,
     "dispel": DISPEL_FIELDS,
     "revive": REVIVE_FIELDS,
+    "end_concentration": END_CONCENTRATION_FIELDS,
 }
 
 EFFECT_PAYLOADS = frozenset(PAYLOAD_FIELDS)
@@ -102,7 +127,7 @@ EFFECT_PAYLOADS = frozenset(PAYLOAD_FIELDS)
 #: 就是"它发生了"。`dispel` 的环阶上限与 `revive` 的 1 点生命都由施放时的上下文
 #: 决定，不在目录数据里——硬塞一个默认值才是编数据。校验器必须能区分
 #: "载荷本身没有必填字段"与"写了载荷却什么也没说"。
-PARAMETERLESS_PAYLOADS = frozenset({"dispel", "revive"})
+PARAMETERLESS_PAYLOADS = frozenset({"dispel", "revive", "end_concentration"})
 
 GATE_FIELDS = frozenset({"save", "size_at_most", "creature_types"})
 #: `open_ended`：这条效应**没有 `duration` 词**，结束由别的机制决定——被消费
@@ -117,6 +142,10 @@ LIFETIME_FIELDS = frozenset({
 #: 状态要能带自己的来源、期限与渲染顺序，不能是一个裸状态码。
 UPKEEP_FIELDS = frozenset({
     "concentration", "repeat_save", "retarget_ft", "repeat_fail",
+    # S0-SP8：重复豁免的时点（`holder_turn_end` 缺省 / `holder_turn_start`）。
+    # 与 `repeat_save` 成对，所以同在 upkeep；效应层的对应键 `save_repeat_at`
+    # 与 `save_repeat` 一起在 `SPELL_LIFETIME_FIELDS`（寿命链的另一段）。
+    "repeat_save_at",
     # S0-SP7：法术活着时还能再用一次的动作（`{cost: action|bonus_action}`）。
     # 归 upkeep 是因为它回答"谁在维护、维护期间还能做什么"，不产生事件。
     "repeat",
@@ -126,21 +155,20 @@ SAVE_FIELDS = frozenset({"ability", "dc"})
 SCOPE_VALUES = frozenset({"target", "self", "area", "multi"})
 FACE_VALUES = frozenset({"hit", "miss"})
 LIFETIME_TIERS = frozenset({"instant", "expiring", "maintained"})
+#: `ends_on_damage` 的值域。`True` 是"任何伤害都结束"（Turn Undead、Hold
+#: Person、睡眠术）；`"caster_or_allies"` 是"只有施法者或其盟友造成的伤害才
+#: 结束"——2024 魅惑类法术的原文是 "until you or your allies damage it"，
+#: 别人（比如目标自己的同伙、或一场与施法者无关的意外）打的伤害不结束它。
+#: 判据的唯一落点是 `reducer_health.end_damage_conditions`：它把伤害事件上的
+#: `source_actor_id` 与条件实例上的施法者按阵营比较（`actor_side`）。
+CAST_OR_ALLIES = "caster_or_allies"
+ENDS_ON_DAMAGE_VALUES = frozenset({CAST_OR_ALLIES})
 
 EFFECT_DIMENSIONS = frozenset({"scope", "gate", "lifetime", "upkeep", "face"})
 
 #: 效果项顶层字段闭集。少一个意味着某条规则表达不了；多一个意味着有数据
 #: 会静默失效——所以未知字段一律拒绝，不做"尽力而为"。
 EFFECT_FIELDS_V2 = EFFECT_PAYLOADS | EFFECT_DIMENSIONS
-
-#: 旧 rider 的四种 kind。读的一方要一直认识它们。
-LEGACY_RIDER_KINDS = frozenset({"condition", "prone", "grapple", "push"})
-
-#: 旧 rider / 旧平铺 item 才有的键。出现即走归一路径，不当作 v2 直接收。
-LEGACY_ONLY_FIELDS = frozenset({
-    "kind", "distance", "duration", "escape_dc", "max_target_size",
-    "save", "half_on_success", "save_repeat",
-})
 
 #: `save_action` 结果行**输入方言**允许的平铺字段。这是客户端提交的形状，
 #: 不是 v2 item——归一器负责把它翻成 v2，两个闭集因此可以各自演进。
@@ -224,6 +252,8 @@ ORDER_SPELL = (
     "ends_on", "resist_damage_types", "save_repeat", "expires_after", "escape_dc",
     # 两个 2026-12 新增的键排在最后：它们是新发射点的键，历史形状不受影响。
     "ends_on_damage", "repeat_fail",
+    # S0-SP S4/S5：限定挣脱检定的能力（`escape_checks`）与离区即终止条件的区域绑定（`zone_id`）。
+    "escape_checks", "zone_id",
 )
 
 #: 应用点自己掷过豁免的那些来源（武器精通、`save_action` 结果行）：
@@ -284,7 +314,7 @@ ORDER_WARDING = (
     "armor_class_bonus",
 )
 
-#: Hide 的结果：`ends_on` 写在末尾，说明"攻击或施法即暴露"。
+#: Hide 的结果：`ends_on` 写在末尾，说明"攻击、造成伤害或施法即暴露"。
 ORDER_HIDE = (
     "type", "target_id", "condition", "duration", "source_actor_id", "ends_on",
 )
@@ -317,6 +347,12 @@ ORDER_INNATE_SORCERY = (
     "expires_at_minute",
 )
 
+#: 命中触发窗口的特性条件（S0-HT1）：`duration` 在 `source_actor_id` 之前，
+#: `feature_id` 排最后（与施放侧相反，与 ORDER_PLAIN 同形再加来源特性）。
+ORDER_HIT_TRIGGER = (
+    "type", "target_id", "condition", "duration", "source_actor_id", "feature_id",
+)
+
 #: Smite of Protection：触发法术与"半掩蔽"三项都排在 `feature_id` 之后。
 ORDER_SMITE_OF_PROTECTION = (
     "type", "target_id", "condition", "duration", "source_actor_id",
@@ -329,12 +365,6 @@ ORDER_CUNNING = (
     "type", "target_id", "condition", "duration", "source_actor_id",
     "source_feature", "save_repeat", "ends_on_damage", "turn_choice_limit",
     "turns_remaining", "expires_after",
-)
-
-#: 探索里施放的光环类法术：专注归属在末尾，`ends_on` 更后。
-ORDER_EXPLORATION_BUFF = (
-    "type", "target_id", "condition", "duration", "source_actor_id",
-    "concentration_owner", "ends_on",
 )
 
 #: 来源用 `source_feature` 而不是 `feature_id` 的那一族：Brutal Strike、
@@ -366,10 +396,7 @@ ORDER_SACRED_WEAPON = (
 )
 
 #: Hurl Through Hell：命中结算里发，`banishment` 排在最后。
-ORDER_HURL_THROUGH_HELL = (
-    "type", "target_id", "condition", "duration", "turns_remaining",
-    "source_actor_id", "feature_id", "banishment",
-)
+ORDER_HURL_THROUGH_HELL = ("type", "target_id", "condition", "duration", "turns_remaining", "source_actor_id", "feature_id", "banishment")
 
 #: Abjure Foes：`ends_on_damage` 与三选一限制排在 `channel_effect` 之后。
 ORDER_ABJURE_FOES = (
@@ -377,6 +404,9 @@ ORDER_ABJURE_FOES = (
     "source_actor_id", "feature_id", "channel_effect",
     "ends_on_damage", "turn_choice_limit",
 )
+
+#: Gaze of Two Minds: the link sits on the caster; linked id rides in the meta tail.
+ORDER_GAZE_OF_TWO_MINDS = ("type", "target_id", "condition", "duration", "turns_remaining", "source_actor_id", "feature_id")
 
 
 # ---------------------------------------------------------------------------
@@ -423,14 +453,72 @@ def _check_payload(key: str, value: Any, label: str) -> None:
             raise CombatIntentError(
                 f"{label} effect item {key} takes type or type_choice, not both",
             )
-    if key == "heal" and not str(value.get("dice") or ""):
-        raise CombatIntentError(f"{label} effect item heal needs dice")
+        by_alignment = value.get("type_by_alignment")
+        if by_alignment is not None:
+            # 2024 Spirit Guardians：伤害类型不是施放时选的，而是随施法者的
+            # 道德阵营（good / neutral → radiant，evil → necrotic）。三档都
+            # 必须写明、值必须是合法伤害类型——缺一档会让某个阵营的施法者
+            # 结算时无类型可落。
+            if (
+                "type" in value
+                or "type_choice" in value
+                or not isinstance(by_alignment, dict)
+                or set(by_alignment) != {"good", "neutral", "evil"}
+                or any(
+                    not isinstance(kind, str) or kind not in DAMAGE_TYPES
+                    for kind in by_alignment.values()
+                )
+            ):
+                raise CombatIntentError(
+                    f"{label} effect item {key} type_by_alignment is invalid"
+                )
+    if key == "heal":
+        dice = str(value.get("dice") or "")
+        full = value.get("full")
+        if full is not None and full is not True:
+            raise CombatIntentError(f"{label} effect item heal full must be true")
+        if not dice and not full:
+            raise CombatIntentError(f"{label} effect item heal needs dice")
+        if dice and full:
+            # 平直/回满二选一：同时给两种来源，读的一方只能挑一个。
+            raise CombatIntentError(
+                f"{label} effect item heal takes dice or full, not both"
+            )
+        for flag in ("add_ability", "prone_reaction_stand"):
+            if flag in value and not isinstance(value[flag], bool):
+                raise CombatIntentError(
+                    f"{label} effect item heal {flag} must be a boolean"
+                )
     if key == "temp_hp" and ("dice" in value) == ("flat" in value):
         # 二选一：同时给两种来源，读的一方只能挑一个，另一个静默失效。
         raise CombatIntentError(f"{label} effect item temp_hp takes dice or flat, not both")
     if key == "condition":
         if not str(value.get("code") or ""):
             raise CombatIntentError(f"{label} effect item condition needs a code")
+        escape_dc = value.get("escape_dc")
+        if escape_dc is not None and escape_dc != "spell":
+            # `"spell"` 是 S4 新增的来源表达式：落地那一刻取施法者的法术豁免
+            # DC（`_settlement_source` 已经带着它）。其余仍须是 1..30 的整数，
+            # bool 是 int 的子类，不能当成"1 点 DC"。
+            if (
+                isinstance(escape_dc, bool)
+                or not isinstance(escape_dc, int)
+                or not 1 <= escape_dc <= 30
+            ):
+                raise CombatIntentError(
+                    f"{label} effect item condition escape_dc must be 1..30 or 'spell'"
+                )
+        checks = value.get("escape_checks")
+        if checks is not None and (
+            not isinstance(checks, list)
+            or not checks
+            or any(not isinstance(item, str) or item not in ABILITY_IDS for item in checks)
+        ):
+            raise CombatIntentError(
+                f"{label} effect item condition escape_checks is invalid"
+            )
+        if "while_in_zone" in value and not isinstance(value["while_in_zone"], bool):
+            raise CombatIntentError(f"{label} effect item condition while_in_zone must be a boolean")
         meta = value.get("meta")
         if meta is not None and not isinstance(meta, dict):
             raise CombatIntentError(f"{label} effect item condition meta must be an object")
@@ -440,6 +528,10 @@ def _check_payload(key: str, value: Any, label: str) -> None:
             raise CombatIntentError(f"{label} effect item push needs a non-zero feet")
     if key == "teleport" and not _is_int(value.get("feet")):
         raise CombatIntentError(f"{label} effect item teleport needs a distance")
+    if key == "form" and (not str(value.get("creature_type") or "") or not isinstance(value.get("ends_on_temp_hp", False), bool)):
+        raise CombatIntentError(f"{label} effect item form needs a creature_type and a boolean ends_on_temp_hp")
+    if key == "summon" and str(value.get("kind") or "") not in {"statblock", "template"}:
+        raise CombatIntentError(f"{label} effect item summon needs a statblock or template kind")
     if key == "zone":
         # 区域是"留下的一个事实"：几何（半径）与"是否魔法"都是这个事实的属性，
         # 不是施放程序的一部分——同样一个 20 尺球，是雾还是火墙，差别在效应里。
@@ -456,6 +548,16 @@ def _check_payload(key: str, value: Any, label: str) -> None:
             raise CombatIntentError(f"{label} effect item area needs settlements")
     if key == "grant" and not str(value.get("resource") or ""):
         raise CombatIntentError(f"{label} effect item grant needs a resource")
+    if key == "modifier":
+        validate_modifier_values(value, label)
+
+
+def valid_ends_on_damage(value: Any) -> bool:
+    """`ends_on_damage` 的合法值：布尔（任何伤害 / 不结束）或点名的那一格。"""
+
+    return isinstance(value, bool) or (
+        isinstance(value, str) and value in ENDS_ON_DAMAGE_VALUES
+    )
 
 
 def _check_dimension(key: str, value: Any, label: str) -> None:
@@ -486,9 +588,10 @@ def _check_dimension(key: str, value: Any, label: str) -> None:
         tier = value.get("tier")
         if tier is not None and tier not in LIFETIME_TIERS:
             raise CombatIntentError(f"{label} effect item lifetime.tier is invalid")
-        if "ends_on_damage" in value and not isinstance(value["ends_on_damage"], bool):
+        if "ends_on_damage" in value and not valid_ends_on_damage(value["ends_on_damage"]):
             raise CombatIntentError(
-                f"{label} effect item lifetime.ends_on_damage must be a boolean"
+                f"{label} effect item lifetime.ends_on_damage must be a boolean "
+                f"or {CAST_OR_ALLIES!r}"
             )
     if key == "upkeep" and "repeat_fail" in value:
         # 升级链只在"重复豁免失败"那一刻发生；没有 `repeat_save` 就没有那一刻，
@@ -623,86 +726,23 @@ def damage_item(items: list[dict[str, Any]], label: str) -> dict[str, Any]:
     raise CombatIntentError(f"{label} effect has no damage item")
 
 
+def extra_damage_item(items: list[dict[str, Any]], label: str) -> dict[str, Any] | None:
+    """挑出"对特定生物多打一段"的那一个 item，没有就返回 None。
+
+    与 ``damage_item`` 同一理由不写 ``items[0]``：顺序是实现细节。区别是这里
+    缺项**不是错误**——绝大多数法术没有额外伤害段。
+    """
+
+    for item in items:
+        payload = item.get("extra_damage")
+        if isinstance(payload, dict) and payload.get("dice"):
+            return item
+    return None
+
+
 # ---------------------------------------------------------------------------
 # 归一：旧形状 → v2
 # ---------------------------------------------------------------------------
-
-
-def _looks_like_v2(raw: dict[str, Any]) -> bool:
-    if set(raw) & LEGACY_ONLY_FIELDS:
-        return False
-    condition = raw.get("condition")
-    if condition is not None and not isinstance(condition, dict):
-        return False
-    push = raw.get("push")
-    return not (push is not None and not isinstance(push, dict))
-
-
-def _legacy_to_v2(raw: dict[str, Any]) -> dict[str, Any] | None:
-    """旧 flat item / 旧 rider → v2。认不出就返回 None。"""
-
-    unknown = sorted(set(raw) - EFFECT_FIELDS_V2 - LEGACY_ONLY_FIELDS)
-    if unknown:
-        # 静默丢弃未知字段等于把数据错误藏起来：调用方以为施加了，其实没有。
-        raise CombatIntentError(f"effect item has unknown field(s): {unknown[0]}")
-    kind = raw.get("kind")
-    if kind is not None and kind not in LEGACY_RIDER_KINDS:
-        return None
-
-    item: dict[str, Any] = {}
-    damage = raw.get("damage")
-    if isinstance(damage, dict) and str(damage.get("dice") or ""):
-        part: dict[str, Any] = {
-            "dice": str(damage["dice"]),
-            "type": str(damage.get("type") or ""),
-        }
-        if damage.get("half") or raw.get("half_on_success"):
-            part["half_on_success"] = True
-        item["damage"] = part
-
-    push = raw.get("push", raw.get("distance"))
-    if kind == "push" or push is not None:
-        if not isinstance(push, int) or isinstance(push, bool) or push == 0:
-            return None
-        item["push"] = {"feet": push}
-
-    code = raw.get("condition")
-    if code is None and kind == "prone":
-        code = "prone"
-    elif code is None and kind == "grapple":
-        code = "grappled"
-    if code is not None:
-        if not str(code or ""):
-            return None
-        condition: dict[str, Any] = {"code": str(code)}
-        if raw.get("escape_dc") is not None:
-            condition["escape_dc"] = int(raw["escape_dc"])
-        item["condition"] = condition
-
-    gate: dict[str, Any] = {}
-    save = raw.get("save")
-    if isinstance(save, dict) and save.get("ability"):
-        gate["save"] = {
-            "ability": str(save["ability"]),
-            **({"dc": int(save["dc"])} if save.get("dc") is not None else {}),
-        }
-    if str(raw.get("max_target_size") or ""):
-        gate["size_at_most"] = str(raw["max_target_size"])
-    if gate:
-        item["gate"] = gate
-
-    lifetime: dict[str, Any] = {}
-    if raw.get("duration") not in (None, ""):
-        lifetime["duration"] = str(raw["duration"])
-    if lifetime:
-        item["lifetime"] = lifetime
-
-    if raw.get("save_repeat") not in (None, "", {}):
-        item["upkeep"] = {"repeat_save": raw["save_repeat"]}
-
-    if not item:
-        return None
-    return item
 
 
 def normalize_effect_item(raw: Any) -> dict[str, Any] | None:
@@ -718,7 +758,34 @@ def normalize_effect_item(raw: Any) -> dict[str, Any] | None:
             return None
         validate_effect_item(raw, "normalized")
         return dict(raw)
-    return _legacy_to_v2(raw)
+    return legacy_to_v2(raw, EFFECT_FIELDS_V2)
+
+
+def declared_condition_codes(items: Any) -> list[str]:
+    """Condition codes an effect-item list would apply once its gate is passed.
+
+    The saving-throw purpose is derived from the authoritative pending effect
+    (spell effect items, save-action outcome rows, zone settlement rules),
+    never from a client-supplied intent field.  Both the normalized v2 shape
+    (``{"condition": {"code": ...}}``) and a legacy bare string are read.
+    """
+
+    codes: list[str] = []
+    if isinstance(items, (str, bytes, Mapping)):
+        return codes
+    if not isinstance(items, Sequence):
+        return codes
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        condition = item.get("condition")
+        if isinstance(condition, Mapping):
+            code = condition.get("code")
+        else:
+            code = condition
+        if isinstance(code, str) and code and code not in codes:
+            codes.append(code)
+    return codes
 
 
 def normalize_effect_items(raw_items: Any) -> list[dict[str, Any]]:
@@ -848,8 +915,16 @@ def normalize_outcome_row(row: dict[str, Any]) -> list[dict[str, Any]]:
 #: **按分区而不是一个大集合**：一个大集合就是垃圾桶，"剩下什么就进 casting"
 #: 正是 #905 丢键的机制。
 SPELL_CASTING_SECTIONS: dict[str, frozenset[str]] = {
-    "procedure": frozenset({"mode", "trigger"}),
-    "targeting": frozenset({"range", "target_count", "repeat_targets"}),
+    # S0-SP10：`cast_dash` 是"施放当刻顺带做一次 Dash"，属于施放程序而不是
+    # 效应：它不落在任何目标身上，也不占效应项（Expeditious Retreat 的第一句）。
+    "procedure": frozenset({"mode", "trigger", "cast_dash"}),
+    # S0-RG1：`range` 说距离，`range_kind` 说语义（feet/self/touch/...）。
+    # 两者同在 targeting：一个法术的射程是一条声明，不是两处各说各话。
+    "targeting": frozenset({"range", "range_kind", "target_count", "repeat_targets"}),
+    # S0-SP-MB：按角色等级缩放。`target_count_by_level` 让戏法到级多束
+    # （Eldritch Blast）；`cantrip_damage_scaling: false` 关掉同一轴上的伤害
+    # 骰乘倍。只在 0 环 `spell_attack` 合法（装载期校验值域与互斥）。
+    "scaling": frozenset({"target_count_by_level", "cantrip_damage_scaling"}),
     "upcast": frozenset({
         "upcast_damage", "upcast_target_count", "upcast_healing",
         "upcast_flat", "mark_duration_hours_by_slot",
@@ -860,7 +935,17 @@ SPELL_CASTING_FIELDS = frozenset().union(*SPELL_CASTING_SECTIONS.values())
 #: 回答"活多久"的字段。`duration_rounds` 在这里，不在 casting：几轮就是寿命，
 #: 把它放进程只是因为"换算成 duration 词"的代码在那儿——那是换算的位置，
 #: 不是语义的位置。换算仍由 `_duration_for` 负责，item 只带事实。
-SPELL_LIFETIME_FIELDS = frozenset({"save_repeat", "concentration", "duration_rounds", "repeat"})
+SPELL_LIFETIME_FIELDS = frozenset({
+    "save_repeat", "concentration", "duration_rounds", "repeat",
+    # S0-SP8：豁免在哪个时点重掷。与 `save_repeat` 同层——它回答"多久"这条
+    # 维护链的其中一段，不产生存载荷。
+    "save_repeat_at",
+    # 顶层法术效果也能说"受到（谁打的）伤害就结束"。此前只有效果项
+    # `lifetime.ends_on_damage` 能写，`spell_effects` 点名它的那几条魅惑
+    # 法术于是无处分期声明——它们真的结束不了。
+    # 值域同 `valid_ends_on_damage`（布尔或 `ENDS_ON_DAMAGE_VALUES` 里那一格）。
+    "ends_on_damage",
+})
 
 #: 回答"凭什么抵抗"的字段：进 `gate` 维度，不进 casting。
 SPELL_GATE_FIELDS = frozenset({"save", "target_creature_types"})
@@ -877,6 +962,8 @@ SPELL_PAYLOAD_FIELDS = frozenset({
     # 独立的治疗掷骰；分成两项就可能算出两个不同的数。
     "heal_self_fraction",
     "healing", "add_spell_ability",
+    # S0-SP heal：律令医疗的「有 prone 时可用反应起身」骑手，归 heal 项。
+    "prone_reaction_stand",
     "temp_hp",
     "condition", "condition_duration", "condition_on_success",
     "ends_on",
@@ -888,7 +975,7 @@ SPELL_PAYLOAD_FIELDS = frozenset({
     "marks_target", "mark_damage", "mark_damage_type", "mark_duration_hours",
     "mark_retarget_range", "mark_find_skills",
     "target_scope",
-    "level", "radius_ft", "magical",
+    "level", "radius_ft", "magical", "darkness",
     # 区域法术：几何与逐次结算。几何键只登记**有据可依**的那些。
     # `length_ft` / `width_ft` 被 `spatial._rotated_shape` 的 line 分支读（线的尺寸
     # 不是 `size_ft`）；`direction_deg` 是 `area_settlement` 建区域时的**默认朝向**
@@ -897,11 +984,31 @@ SPELL_PAYLOAD_FIELDS = frozenset({
     # "锥/线可以声明"一起登记。
     "shape", "size_ft", "settlements", "origin_mode",
     "direction_deg", "length_ft", "width_ft",
+    # S0-GEO6：墙的哪一侧热。它随形状一起走（`AREA_ORDER` 从
+    # `spatial.AREA_GEOMETRY_KEYS` 派生，这里只是与其余几何键同层登记），
+    # 装在结算规则上的 `wall_side_reach_ft` 则不是几何——它一条规则一个值。
+    "wall_side",
     # S0-TERRAIN1：区域把地面变贵。它不是结算项（不产生事件、不挑成员），
     # 是给移动层读的场地事实，所以与 `level`（遮蔽）同层，落在 zone 上。
     # 只对 `area` 模式成立——其它模式在施放路径上会把它当效应项吞掉，
     # 装载期因此显式拒绝（见 `catalog` 的 half_on_miss 旁）。
     "difficult_terrain",
+    # S0-SP zone_cells S2：结算里让失败者失去专注（Sleet Storm 的
+    # "have the Prone condition and lose Concentration"）。它是原子载荷，
+    # 与其余载荷同层登记。
+    "end_concentration",
+    # S0-SP zone_cells S3：区域原点的锚定/移动（cloudkill 在施法者回合开始
+    # 时远离 10 尺）与"每回合最多结算一次"（cloudkill / black_tentacles 原文）。
+    "anchor", "self_driven_ft", "once_per_turn",
+    # S0-SP zone_cells S5（spirit_guardians）：区域内的他人速度减半
+    # （`speed_halved`），以及"施放时指定不受影响的生物"（`designates_unaffected`
+    # 声明 + 意图的 `unaffected_ids`）。两者都是区域事实，不再是结算载荷。
+    "speed_halved", "designates_unaffected", "companions", "failed_arrival", "form_creature_type", "form_ends_on_temp_hp", "blocks_movement", "blocks_sight", "blocks_light",  # S0-MV S3 teleport / S4 form / S0-GEO15 wall channels
+    # S0-SUMMON S1：召唤声明。九键全由 `summon_declarations.validate_summon_declaration`
+    # 读取；归一只收 `summon_kind` 成一个 `summon` 载荷。
+    "summon_kind", "summon_form_pool", "summon_template", "summon_creature_types",
+    "summon_initiative", "summon_can_attack", "summon_dismiss_on",
+    "summon_replaces", "summon_shares_resist",
 })
 
 #: `spell_effects` 的全部已知键，四组之并。不属于任何一组的键必须被拒绝，
@@ -910,6 +1017,10 @@ SPELL_PAYLOAD_FIELDS = frozenset({
 SPELL_EFFECT_KEYS = (
     SPELL_CASTING_FIELDS | SPELL_LIFETIME_FIELDS | SPELL_GATE_FIELDS | SPELL_PAYLOAD_FIELDS
 )
+
+#: `range_kind` 的闭集（母本 §3.3）：`range` 说距离，它说语义。
+#: `unknown` 不收录——集合外取值与缺键都在装载期拒绝（I-1 未声明即拒绝）。
+SPELL_RANGE_KINDS = frozenset({"feet", "self", "touch", "sight", "unlimited", "special"})
 
 
 def normalize_spell_effect(effect: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -945,10 +1056,16 @@ def normalize_spell_effect(effect: dict[str, Any]) -> tuple[dict[str, Any], list
         lifetime["rounds"] = int(effect["duration_rounds"])
     if effect.get("ends_on"):
         lifetime["ends_on"] = effect["ends_on"]
+    if effect.get("ends_on_damage"):
+        # 只有真值才落进 lifetime：`False` 与缺省同义（"伤害不结束它"），
+        # 写一个 `"ends_on_damage": false` 进实例只会让每个读者多问一次。
+        lifetime["ends_on_damage"] = effect["ends_on_damage"]
 
     upkeep: dict[str, Any] = {}
     if effect.get("save_repeat"):
         upkeep["repeat_save"] = effect["save_repeat"]
+    if effect.get("save_repeat_at"):
+        upkeep["repeat_save_at"] = str(effect["save_repeat_at"])
     if effect.get("concentration"):
         upkeep["concentration"] = True
     if effect.get("repeat"):
@@ -984,15 +1101,42 @@ def normalize_spell_effect(effect: dict[str, Any]) -> tuple[dict[str, Any], list
             damage["half_on_success"] = True
         items.append(_stamp({"damage": damage}))
     if effect.get("healing"):
-        heal: dict[str, Any] = {"dice": str(effect["healing"])}
+        raw_healing = str(effect["healing"])
+        heal: dict[str, Any] = (
+            {"full": True} if raw_healing == FULL_HEALING
+            else {"dice": raw_healing}
+        )
         if effect.get("add_spell_ability"):
             heal["add_ability"] = True
+        if effect.get("prone_reaction_stand"):
+            heal["prone_reaction_stand"] = True
         items.append(_stamp({"heal": heal}))
     if effect.get("temp_hp"):
         items.append(_stamp({"temp_hp": {"dice": str(effect["temp_hp"])}}))
-    if effect.get("removes_conditions"):
-        # 撤销排在施加之前：同一次施放里"解除旧的、挂上新的"就是读它的顺序。
-        items.append(_stamp({"remove_condition": list(effect["removes_conditions"])}))
+    raw_removes = effect.get("removes_conditions")
+    if raw_removes is not None:
+        # 字符串会被 `list(...)` 拆成单个字符：在归一这一步就拒绝，而不是
+        # 静默生成一串永远匹配不到的条件码。
+        if (
+            not isinstance(raw_removes, list)
+            or not raw_removes
+            or any(not isinstance(code, str) or not code for code in raw_removes)
+            or len(set(raw_removes)) != len(raw_removes)
+        ):
+            raise CombatIntentError(
+                "spell removes_conditions must be a non-empty list of unique codes"
+            )
+        if effect.get("prone_reaction_stand"):
+            if "prone" not in raw_removes:
+                raise CombatIntentError(
+                    "spell prone_reaction_stand requires prone removal"
+                )
+            # 倒地由 heal 项的 `prone_reaction_stand` 骑手按是否愿意花反应
+            # 条件解除；不能同时作为无条件 remove_condition 落下去。
+            raw_removes = [code for code in raw_removes if code != "prone"]
+        if raw_removes:
+            # 撤销排在施加之前：同一次施放里"解除旧的、挂上新的"就是读它的顺序。
+            items.append(_stamp({"remove_condition": list(raw_removes)}))
     declared_condition = effect.get("condition")
     if isinstance(declared_condition, dict):
         # 二选一的法术（Blindness/Deafness）用 {choices, picked} 表达；归一在
@@ -1057,6 +1201,8 @@ def normalize_spell_effect(effect: dict[str, Any]) -> tuple[dict[str, Any], list
             zone["radius_ft"] = int(effect["radius_ft"])
         if "magical" in effect:
             zone["magical"] = bool(effect["magical"])
+        if "darkness" in effect:
+            zone["darkness"] = bool(effect["darkness"])
         items.append(_stamp({"zone": zone}))
     if mode == "dispel":
         # 环阶上限由施放时的 slot 决定，目录里没有这个数——无线索就是无线索，
@@ -1068,6 +1214,10 @@ def normalize_spell_effect(effect: dict[str, Any]) -> tuple[dict[str, Any], list
         # `misty_step` 只有 `{mode, range, target_count, target_scope}`：位移距离
         # 就是射程。不为它造 item 的话，这条法术在 v2 里根本没有效应。
         items.append(_stamp({"teleport": {"feet": int(effect["range"])}}))
+    if "form_creature_type" in effect:  # 载荷键即分派键：只有 form 形状收它且 required 必在；不比较 mode 名（棘轮），也不 import spell_shapes（与 AREA_ORDER 成环）
+        items.append(_stamp({"form": {"creature_type": str(effect.get("form_creature_type") or ""), "ends_on_temp_hp": bool(effect.get("form_ends_on_temp_hp"))}}))
+    if "summon_kind" in effect:  # S0-SUMMON S1：同一个按载荷键分派的规矩
+        items.append(_stamp({"summon": {"kind": str(effect.get("summon_kind") or "")}}))
     return casting, items
 
 
@@ -1105,6 +1255,7 @@ def render_effect(
     direction: int = 1,
     expires_after: int | None = None,
     present_conditions: Container[str] = (),
+    concentrating: bool = False,
 ) -> list[dict[str, Any]]:
     """把一个效果项渲染成事件列表。
 
@@ -1120,10 +1271,21 @@ def render_effect(
     ``present_conditions`` 用于 ``remove_condition``：只撤销目标身上真的有的
     条件。不存在的条件也发一条 ``condition.removed``，会让日志里出现一次
     没有发生过的移除。
+
+    ``concentrating`` 是目标此刻是否真的在维持专注，与 ``present_conditions``
+    同一个角色：``end_concentration`` 只有在为真时才发事件。给一个没专注的人
+    写一条 ``dnd2024.concentration.ended`` 会让日志出现一次没有发生的失去，
+    也会让 reducer 清一份它本来就不持有的状态。没有在维持专注的调用方不传，
+    默认便是不发。
     """
 
     src = source or EffectSource()
     events: list[dict[str, Any]] = []
+    if item.get("end_concentration") is not None and concentrating:
+        events.append({
+            "type": "dnd2024.concentration.ended", "actor_id": target_id,
+            "reason": "spell_effect",
+        })
     removed = item.get("remove_condition")
     if isinstance(removed, list):
         # 先撤销、后施加：`protection_from_poison` 同一刻解除 poisoned 并挂上
@@ -1272,6 +1434,12 @@ def _condition_applied(
                 "ability": str(upkeep["repeat_save"]),
                 "dc": int(source.save_dc),
             }
+            if upkeep.get("repeat_save_at"):
+                # S0-SP8：豁免在哪一边。只在**显式声明**时写，缺省仍是回合
+                # 结束——既有法术的事件形状逐字不变（`blindness_deafness`
+                # 不声明这个键，存档里也不会凭空多一行）。读取方按
+                # "缺失即 holder_turn_end" 处理旧存档。
+                applied["save_repeat"]["at"] = str(upkeep["repeat_save_at"])
             if upkeep.get("repeat_fail"):
                 # 升级链随快照一起落地：重复豁免的消费者手上没有 spell，只有
                 # 这条 meta，所以它必须自足。
@@ -1299,22 +1467,37 @@ def _condition_applied(
                 "ability": str(upkeep["repeat_save"]),
                 "dc": int(source.save_dc),
             }
+            if upkeep.get("repeat_save_at"):
+                # 同上：只在显式声明时写，缺省即回合结束。
+                applied["save_repeat"]["at"] = str(upkeep["repeat_save_at"])
             if upkeep.get("repeat_fail"):
                 applied["repeat_fail"] = deepcopy(upkeep["repeat_fail"])
     # `ends_on` 与来源类型无关：法术写"save_success"，Hide 写
-    # "attack_roll / spell_cast"——都是"什么会让它结束"。
+    # "attack_roll / damage_dealt / spell_cast"——都是"什么会让它结束"。
     if "ends_on" in lifetime:
         applied["ends_on"] = deepcopy(lifetime["ends_on"])
     if lifetime.get("ends_on_damage"):
         # "受到伤害就结束"是这条实例自己的到期条件（Turn Undead 也用它）：
-        # reducer 在每次 HP 真下降时按这个标志清掉它，不结束专注。
-        applied["ends_on_damage"] = True
+        # reducer 在每次 HP 真下降时按这个标志清掉它，不结束专注。值原样落地
+        # ——`True` 是任何伤害，`"caster_or_allies"` 只认施法者那一方打的。
+        applied["ends_on_damage"] = lifetime["ends_on_damage"]
     for key, value in source.extra:
         applied[key] = deepcopy(value)
     if expires_after:
         applied["expires_after"] = int(expires_after)
-    if condition.get("escape_dc"):
-        applied["escape_dc"] = int(condition["escape_dc"])
+    escape_dc = condition.get("escape_dc")
+    if escape_dc == "spell":
+        # 来源表达式：结算把法术豁免 DC 放进 `source.save_dc`；没有它的来源
+        # 写这个值，宁可当场拒绝也不落一个"挣不脱的条件"。
+        if source.save_dc is None:
+            raise CombatIntentError(
+                "condition escape_dc 'spell' needs a source save DC"
+            )
+        applied["escape_dc"] = int(source.save_dc)
+    elif escape_dc:
+        applied["escape_dc"] = int(escape_dc)
+    if isinstance(condition.get("escape_checks"), list):
+        applied["escape_checks"] = list(condition["escape_checks"])
     meta = condition.get("meta") or {}
     for key, value in meta.items():
         applied.setdefault(str(key), value)

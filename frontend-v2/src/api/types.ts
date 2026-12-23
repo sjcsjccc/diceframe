@@ -7,7 +7,7 @@ export interface CharacterIdentity { [key: string]: string | number | undefined 
 /** `effect` is player-authored skill description: display / AI context only, never mechanics. */
 export interface CharacterSkill { name: string; value?: number; effect?: string; id?: string }
 
-export interface CharacterItem { name?: string; type?: string; damage?: number; damage_dice?: string; slot?: string; quality?: string; qty?: number; effect?: string; category?: string; note?: string; [key: string]: unknown }
+export interface CharacterItem { name?: string; type?: string; damage?: number; damage_dice?: string; slot?: string; quality?: string; qty?: number; effect?: string; category?: string; note?: string; rarity?: string; requires_attunement?: boolean; attunement_requirement_text?: string; [key: string]: unknown }
 
 export type GeneratedImagePurpose = 'scene' | 'avatar' | 'item' | 'map' | 'freeform'
 
@@ -115,6 +115,7 @@ export interface CharacterSheet {
   equipment?: CharacterItem[]
   inventory?: CharacterItem[]
   key_items?: CharacterItem[]
+  attunement?: { refs?: string[]; capacity?: number; pending?: string[] }
   portrait?: CharacterPortrait | null
   /**
    * Ruleset-projected class features of this character (display only). The
@@ -124,6 +125,33 @@ export interface CharacterSheet {
   class_features?: CharacterClassFeature[]
   /** Ruleset-projected class resources (current / maximum), server authority. */
   class_resources?: CharacterClassResource[]
+  /**
+   * Ruleset-projected permanent corrections (studied manuals/tomes): each row
+   * keeps the item it came from and the before/after it produced. The ability
+   * numbers themselves live in the canonical sheet, not here.
+   */
+  permanent_modifiers?: CharacterPermanentModifier[]
+  [key: string]: unknown
+}
+
+export interface CharacterPermanentModifierEffect {
+  op: string
+  ability: string
+  ability_name: string
+  bonus: number
+  maximum: number
+  before?: number
+  after?: number
+  [key: string]: unknown
+}
+
+export interface CharacterPermanentModifier {
+  id: string
+  kind: string
+  source_ref: string
+  name: string
+  effects: CharacterPermanentModifierEffect[]
+  applied_revision?: number
   [key: string]: unknown
 }
 
@@ -443,12 +471,37 @@ export interface RulesetRitualResponse extends JsonObject {
   duplicate?: boolean
 }
 
+/** One spell a Book of Shadows may hold at the end of a Short or Long Rest. */
+export interface RestBookOfShadowsSpell {
+  ref: string
+  name: string
+  level: number
+  school: string
+  ritual: boolean
+}
+
+/** Pact of the Tome: the rest-time conjuring projection and the current book. */
+export interface RestBookOfShadows {
+  owner: string
+  feature_id: string
+  cantrip_count: number
+  ritual_count: number
+  ritual_level: number
+  current: { cantrips: string[]; rituals: string[] } | null
+  options: {
+    cantrips: RestBookOfShadowsSpell[]
+    rituals: RestBookOfShadowsSpell[]
+  }
+}
+
 /** Long-rest choices this character owns; empty fields mean "nothing to ask". */
 export interface RestOptions {
   land_terrain: RestLandTerrain | null
   free_cast: RestFreeCastSlot[]
   /** Short-rest recovery budgets; absent when the ruleset declares none. */
   short_recovery?: RestShortRecovery[]
+  /** Pact of the Tome projection; absent or null without that invocation. */
+  book_of_shadows?: RestBookOfShadows | null
 }
 
 export interface RulesetRestOptionsResponse extends JsonObject {
@@ -759,6 +812,74 @@ export interface MapData {
     has_plugin_assets?: boolean
   }
   [key: string]: unknown
+}
+
+/** A duration the server is willing to state for a road nobody has walked. */
+export interface TravelEstimate {
+  unit: 'hour' | 'day'
+  value: number
+}
+
+/** One place the party could walk to, already costed by the server. */
+export interface TravelDestination {
+  ref: string
+  /**
+   * Exact distance and cost, or `null` when part of the route has never been
+   * walked. The server will not hand out a number the party cannot know, so
+   * an un-walked route carries `estimate` instead.
+   */
+  miles: number | null
+  minutes: number | null
+  /** Coarse duration for an un-walked route; `null` once the route is exact. */
+  estimate: TravelEstimate | null
+  /** Travel days this leg spans: midnights crossed + 1. */
+  segments: number
+  surfaces: string[]
+  route: string[]
+  /** `story` / `safe` stop the last segment from rolling; empty means neither. */
+  marker: string
+}
+
+/** A journey waiting for the GM, or one that was turned down. */
+export interface TravelRequestRow {
+  request_id: string
+  operation_id?: string
+  requested_by: string
+  actor_id: string
+  destination: string
+  transport: string
+  pace: string
+  status: 'pending' | 'rejected' | string
+  reason: string
+  requested_at: number
+  /** What the server costed when the ask was made; approval re-costs. */
+  preview?: TravelDestination
+}
+
+export interface TravelOptions {
+  ok: boolean
+  code?: string
+  error?: string
+  origin?: string
+  map_name?: string
+  transport?: string
+  pace?: string
+  transports?: string[]
+  paces?: string[]
+  destinations: TravelDestination[]
+  /** Nodes on the map with no road to them: a fact about the world. */
+  unreachable: string[]
+  request?: TravelRequestRow | null
+}
+
+export interface TravelMutation {
+  ok: boolean
+  code?: string
+  error?: string
+  pending?: boolean
+  duplicate?: boolean
+  approved?: boolean
+  request?: TravelRequestRow
 }
 
 export interface LoreEntry {
@@ -1485,12 +1606,24 @@ export interface RulesetSpatialPosition {
   footprint?: RulesetGridFootprint
 }
 
-/** A blocking wall segment in cell space (anchor-to-anchor straight moves). */
+/**
+ * A wall segment in cell space (anchor-to-anchor straight moves).
+ *
+ * `blocks_movement` and `door_state` are server facts (S0-GEO7): a wall may be
+ * a hedge that stops the eye but not the feet, and a door may stand open. They
+ * are optional because a hand-written board names coordinates alone, and such a
+ * wall blocks -- the same default `normalize_board` applies on the server.
+ * `blocks_sight` is on the wire too but has no consumer here: this board draws
+ * movement, and the engine settles who can see whom.
+ */
 export interface RulesetGridWall {
   x0: number
   y0: number
   x1: number
   y1: number
+  blocks_movement?: boolean
+  door?: boolean
+  door_state?: 'closed' | 'open' | 'locked'
 }
 
 /**
@@ -1504,6 +1637,28 @@ export interface RulesetGridBoard {
   cell_size: number
   distance_metric: string
   walls?: RulesetGridWall[]
+  /**
+   * The map's own ground, in whole cells (S0-TERRAIN2). Absent on every board
+   * that predates the layer; the client must treat absence as "none", never as
+   * "unknown".
+   *
+   * `difficult` and `obscured` are separate facts: a bog costs movement and
+   * hides nothing, a fog bank hides and costs nothing. A level with no cells
+   * is never written, so `obscured.heavily` missing means the map marks none.
+   *
+   * `deep_water` (S0-TERRAIN4) is a third fact with a price that depends on the
+   * *mover*, not on the cell: a swimmer crosses it for free. The client draws
+   * it; only the server decides what it costs, because only the server knows
+   * who is swimming.
+   */
+  terrain?: {
+    difficult?: Array<[number, number]>
+    deep_water?: Array<[number, number]>
+    obscured?: {
+      lightly?: Array<[number, number]>
+      heavily?: Array<[number, number]>
+    }
+  }
   scene_revision?: number
 }
 
@@ -1514,6 +1669,13 @@ export interface RulesetCombatTarget {
   name: string
   hp: number
   max_hp: number
+  /**
+   * Temporary HP buffer in front of `hp` (S0-IT4b). Kept separate instead of
+   * being folded into `hp`: the buffer is consumed before real damage, so a
+   * client that adds them together shows a character as healthy right up to the
+   * moment they drop.
+   */
+  temp_hp?: number
   position: number
   /** Grid mode only: the combat-owned cell. Theater keeps `position`. */
   spatial_position?: RulesetSpatialPosition | null
@@ -1546,9 +1708,22 @@ export interface RulesetCapabilityCost {
   maximum: number
 }
 
+/** Derived range projection of one action row (S0-GEO14): cells or actors. */
+export interface RulesetRangeScope extends JsonObject {
+  kind: 'cells' | 'targets'
+  /** Grid cell keys (`x,y`) or a one-dimensional int slice for position targets. */
+  cells?: Array<string | number>
+  targets?: string[]
+  reach_ft: number
+  /** 0 means there is no second range tier. */
+  long_reach_ft: number
+}
+
 export interface RulesetCombatWeapon extends JsonObject {
   id: string
   name?: string
+  /** Per-instance weapon profile; null for unarmed strikes. */
+  instance_id?: string | null
   weapon_ref?: string
   attack_id?: string
   damage: string
@@ -1559,6 +1734,7 @@ export interface RulesetCombatWeapon extends JsonObject {
   range?: number
   thrown_range?: number
   long_range?: number
+  range_scope?: RulesetRangeScope
 }
 
 export interface RulesetCombatSpell extends JsonObject {
@@ -1567,8 +1743,14 @@ export interface RulesetCombatSpell extends JsonObject {
   level: number
   casting_time: string
   range: number
+  range_kind?: string
+  range_base?: number
+  range_scope?: RulesetRangeScope
   mode: string
   available_slot_levels: number[]
+  /** Server-projected ritual admission; slot 0 then means a ritual cast. */
+  ritual?: boolean
+  ritual_only?: boolean
   target_scope?: 'self'
   target_side?: 'ally' | 'enemy' | 'any'
   target_count?: number
@@ -1605,11 +1787,16 @@ export interface RulesetCombatSpell extends JsonObject {
    */
   chosen_subject?: boolean
   resist_choice?: string[]
-  trigger_target_id?: string
   /** The server exposes this only when the spell attack can still spend a Lucky point. */
   lucky_advantage_available?: boolean
   /** The server exposes this only when Overchannel can legally maximize this casting. */
   overchannel_available?: boolean
+  /** S0-MV S3 teleport declaration: passengers this cast may carry and how far they land. */
+  companions?: { max: number; within_ft: number; arrival_ft: number }
+  /** S0-MV S3 teleport declaration: what happens to every traveller on a blocked landing. */
+  failed_arrival?: { damage: string; damage_type: string }
+  /** Server-projected ids that may ride along right now (same predicates as validation). */
+  teleport_companions?: string[]
 }
 
 export interface RulesetCombatReactionFeature extends JsonObject {
@@ -1619,11 +1806,43 @@ export interface RulesetCombatReactionFeature extends JsonObject {
   damage_multiplier?: number
 }
 
+/** One candidate row of the S0-HT1 post-hit trigger window (`hit_trigger`). */
+export interface RulesetHitTriggerOption extends JsonObject {
+  trigger_id: string
+  source: 'feature' | 'spell' | string
+  feature_id?: string
+  spell_ref?: string
+  name?: string
+  cost?: {
+    slot?: string
+    resources?: Array<{
+      spell_slot?: string | number
+      available_levels?: number[]
+      resource_id?: string
+      amount?: number
+    }>
+    timing?: string
+  }
+  damage_dice?: string
+  damage_types?: string[]
+  once_per_turn?: boolean
+  available_slot_levels?: number[]
+  default_slot_level?: number
+  condition?: { code?: string; optional?: boolean; size_at_most?: string }
+  heal?: { die?: string; add_ability?: string; minimum?: number }
+  hit_die?: string
+  hit_dice_available?: number
+  casting_time?: string
+  level?: number
+  damage_type?: string
+}
+
 export interface RulesetPendingDecision extends JsonObject {
   decision_id: string
   kind: string
   options: string[]
   assigned_to: string
+  triggers?: RulesetHitTriggerOption[]
 }
 
 export interface RulesetCombatAction extends JsonObject {
@@ -1642,6 +1861,9 @@ export interface RulesetCombatAction extends JsonObject {
   targets?: RulesetCombatTarget[]
   decisions?: RulesetPendingDecision[]
   movement_remaining?: number
+  /** The table's diagonal rule and the turn's diagonal count, quoted with the budget. */
+  diagonal_mode?: string
+  diagonal_steps?: number
   requires?: string[]
   choice_ids?: string[]
   submitted?: Record<string, string>
@@ -1658,6 +1880,9 @@ export interface RulesetCombatAction extends JsonObject {
   payload?: RulesetCapabilityPayload
   /** Position-targeted capabilities: how far the origin may be, and (moving an existing zone) how far it may travel. */
   target_kind?: string
+  range_ft?: number
+  range_kind?: string
+  range_scope?: RulesetRangeScope
   origin_limit_ft?: number
   origin_move_limit_ft?: number
   /** True when the capability is only legal while a shape is active. */
@@ -1667,11 +1892,23 @@ export interface RulesetCombatAction extends JsonObject {
 }
 
 /** One payload kind, the intent field that carries it, and its legal values. */
+export interface RulesetCapabilityItemOption extends JsonObject {
+  item_ref: string
+  /** Addresses one item instance; submitted through `item_ref`. */
+  item_target?: string
+  instance_id?: string | null
+  name: string
+}
+
 export interface RulesetCapabilityPayload extends JsonObject {
-  kind: 'form' | 'slot_level' | 'uses'
+  kind: 'form' | 'slot_level' | 'uses' | 'item' | 'weapon'
   /** Intent key for the chosen value (e.g. `form_ref`); the server owns it. */
   field: string
-  options: Array<{ ref: string; name: string; cr: string }> | number[]
+  options:
+    | Array<{ ref: string; name: string; cr: string }>
+    | RulesetCapabilityItemOption[]
+    | number[]
+    | string[]
 }
 
 /**
@@ -1694,9 +1931,24 @@ export interface RulesetCunningStrikeMenu extends JsonObject {
 
 export interface RulesetActivatableItem {
   item_ref: string
+  /** Instance-scoped addressing, submitted through the existing item_ref field. */
+  item_target?: string
+  instance_id?: string | null
   name: string
   cost: string
   target: string
+  /** Spells this item can cast **right now** (IT-5b); absent for single-effect items. */
+  spells?: RulesetItemSpell[]
+  /** Declared spells that cannot be cast yet: no automation, no item placement, … */
+  spells_pending?: number
+}
+
+/** One castable spell on one item: the item prices it, the spell owns the reach. */
+export interface RulesetItemSpell {
+  spell: string
+  name: string
+  charge_cost: number
+  slot_level: number
 }
 
 export interface RulesetTreasureTable {
@@ -1725,6 +1977,62 @@ export interface RulesetEncounterPreview extends JsonObject {
   name?: string
   description?: string
   difficulty?: string
+}
+
+/** 开放场景里公开的在场者：呈现名 + 数量，不含 stat block。 */
+export interface RulesetScenePresentLine {
+  creature_id: string
+  count: number
+  name: string
+}
+
+/** 一条阵容摘要（名字 / 挑战等级 / 数量）；挑战等级只给 GM。 */
+export interface RulesetSceneRosterLine {
+  name: string
+  cr: string
+  count: number
+}
+
+/**
+ * `preview_roster(...).as_dict()` 的原样投影（S10 决策 C）：
+ * 卡片不自算 XP、阈值或难度词。`present` 为空时整块为 `null`；
+ * `unpriced` 非空表示无法定价，`difficulty` 为空字符串而不是「便宜」。
+ */
+export interface RulesetGameplaySceneDifficulty {
+  source: string
+  declared_difficulty: string
+  difficulty: string
+  xp: number
+  thresholds: Record<string, number>
+  blocked: boolean
+  reasons: string[]
+  unpriced: string[]
+  roster: RulesetSceneRosterLine[]
+}
+
+/**
+ * `gameplay.scene`：停点开放场景的只读投影（S10 §4.4）。
+ * 服务端按视角裁剪：玩家视图没有 `title` / `roster` / `enemies` / `difficulty`。
+ */
+export interface RulesetGameplayScene {
+  occurrence_id: string
+  source: string
+  id: string
+  premise: string
+  status: 'open' | string
+  present: RulesetScenePresentLine[]
+  at_ref: string
+  at: number
+  remaining_minutes: number
+  destination: string
+  edge?: { from?: string; to?: string; walked_miles?: number; walked_minutes?: number } | null
+  /** 玩家视图的高危世界内预警（S10 片 ④）：只有可观察线索，无元数值；普通场景无此键。 */
+  warning?: { cues: Array<{ name: string; count: number }> }
+  /** GM-only：staged 阵容的标题（“2 × Wolf”）。 */
+  title?: string
+  roster?: RulesetSceneRosterLine[]
+  enemies?: RulesetTemporaryEncounterEnemy[]
+  difficulty?: RulesetGameplaySceneDifficulty | null
 }
 
 export interface RulesetTemporaryEncounterAttack extends JsonObject {
@@ -1870,11 +2178,23 @@ export interface RulesetPartyDecision extends JsonObject {
   total_players: number
 }
 
+export interface RulesetCampaignOption extends JsonObject {
+  key: string
+  kind: 'choice' | 'int' | string
+  value: string | number
+  default: string | number
+  values: (string | number)[]
+  supported: (string | number)[]
+  origin: string
+  degraded: boolean
+}
+
 export interface RulesetCampaignView extends JsonObject {
   automation?: {
     mode: 'auto' | 'assist' | 'manual' | string
     configured_by?: string
   }
+  rules_options?: RulesetCampaignOption[]
   world_binding?: {
     world_id: string
     source?: string
@@ -1924,6 +2244,12 @@ export interface RulesetGameplayView {
     board?: RulesetGridBoard | null
     /** Grid mode only: per-actor authoritative cells keyed by actor_id. */
     spatial_position?: Record<string, RulesetSpatialPosition>
+    /**
+     * Grid mode only, acting token only: the cells it can still walk to, and
+     * what the cheapest route to each costs in feet (S0-GEO13). Absent means
+     * "no answer this turn", never "nothing is reachable".
+     */
+    reachable?: { budget_ft: number; cells: Record<string, number> }
     economy: Record<string, number | boolean | string>
     reactions: Record<string, number>
     pending_decisions: RulesetPendingDecision[]
@@ -1967,9 +2293,18 @@ export interface RulesetGameplayView {
     confidence?: number
     ready_player_ids?: string[]
     readiness?: RulesetEncounterReadiness
+    /** GM 视图：叙事提案算好的阵容标题 / 摘要 / 价格；玩家视图不带。 */
+    title?: string
+    roster?: RulesetSceneRosterLine[]
+    difficulty?: RulesetGameplaySceneDifficulty | null
     /** GM 视图：服务端掷定并校验过的内联阵容；玩家视图不带此字段。 */
     enemies?: RulesetTemporaryEncounterEnemy[]
   } | null
+  /**
+   * 停点开放场景的只读卡片投影（S10 §4.4）。没有开放场景（或无可续旅程）
+   * 时为 `null`；GM 多出 `title` / `roster` / `enemies` / `difficulty`。
+   */
+  scene?: RulesetGameplayScene | null
   recent_combat_events?: RulesetCombatEvent[]
   director?: { context?: JsonObject; proposal?: RulesetDirectorProposal }
   campaign?: RulesetCampaignView

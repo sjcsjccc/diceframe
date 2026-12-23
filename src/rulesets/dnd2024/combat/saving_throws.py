@@ -9,12 +9,15 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 from src.engine.dice_identity import dice_for
 from src.rulesets.dnd2024.character.builder import ability_modifier
+from src.rulesets.dnd2024.character.species_rules import SpeciesTraitResolver
 from ..features.resources import long_effect_active
+from ..items.worn import worn_advantage_sources, worn_save_bonus
 from .effect_items import (
     ORDER_APPLICATION,
     ORDER_PLAIN,
     ORDER_SPELL,
     EffectSource,
+    declared_condition_codes,
     duration_of,
     normalize_outcome_row,
     render_effect,
@@ -27,11 +30,15 @@ from .primitives import (
     trait_params,
     world_minutes,
 )
+from .stable_wake import stable_wake
 from .check_modifiers import active_modifiers, check_total
 from .check_modes import (
     check_disadvantage_sources,
+    check_mode_sources,
     condition_check_bonus_rolls,
     condition_flags,
+    condition_saving_throw_bonus,
+    d20_check_roll,
     mode_from_sources,
 )
 
@@ -42,6 +49,16 @@ class CombatSavingThrowsMixin:
     """Saving throws, ability checks, death saves and the resource/repeat-save handling around them."""
 
     __slots__ = ()
+
+    def _concentration_item_bonus(self, actor: dict[str, Any]) -> int:
+        """The worn bonus on a concentration save; fourth path behind one reader.
+
+        The ordinary save, death save and Relentless Rage save already read
+        ``worn_save_bonus``.  Keeping the fourth path here means the concentration
+        handler can stay in the engine without a second ``items.worn`` import.
+        """
+
+        return worn_save_bonus(actor)
     # S0-EFFECT1 P3：唯一应用点定义在 hit_resolution 的 mixin 上，这里声明给
     # 类型检查器；运行时同一个引擎实例上就有。
     _apply_effect_items: Any
@@ -49,6 +66,7 @@ class CombatSavingThrowsMixin:
     if TYPE_CHECKING:
         _feature_character: Any
         features: Any
+        bundle: Any
         catalog: Any
         _actor_view: Any
         _damage_instance_event: Any
@@ -127,6 +145,7 @@ class CombatSavingThrowsMixin:
 
     def _saving_throw_sources(
         self, actor: dict[str, Any], ability: str, *, against_spell: bool = False,
+        purpose: Any = "",
     ) -> list[dict[str, Any]]:
         """Every declared Advantage/Disadvantage source on one saving throw.
 
@@ -134,7 +153,9 @@ class CombatSavingThrowsMixin:
         authority; Danger Sense is read from its own declaration so a second
         ability would never need a new branch.  The aggregation stays in one
         place: two sources of Advantage still roll two dice, and Advantage plus
-        Disadvantage collapses to a straight roll.
+        Disadvantage collapses to a straight roll.  Species traits (S2) are
+        appended last; ``purpose`` carries the condition the save is avoiding
+        or ending so an ``against_condition`` row matches only there.
         """
 
         conditions = actor.get("conditions") or {}
@@ -159,6 +180,24 @@ class CombatSavingThrowsMixin:
             )
             if isinstance(declared, list) and ability in {str(item) for item in declared}:
                 sources.append({"code": "danger_sense", "mode": "advantage"})
+        if against_spell:
+            # IT-12：穿戴物品的"对法术豁免有优势"（法术抗性披风）。读投影，
+            # 同调与形态过滤已由它完成；来源带物品 ref，事件里可溯源。
+            sources.extend(worn_advantage_sources(actor.get("worn"), "spell_save"))
+        # S2：物种静态豁免优势（侏儒狡黠按属性；妖精血统/勇气/矮人体魄按
+        # 豁免目的）。追加在既有来源之后，无物种行时事件形状一字不变。
+        if actor.get("kind") in {"player", "companion"}:
+            species_rows = SpeciesTraitResolver(self.bundle).save_advantage_sources(
+                self._feature_character(actor), ability, purpose=purpose,
+            )
+            for row in species_rows:
+                source_ref = str(row.get("source_ref") or "")
+                if not source_ref:
+                    continue
+                sources.append({
+                    "code": source_ref,
+                    "mode": str(row.get("mode") or "advantage"),
+                })
         return sources
 
     def _strength_total_replacement(
@@ -260,10 +299,17 @@ class CombatSavingThrowsMixin:
         """
 
         target = self._actor_view(instance, combat, target_id)
+        fail_items = [
+            item
+            for row in (action.get("on_fail") or [])
+            if isinstance(row, dict)
+            for item in normalize_outcome_row(row)
+        ]
         check = self._saving_throw_check(
             instance, combat, target, target_id,
             str(action.get("ability") or ""), int(action.get("dc") or 0),
             actor_id, events, rng,
+            purpose=declared_condition_codes(fail_items),
         )
         check["source_action"] = action_id
         events.append(check)
@@ -280,6 +326,9 @@ class CombatSavingThrowsMixin:
                         half=bool(check["success"] and damage.get("half_on_success")),
                     )
                     if event is not None:
+                        # 结果行的伤害也是这位动作使用者打出的：`ends_on_damage`
+                        # 的阵营判据（`reducer_health.damage_ends_condition`）要读它。
+                        event["source_actor_id"] = actor_id
                         events.append(event)
                     continue
                 # 非伤害项走唯一应用点：豁免已经掷过，所以不再逐项要 save。
@@ -290,13 +339,19 @@ class CombatSavingThrowsMixin:
                 ))
 
     @staticmethod
-    def _spend_action_resource(combat: dict[str, Any], cost: str = "action") -> str:
+    def _spend_action_resource(
+        combat: dict[str, Any], cost: str = "action", verb: str = "",
+    ) -> str:
         """Which economy pool pays for a non-magical action.
 
         Action Surge grants a separate ``surge_action`` pool precisely so the
         Magic action can never spend it: spell costs only read ``action`` /
         ``bonus_action``.  A non-magical action therefore spends the surge pool
         first, keeping the ordinary action free for a later Magic action.
+
+        S0-MV S2: a state may grant a restricted extra-action pool (Haste).
+        It pays only the verbs its declaration lists, so callers pass the verb
+        they are paying for; an empty verb never draws from it.
 
         S0-MM9A：动作可以声明自己花附赠动作（``cost: "bonus_action"``）。
         那是一个独立的池，没有 surge 的说法——Action Surge 给的是"多一个
@@ -306,6 +361,10 @@ class CombatSavingThrowsMixin:
         if cost == "bonus_action":
             return "bonus_action"
         economy = combat.get("economy", {}) or {}
+        if verb and int(economy.get("extra_action", 0) or 0) > 0 and verb in {
+            str(item) for item in economy.get("extra_action_verbs") or ()
+        }:
+            return "extra_action"
         if int(economy.get("surge_action", 0) or 0) > 0:
             return "surge_action"
         return "action"
@@ -333,22 +392,23 @@ class CombatSavingThrowsMixin:
                 "resource": cost, "amount": 1,
             })
         modifier = ability_modifier(int((actor.get("abilities") or {}).get(ability, 10)))
-        # S0-SP2：条件施加的属性检定劣势。没有此类条件时不掷第二颗骰，
-        # 既有检定的骰序完全不变。
-        disadvantage = check_disadvantage_sources(
-            self.catalog.conditions,
-            actor.get("conditions") or {},
-            surface="ability_check",
-            ability=ability,
-        )
-        if disadvantage:
-            first = int(rng.randint(1, 20))
-            second = int(rng.randint(1, 20))
-            rolls = [first, second]
-            roll = min(rolls)
-        else:
-            rolls = [int(rng.randint(1, 20))]
-            roll = rolls[0]
+        # S0-SP2：条件施加的属性检定劣势；S3a：物种长时效果授予的属性检定
+        # 优势（大型形态的力量检定）。无来源时仍只掷一颗骰，既有的骰序不变。
+        declared: list[dict[str, Any]] = [
+            {"code": condition_id, "mode": "disadvantage"}
+            for condition_id in check_disadvantage_sources(
+                self.catalog.conditions,
+                actor.get("conditions") or {},
+                surface="ability_check",
+                ability=ability,
+            )
+        ]
+        for source in SpeciesTraitResolver(self.bundle).check_advantage_event_sources(
+            self._feature_character(actor), ability,
+        ):
+            if source not in declared:
+                declared.append(source)
+        rolls, roll, mode = d20_check_roll(declared, rng)
         total = roll + modifier
         event: dict[str, Any] = {
             "type": "check.resolved", "kind": "ability_check", "actor_id": actor_id,
@@ -357,11 +417,9 @@ class CombatSavingThrowsMixin:
             "success": total >= dc,
             "roll_id": self._roll_id(events, "ability_check", actor_id),
         }
-        if disadvantage:
-            event["advantage_mode"] = "disadvantage"
-            event["advantage_sources"] = [
-                {"code": cid, "mode": "disadvantage"} for cid in disadvantage
-            ]
+        if mode:
+            event["advantage_mode"] = mode
+            event["advantage_sources"] = declared
         events.append(event)
         return events
 
@@ -414,6 +472,7 @@ class CombatSavingThrowsMixin:
         self, instance: Any, combat: dict[str, Any], actor: dict[str, Any], rng: Any,
         *, skill: str, dc: int, kind: str, events: list[dict[str, Any]],
         sources: list[dict[str, Any]] | None = None, intent_id: str = "",
+        context: dict[str, Any] | None = None, rely_on_sight: bool = False,
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         """One d20 skill check: the only place a skill is rolled in combat.
 
@@ -446,11 +505,20 @@ class CombatSavingThrowsMixin:
             ability=check_ability or self._skill_default_ability(skill),
         ):
             declared.append({"code": condition_id, "mode": "disadvantage"})
-        mode = mode_from_sources(declared)
-        first = int(rng.randint(1, 20))
-        second = int(rng.randint(1, 20)) if mode == "disadvantage" else None
-        rolls = [first] if second is None else [first, second]
-        natural = min(rolls) if mode == "disadvantage" else first
+        # IT-12：穿戴物品按作用域给该技能优势（如精灵靴的 stealth）。
+        # 带限定词的轴（``skill:perception:sight``，鹰之眼）只在调用方显式声明
+        # 本次检定依赖视觉时生效；无条件轴照常对全部该技能检定生效。
+        scopes = [f"skill:{skill}"]
+        if rely_on_sight:
+            scopes.append(f"skill:{skill}:sight")
+        declared.extend(worn_advantage_sources(actor.get("worn"), *scopes))
+        for source in SpeciesTraitResolver(self.bundle).check_advantage_event_sources(
+            self._feature_character(actor),
+            check_ability or self._skill_default_ability(skill),
+        ):
+            if source not in declared:
+                declared.append(source)
+        rolls, natural, mode = d20_check_roll(declared, rng)
         floor, floor_sources = self._skill_check_floor(actor, skill)
         effective = max(natural, floor) if floor else natural
         total = effective + bonus
@@ -478,7 +546,7 @@ class CombatSavingThrowsMixin:
             event["advantage_sources"] = declared
         window = self._ability_check_window_offer(
             instance, combat, actor, event,
-            {"kind": kind, "intent_id": intent_id},
+            {"kind": kind, "intent_id": intent_id, **(context or {})},
         )
         if window is not None:
             events.append({"type": "dnd2024.decision.pending", **window})
@@ -486,9 +554,17 @@ class CombatSavingThrowsMixin:
         return events, event
 
     def _repeat_save_rows(
-        self, actor: dict[str, Any],
+        self, actor: dict[str, Any], *, at: str = "holder_turn_end",
     ) -> list[tuple[str, dict[str, Any]]]:
-        """The conditions that repeat a save at the end of this actor's turn."""
+        """The conditions that repeat a save at one edge of this actor's turn.
+
+        ``at`` defaults to the end: every spell before S0-SP8 puts it there
+        (``blindness_deafness``, ``hold_person``).  Searing Smite is the first
+        that saves at the **start** -- "takes 1d6 Fire damage and then makes a
+        Constitution saving throw" -- and a snapshot written without the key is
+        an end-of-turn save, so old saves keep their behaviour without a
+        migration.
+        """
 
         rows: list[tuple[str, dict[str, Any]]] = []
         for condition_id, meta in (actor.get("conditions") or {}).items():
@@ -496,6 +572,8 @@ class CombatSavingThrowsMixin:
                 continue
             repeat = meta.get("save_repeat")
             if not isinstance(repeat, dict):
+                continue
+            if str(repeat.get("at") or "holder_turn_end") != at:
                 continue
             if not str(repeat.get("ability") or "") or int(repeat.get("dc", 0) or 0) <= 0:
                 continue
@@ -505,13 +583,22 @@ class CombatSavingThrowsMixin:
     def _repeat_save_check(
         self, instance: Any, combat: dict[str, Any], actor: dict[str, Any],
         actor_id: str, meta: dict[str, Any], events: list[dict[str, Any]], rng: Any,
+        *, condition_id: str = "",
     ) -> dict[str, Any]:
         """Roll one repeated save, without deciding what it does."""
 
         repeat = meta.get("save_repeat") or {}
+        # 法术造成的重复豁免仍是对法术的豁免：条件快照带 ``source_spell_ref``
+        # 就是来源为法术的权威标记（cast 路径写入），因此对法术豁免的穿戴优势
+        # （法术抗性披风）与 Magic Resistance 在后续回合同样生效。非法术来源
+        # 没有这个键，保持普通豁免。
+        against_spell = bool(str(meta.get("source_spell_ref") or ""))
         check = self._saving_throw_check(
             instance, combat, actor, actor_id, str(repeat.get("ability") or ""),
             int(repeat.get("dc", 0) or 0), str(meta.get("source_actor_id") or ""), events, rng,
+            against_spell=against_spell,
+            # 重复豁免是"结束该状态"的那次检定：目的取自条件本身。
+            purpose=condition_id,
         )
         check["repeat_save"] = True
         return check
@@ -546,7 +633,7 @@ class CombatSavingThrowsMixin:
         self, instance: Any, combat: dict[str, Any], actor: dict[str, Any],
         actor_id: str, ability: str, dc: int, source_actor_id: str,
         events: list[dict[str, Any]], rng: Any, *, against_spell: bool = False,
-        forced_outcome: str = "",
+        forced_outcome: str = "", purpose: Any = "",
     ) -> dict[str, Any]:
         """Shared save authority for spells, repeated saves and hit riders.
 
@@ -589,8 +676,20 @@ class CombatSavingThrowsMixin:
                 "auto_succeeded": True, "metamagic": "careful_spell",
                 "roll_id": self._roll_id(events, "saving_throw", actor_id),
             }
+        if forced_outcome == "failure":
+            # Polymorph 对同阵营目标按"自愿"近似（allied = willing）：直接失败，
+            # 不掷骰也不消耗熵，日志里与一次运气差的豁免分得开。
+            return {
+                "type": "check.resolved", "kind": "saving_throw",
+                "actor_id": actor_id, "source_actor_id": source_actor_id,
+                "ability": ability, "rolls": [], "natural": 0,
+                "modifier": modifier, "check_bonus": 0, "check_bonus_rolls": [],
+                "aura_bonus": 0, "aura_sources": [],
+                "total": 0, "target": dc, "success": False, "auto_failed": True,
+                "roll_id": self._roll_id(events, "saving_throw", actor_id),
+            }
         save_sources = self._saving_throw_sources(
-            actor, ability, against_spell=against_spell,
+            actor, ability, against_spell=against_spell, purpose=purpose,
         )
         if forced_outcome == "disadvantage":
             # Heightened Spell：只改这一条豁免，不写到目标身上。
@@ -604,15 +703,18 @@ class CombatSavingThrowsMixin:
         traits = actor.get("traits")
         if against_spell and "magic_resistance" in trait_ids(traits):
             save_sources.append({"code": "magic_resistance", "mode": "advantage"})
-        # S0-SP2：条件施加的豁免劣势（Enfeebled 限定 Strength-based D20 Tests，
-        # 所以只有力量的豁免吃它）。
-        for condition_id in check_disadvantage_sources(
-            self.catalog.conditions,
-            actor.get("conditions") or {},
-            surface="saving_throw",
-            ability=ability,
-        ):
-            save_sources.append({"code": condition_id, "mode": "disadvantage"})
+        # S0-SP2/S0-MV S2：条件施加的豁免优劣势（Enfeebled 限定 Strength-based
+        # D20 Tests，Haste 给 Dexterity 豁免优势）。disadvantage 先追加，既有
+        # 事件的来源顺序不变。
+        for mode in ("disadvantage", "advantage"):
+            for condition_id in check_mode_sources(
+                self.catalog.conditions,
+                actor.get("conditions") or {},
+                surface="saving_throw",
+                mode=mode,
+                ability=ability,
+            ):
+                save_sources.append({"code": condition_id, "mode": mode})
         save_mode = mode_from_sources(save_sources)
         first = int(rng.randint(1, 20))
         second = int(rng.randint(1, 20)) if save_mode else None
@@ -626,13 +728,23 @@ class CombatSavingThrowsMixin:
             self.catalog.conditions, actor["conditions"], "saving_throw", rng,
         )
         check_bonus = sum(row["roll"] for row in check_bonus_rolls)
+        # S0-MV S2：状态给某次豁免的平坦加值/惩罚（Slow 的敏捷豁免 -2）。
+        # 与骰式加值分开记，事件里能看出这一项从哪条状态来。
+        flat_rows = condition_saving_throw_bonus(
+            self.catalog.conditions, actor.get("conditions") or {}, ability,
+        )
+        flat_bonus = sum(int(row["bonus"]) for row in flat_rows)
         # 光环按本次回合末结算时的位置与失能状态求值，不用施放时快照；
         # 快照里只有 DC 和豁免属性，这两项不随移动变化。
         aura = self._saving_throw_aura_bonus(instance, combat, actor)
         cover = self._cover_save_bonus(instance, combat, actor, ability)
+        # IT-2：穿戴物品的平坦加值。它是独立的一项而不是并进 ``modifier``：
+        # ``modifier`` 是角色卡派生（属性+熟练），把穿戴态塞进去会让"脱下物品
+        # 后 derived 不刷新"成为新 bug。来源追溯走 ``worn`` 投影，不另建列表。
+        item_bonus = worn_save_bonus(actor)
         total = (
-            roll + modifier + check_bonus
-            + int(aura["bonus"]) + int(cover["bonus"])
+            roll + modifier + check_bonus + flat_bonus
+            + int(aura["bonus"]) + int(cover["bonus"]) + item_bonus
         )
         total, replacement = self._strength_total_replacement(actor, ability, total)
         legendary = self._legendary_resistance_events(
@@ -658,6 +770,12 @@ class CombatSavingThrowsMixin:
         if int(cover["bonus"]):
             check_event["cover_bonus"] = int(cover["bonus"])
             check_event["cover_sources"] = cover["sources"]
+        # 条件性加键：没有穿戴物品的角色，事件形状与引入本片之前一字不变。
+        if item_bonus:
+            check_event["item_bonus"] = item_bonus
+        if flat_bonus:
+            check_event["saving_throw_bonus"] = flat_bonus
+            check_event["saving_throw_bonus_sources"] = flat_rows
         if save_sources:
             check_event["advantage_mode"] = save_mode
             check_event["advantage_sources"] = save_sources
@@ -666,13 +784,15 @@ class CombatSavingThrowsMixin:
     def _save_repeat_events(
         self, instance: Any, combat: dict[str, Any], actor_id: str, rng: Any,
         *, pending: list[tuple[str, dict[str, Any]]] | None = None,
+        at: str = "holder_turn_end",
     ) -> list[dict[str, Any]]:
-        """Repeat a condition's save at the end of the target's own turn.
+        """Repeat a condition's save at one edge of the target's own turn.
 
-        Only conditions whose metadata carries a ``save_repeat`` snapshot
-        participate: the ability and DC were frozen when the spell landed. A
-        success removes just this target's condition; it never ends the caster's
-        concentration, so other targets of an upcast spell keep theirs.
+        Only conditions whose metadata carries a ``save_repeat`` snapshot for
+        this ``at`` participate: the ability and DC were frozen when the spell
+        landed. A success removes just this target's condition; it never ends
+        the caster's concentration, so other targets of an upcast spell keep
+        theirs.
 
         A window pauses this loop rather than the whole turn: the rows it has
         not reached yet travel in the settlement, and the window finisher
@@ -680,12 +800,13 @@ class CombatSavingThrowsMixin:
         """
 
         actor = self._actor_view(instance, combat, actor_id)
-        rows = list(pending) if pending is not None else self._repeat_save_rows(actor)
+        rows = list(pending) if pending is not None else self._repeat_save_rows(actor, at=at)
         events: list[dict[str, Any]] = []
         while rows:
             condition_id, meta = rows.pop(0)
             check = self._repeat_save_check(
                 instance, combat, actor, actor_id, meta, events, rng,
+                condition_id=condition_id,
             )
             window = self._save_window_offer(
                 instance, combat, actor, check,
@@ -784,11 +905,12 @@ class CombatSavingThrowsMixin:
         # rather than folded into ``modifier`` so the event still shows a bare
         # d20 plus separately-attributable sources.
         aura = self._saving_throw_aura_bonus(instance, combat, actor)
+        item_bonus = worn_save_bonus(actor)
         modifier = (
             int(actor["proficiency_bonus"])
             if self.features.saving_throw_proficiency_all(character) else 0
         )
-        total = roll + modifier + check_bonus + int(aura["bonus"])
+        total = roll + modifier + check_bonus + int(aura["bonus"]) + item_bonus
         check_event = {
             "type": "check.resolved", "kind": "death_save", "actor_id": actor_id,
             "rolls": [value for value in (first, second) if value is not None],
@@ -801,6 +923,8 @@ class CombatSavingThrowsMixin:
             "success": roll != 1 and (roll >= crit_threshold or total >= 10),
             "roll_id": f"death_save:{actor_id}:1",
         }
+        if item_bonus:
+            check_event["item_bonus"] = item_bonus
         if advantage_sources:
             check_event["advantage_mode"] = "advantage"
             check_event["advantage_sources"] = [
@@ -859,18 +983,23 @@ class CombatSavingThrowsMixin:
         stable = successes >= 3
         dead = failures >= 3
         settled_condition = "dead" if dead else "stable" if stable else ""
+        record: dict[str, Any] = {
+            "type": "dnd2024.death_save.resolved", "actor_id": actor_id,
+            # §4.5.4 asks for the natural face, but
+            # test_dark_ones_own_luck_adds_a_d10_to_a_failed_death_save
+            # pins the window-boosted total here and sits outside this
+            # slice's file whitelist.  Recorded as a deviation instead of
+            # changing another slice's test.
+            "roll": int(check.get("total", roll) or roll),
+            "successes": min(successes, 3), "failures": min(failures, 3),
+            "stable": stable, "dead": dead, "hp": hp,
+        }
+        if stable:
+            # 1d4 小时在这儿掷：玩家当场看到骰面与"几小时后醒来"，重放也不重掷。
+            # 等到时间推进再掷，骰子既没人看见，批量跨天还要回头补掷。
+            record.update(stable_wake(world_minutes(instance), rng))
         return [
-            {
-                "type": "dnd2024.death_save.resolved", "actor_id": actor_id,
-                # §4.5.4 asks for the natural face, but
-                # test_dark_ones_own_luck_adds_a_d10_to_a_failed_death_save
-                # pins the window-boosted total here and sits outside this
-                # slice's file whitelist.  Recorded as a deviation instead of
-                # changing another slice's test.
-                "roll": int(check.get("total", roll) or roll),
-                "successes": min(successes, 3), "failures": min(failures, 3),
-                "stable": stable, "dead": dead, "hp": hp,
-            },
+            record,
             *([] if hp else self._end_turn_events(
                 instance, combat, rng, settled_condition=settled_condition,
             )),
@@ -904,12 +1033,18 @@ class CombatSavingThrowsMixin:
         if success:
             # "稳定"是稳定动作的机制结果，不是可配内容：item 在这里构造，
             # 但仍走同一个渲染器——出口只有一个，形状才只有一套。
-            events.extend(render_effect(
+            wake = stable_wake(world_minutes(instance), rng)
+            for rendered in render_effect(
                 {"condition": {"code": "stable"},
                  "lifetime": {"duration": "until_healed"}},
                 target_id=target_id, source_actor_id=str(actor["actor_id"]),
                 source=EffectSource(order=ORDER_PLAIN),
-            ))
+            ):
+                # 骰是这次稳定的结果，不是"效果带的修饰"：贴在同一件事上，
+                # 但贴在渲染之后，避免挤进 `ORDER_PLAIN` 那道键序检查。
+                if rendered.get("condition") == "stable":
+                    rendered.update(wake)
+                events.append(rendered)
         return events
 
     def _finish_relentless_rage(
@@ -953,7 +1088,8 @@ class CombatSavingThrowsMixin:
         )
         bonus = sum(row["roll"] for row in bonus_rolls)
         aura = self._saving_throw_aura_bonus(instance, combat, actor)
-        total = natural + modifier + bonus + int(aura["bonus"])
+        item_bonus = worn_save_bonus(actor)
+        total = natural + modifier + bonus + int(aura["bonus"]) + item_bonus
         success = total >= dc
         check: dict[str, Any] = {
             "type": "check.resolved", "kind": "saving_throw", "actor_id": actor_id,
@@ -965,6 +1101,8 @@ class CombatSavingThrowsMixin:
             "total": total, "target": dc, "success": success,
             "feature_id": "relentless_rage", "trigger": "zero_hp",
         }
+        if item_bonus:
+            check["item_bonus"] = item_bonus
         if sources:
             check["advantage_mode"] = mode
             check["advantage_sources"] = sources

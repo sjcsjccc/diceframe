@@ -28,6 +28,7 @@ def enqueue_pending_event(
     action_name: str,
     target_ids: Sequence[str],
     events: Sequence[Mapping[str, Any]],
+    dialogue: Sequence[Mapping[str, Any]] = (),
 ) -> None:
     """Append one already-resolved action to the persisted narration queue."""
 
@@ -49,14 +50,36 @@ def enqueue_pending_event(
         for item in pending
     ):
         return
-    pending.append({
+    entry = {
         "intent_id": intent_id,
         "actor_id": actor_id,
         "action": {"id": action_id, "name": action_name},
         "target_ids": [str(target) for target in target_ids if str(target)],
         "events": normalized_events,
-    })
+    }
+    normalized_dialogue = _normalize_dialogue(dialogue)
+    if normalized_dialogue:
+        entry["dialogue"] = normalized_dialogue
+    pending.append(entry)
     del pending[:-_MAX_PENDING]
+
+
+def _normalize_dialogue(
+    rows: Sequence[Mapping[str, Any]] | None,
+) -> list[dict[str, str]]:
+    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+        return []
+    result: list[dict[str, str]] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        speaker = str(row.get("speaker") or "").strip()[:80]
+        text = str(row.get("text") or "").strip()[:200]
+        if speaker and text:
+            result.append({"speaker": speaker, "text": text})
+        if len(result) >= 6:
+            break
+    return result
 
 
 def pending_events(instance: Any) -> list[dict[str, Any]]:
@@ -88,7 +111,15 @@ def pending_events(instance: Any) -> list[dict[str, Any]]:
             or any(not isinstance(event, Mapping) for event in events)
         ):
             continue
-        result.append(deepcopy(dict(item)))
+        entry = deepcopy(dict(item))
+        raw_dialogue = entry.get("dialogue")
+        if raw_dialogue is not None:
+            cleaned = _normalize_dialogue(raw_dialogue) if isinstance(raw_dialogue, list) else []
+            if cleaned:
+                entry["dialogue"] = cleaned
+            else:
+                entry.pop("dialogue", None)
+        result.append(entry)
     return result
 
 
@@ -149,7 +180,7 @@ def format_pending_events(instance: Any) -> str:
         actor_id = str(item["actor_id"])
         action = item["action"]
         targets = [str(target) for target in item["target_ids"]]
-        view.append({
+        row = {
             "intent_id": item["intent_id"],
             "actor": {"id": actor_id, "label": _entity_label(instance, actor_id)},
             "action": dict(action),
@@ -158,28 +189,31 @@ def format_pending_events(instance: Any) -> str:
                 for target in targets
             ],
             "events": item["events"],
-        })
+        }
+        if isinstance(item.get("dialogue"), list):
+            row["dialogue"] = item["dialogue"]
+        view.append(row)
     heading = localized_text(language, {
         "en": (
             "## Resolved Combat Facts · Must Continue\n"
-            "The following combat extension events were already resolved by the server and persisted. "
+            "The following combat events were already resolved by the server and persisted. "
             "Describe their immediate consequences in this narration. Do not deduct resources, roll dice, "
             "or resolve these events again. Entity and action labels are display data; IDs and numeric event "
             "values are authoritative."
         ),
         "zh-CN": (
             "【已结算战斗事实·必须接续】\n"
-            "以下战斗扩展事件已经由服务器结算并写入存档。请在本轮叙事中描写它们造成的动作和后果；"
+            "以下战斗事件已经由服务器结算并写入存档。请在本轮叙事中描写它们造成的动作和后果；"
             "不得再次扣减资源、重新掷骰或重复结算。实体名和动作名只是显示数据，事件 ID 与数值记录才是权威。"
         ),
         "ja": (
             "【解決済み戦闘事実・必ず継続】\n"
-            "以下の戦闘拡張イベントはサーバーで解決され、保存済みです。今回の叙述ではその直後の行動と結果を描写し、"
+            "以下の戦闘イベントはサーバーで解決され、保存済みです。今回の叙述ではその直後の行動と結果を描写し、"
             "資源の再消費、再ロール、再解決を行わないでください。エンティティ名と技名は表示データであり、ID と数値が権威です。"
         ),
         "de": (
             "## Abgeschlossene Kampftatsachen · Muss fortgesetzt werden\n"
-            "Die folgenden Kampf-Erweiterungsereignisse wurden bereits vom Server abgewickelt und gespeichert. "
+            "Die folgenden Kampfereignisse wurden bereits vom Server abgewickelt und gespeichert. "
             "Beschreibe in dieser Erzählung ihre unmittelbaren Folgen. Ziehe keine Ressourcen ab, würfle nicht "
             "und löse diese Ereignisse nicht erneut auf. Entitäts- und Aktionsbezeichnungen sind reine "
             "Anzeigedaten; maßgeblich sind IDs und numerische Ereigniswerte."

@@ -37,15 +37,20 @@ import src.rulesets.dnd2024.advancement_access as advancement_access
 from src.rulesets.dnd2024.binding import rule_binding
 from src.rulesets.dnd2024.character.attunement import attunement_state_for_projection
 from src.rulesets.dnd2024.character.builder import Dnd2024CharacterBuilder
+from src.rulesets.dnd2024.character.authoring.runtime_mixin import CharacterWorkbenchRuntimeMixin
 from src.rulesets.dnd2024.character.health_display import sync_health_display
-from src.rulesets.dnd2024.character.primitives import ABILITY_IDS, ability_modifier
+from src.rulesets.dnd2024.character.primitives import ABILITY_IDS
+from src.rulesets.dnd2024.checks import settle_ability_check
 from src.rulesets.dnd2024.character.reconciliation import (
     Dnd2024CharacterStateReconciler,
     merge_live_character_projection,
 )
+from src.rulesets.dnd2024.character.permanent_modifiers import apply_item_permanent_effect, preserve_permanent_modifiers
 from src.rulesets.dnd2024.narrative_profile import narrative_profile_excerpt
 from src.rulesets.dnd2024.campaign import CAMPAIGN_INTENT_TYPES, Dnd2024CampaignEngine
 from src.rulesets.dnd2024.combat import Dnd2024CombatEngine
+from src.rulesets.dnd2024.field import Dnd2024FieldEngine, expire_world_clock
+from src.rulesets.dnd2024.field.facts import scene_facts_view
 import src.rulesets.dnd2024.combat.visibility as combat_visibility
 from src.rulesets.dnd2024.combat import spatial as combat_spatial
 from src.rulesets.dnd2024.combat import view as combat_view
@@ -57,24 +62,25 @@ from src.rulesets.dnd2024.content.provider import (
     adventure_local_records,
 )
 from src.rulesets.dnd2024.content.rewards import reward_intents_from_outcome
-from src.rulesets.dnd2024.encounters import EncounterPricing, load_table
+from src.rulesets.dnd2024.encounters import EncounterPricing, scene_card, scene_narrative_context
 import src.rulesets.dnd2024.encounters.preview as encounter_preview
-import src.rulesets.dnd2024.encounters.rhythm as encounter_rhythm
 from src.rulesets.dnd2024.exploration import (
     EXPLORATION_INTENT_TYPES, Dnd2024ExplorationEngine,
+    travel_options as exploration_travel_options,
 )
+from src.rulesets.dnd2024.exploration.event_tables import journey_content
+from src.rulesets.dnd2024.exploration.scene_revision import SCENE_REVISION_INTENT_TYPES, resolve_revision
 from src.rulesets.dnd2024.director import Dnd2024Director
 from src.rulesets.dnd2024.director.planner import (
     plan_adventure_choice,
     plan_encounter_preset,
 )
 from src.rulesets.dnd2024.director.temporary_encounter import plan_temporary_encounter
-from src.rulesets.dnd2024.director.wilderness_encounter import (
-    plan_wilderness_encounter,
-)
+from src.rulesets.dnd2024.companions import project_party_companions
 from src.rulesets.dnd2024.director.turn import plan_director_fallback, request_enemies
 from src.rulesets.dnd2024.play import (
     EncounterAccess,
+    combat_narrative_projection,
     is_public_story_milestone,
     public_timeline_projection,
     resolve_story_encounter_access,
@@ -86,6 +92,7 @@ from src.rulesets.dnd2024.progression import (
     ProgressionCatalogError,
 )
 from src.rulesets.dnd2024.resting import Dnd2024RestEngine
+from src.rulesets.dnd2024.resting.option_timing import check_rest_option_timing
 from src.rulesets.dnd2024.spells import Dnd2024SpellSelection, SpellCatalogError
 from src.rulesets.dnd2024 import adventure_validation  # noqa: F401  (MOD-01: 注册 adventure mechanics validator)
 
@@ -160,7 +167,7 @@ class _Dnd2024Capabilities(RulesetCapabilities):
     combat_spatial_modes: tuple[str, ...] = ("theater", "zone", "grid")
 
 
-class Dnd2024Runtime:
+class Dnd2024Runtime(CharacterWorkbenchRuntimeMixin):
     def scene_objective_context(self, instance: Any, *, viewer_is_gm: bool) -> dict[str, Any]:
         from src.engine.staged_transaction import fork_domain_state
         snapshot = fork_domain_state(instance)
@@ -184,6 +191,7 @@ class Dnd2024Runtime:
 
     runtime_id = "core:dnd2024"
     runtime_version = 1
+    expire_world_clock = expire_world_clock
     # The generic scene-to-board bridge reads this metadata; the D&D 2024 grid
     # contract is the only owner of its distance metric.
     distance_metric = combat_spatial.DISTANCE_METRIC
@@ -192,10 +200,11 @@ class Dnd2024Runtime:
     # land_terrain / free_cast / recovery 参数。land_terrain 是 Circle of the Land
     # 每次长休必须记录的选择；prepared_spells 是一次准备替换（长休按职业策略、
     # 短休按特性预算如 Memorize Spell）；free_cast 是 Spell Mastery 在长休研究
-    # 法术书时换掉的那一项；recovery 是短休的恢复预算。
+    # 法术书时换掉的那一项；recovery 是短休的恢复预算；book_of_shadows 是
+    # Pact of the Tome 在短休或长休结束时重唤影之书的选择。
     rest_option_names = frozenset(
         {"attunement", "prepared_spells", "land_terrain", "free_cast", "recovery",
-         "hunter_options", "wild_shape_forms"}
+         "hunter_options", "wild_shape_forms", "book_of_shadows"}
     )
     capabilities = _Dnd2024Capabilities(
         experience_profile="dnd2024",
@@ -204,11 +213,13 @@ class Dnd2024Runtime:
         authoritative_intents=True,
         deterministic_combat=True,
         automatic_intents=True,
+        world_clock_expiry=True,
         versioned_state=True,
         session_zero=True,
         tutorial_coach=True,
         narrative_turns=True,
         adventure_formats=(ADVENTURE_GRAPH_FORMAT, ADVENTURE_GRAPH_FORMAT_V2),
+        character_workbench=True,
     )
 
     def initialize_new_run(
@@ -307,7 +318,13 @@ class Dnd2024Runtime:
                 if adventure is not None else ""
             ),
             adventure_records=(
-                adventure_local_records(adventure.entities)
+                adventure_local_records(
+                    adventure.entities,
+                    source_label=(
+                        f"adventure:{adventure.manifest.adventure_id}"
+                        if adventure is not None else ""
+                    ),
+                )
                 if adventure is not None else None
             ),
         )
@@ -345,15 +362,18 @@ class Dnd2024Runtime:
             return f"adventure:{adventure.manifest.adventure_id}"
         return ""
 
-    def _core_content_sources(self) -> list[tuple[str, dict[str, dict[str, Any]]]]:
+    def _core_content_sources(self) -> list[Any]:
         """Core D&D content contributed by the ruleset bundle itself.
 
-        目前 bundle 只带 encounter_catalog（内联 statblock）与 combat/spell
-        catalog，没有 ``monster`` 记录；因此核心来源在 ContentRef 链上是空集，
-        但链路位置保留——模块引用 core ``item``/怪物时语义不变。
+        把 bundle 自带的 180 条 SRD 怪物按 ``id → profile_id`` 映射成
+        ``monster`` 记录，来源标签固定 ``core:srd``；只读内存构造，不改写
+        ``srd_monsters.json``。链路位置在 owning module / 其它模组之后。
+        返回已校验的 CatalogSource，避免每次运行时目录构造重复校验 180 条记录。
         """
 
-        return []
+        from src.rulesets.dnd2024.content.catalog import core_catalog_sources
+
+        return list(core_catalog_sources())
 
     def adventure_rules_evaluator(self, instance: Any) -> Any:
         """FIX-04 §6.4：``rules.*`` gate 的 D&D adapter（证据不足 = 不放行）。
@@ -380,9 +400,7 @@ class Dnd2024Runtime:
         def level_of(sheet: Any) -> int:
             sheet = sheet if isinstance(sheet, dict) else {}
             raw_canonical = sheet.get("ruleset_character")
-            canonical: dict[str, Any] = (
-                raw_canonical if isinstance(raw_canonical, dict) else {}
-            )
+            canonical: dict[str, Any] = raw_canonical if isinstance(raw_canonical, dict) else {}
             raw_build = canonical.get("build")
             build: dict[str, Any] = raw_build if isinstance(raw_build, dict) else {}
             levels = build.get("class_levels") or sheet.get("class_levels") or []
@@ -473,7 +491,7 @@ class Dnd2024Runtime:
         resolution = self._adventure_loader.resolve_binding(binding, locale)
         bundle = resolution.bundle
         from src.adventures.compatibility import compatibility_reasons
-        reasons = compatibility_reasons(bundle.manifest, self, str(getattr(instance, 'world_id', '') or ''))
+        reasons = compatibility_reasons(bundle.manifest, self, str(getattr(instance, 'world_id', '') or ''), str(getattr(instance, 'rule_id', '') or ''))
         if reasons:
             raise ValueError("bound adventure package is incompatible with this rules runtime")
         if (
@@ -494,14 +512,18 @@ class Dnd2024Runtime:
             return cached
         bundle = self._loader.load("dnd2024_srd", locale)
         if bundle.manifest.runtime_id != self.runtime_id:
-            raise ValueError(
-                f"bundle runtime {bundle.manifest.runtime_id} does not match {self.runtime_id}"
-            )
+            raise ValueError(f"bundle runtime {bundle.manifest.runtime_id} does not match {self.runtime_id}")
+        from .character.species import validate_species_declarations
         from .items.activation import validate_item_declarations
+        from .maps.tactical_map import validate_tactical_maps
+        from .spells.descriptions import validate_spell_descriptions
         from .treasure import validate_treasure_tables
 
         validate_item_declarations(bundle)
+        validate_tactical_maps(bundle)
+        validate_spell_descriptions(bundle)
         validate_treasure_tables(bundle)
+        validate_species_declarations(bundle)
         _validate_class_feature_effects(bundle)
         self._bundle_cache[cache_key] = bundle
         return bundle
@@ -521,7 +543,10 @@ class Dnd2024Runtime:
     def game_detail_projection(self, instance: Any) -> dict[str, Any]:
         """Contribute D&D-only detail fields through the generic read boundary."""
 
-        return {"advancement": advancement_access.project(instance)}
+        return {
+            "advancement": advancement_access.project(instance),
+            "companions": project_party_companions(instance),
+        }
 
     def project_intent_result(
         self, instance: Any, result: dict[str, Any], viewer_id: str, viewer_is_gm: bool,
@@ -584,10 +609,11 @@ class Dnd2024Runtime:
     def is_public_story_milestone(self, batch: dict[str, Any]) -> bool:
         return is_public_story_milestone(batch)
 
-    def public_timeline_projection(
-        self, batch: dict[str, Any], locale: str,
-    ) -> dict[str, str]:
+    def public_timeline_projection(self, batch: dict[str, Any], locale: str) -> dict[str, str]:
         return public_timeline_projection(batch, locale)
+
+    def combat_narrative_projection(self, instance: Any, batch: dict[str, Any], locale: str) -> dict[str, Any] | None:
+        return combat_narrative_projection(self, instance, batch, locale)
 
     def _campaign_engine(
         self, instance: Any, locale: str = "",
@@ -597,10 +623,22 @@ class Dnd2024Runtime:
             self.load_bundle(locale), adventure.adventure if adventure is not None else None,
         )
 
-    def _exploration_engine(self, locale: str = "") -> Dnd2024ExplorationEngine:
-        return Dnd2024ExplorationEngine(
-            self.load_bundle(locale), locale=locale, bundle_validated=True,
-        )
+    def _exploration_engine(
+        self, locale: str = "", travel: Any = None, *, instance: Any = None,
+    ) -> Dnd2024ExplorationEngine:
+        return Dnd2024ExplorationEngine(self.load_bundle(locale), locale=locale, bundle_validated=True, travel=travel,
+            content=journey_content(self, instance) if instance is not None else None)
+
+    def travel_options(
+        self, instance: Any, travel: Any, *, transport: str = "foot", pace: str = "normal",
+    ) -> dict[str, Any]:
+        """Cost every reachable node without rolling or writing.
+
+        Read-only by construction; the generic web layer reaches this through
+        ``getattr``, the way it asks ``rest_duration_minutes``.
+        """
+
+        return exploration_travel_options(instance, travel, transport=transport, pace=pace)
 
     def _combat_engine(
         self,
@@ -625,20 +663,16 @@ class Dnd2024Runtime:
         # FIX-03 §5.3：把运行时内容目录交给战斗引擎，模块 encounter_profile /
         # ContentRef enemy 才能解析成 canonical 敌人实例。
         content_catalog = self.content_catalog(instance)
-        content_source = (
-            f"adventure:{adventure.manifest.adventure_id}"
-            if adventure is not None
-            else ""
-        )
+        content_source = f"adventure:{adventure.manifest.adventure_id}" if adventure else ""
         bundle = self.load_bundle(locale)
         if access is None:
-            return Dnd2024CombatEngine(
+            return Dnd2024FieldEngine(
                 bundle, encounter_catalog=catalog,
                 content_catalog=content_catalog, content_source=content_source,
                 bundle_validated=True, locale_loader=self.load_bundle,
                 supported_locales=tuple(bundle.manifest.supported_locales),
             )
-        return Dnd2024CombatEngine(
+        return Dnd2024FieldEngine(
             bundle, access, catalog,
             content_catalog=content_catalog, content_source=content_source,
             bundle_validated=True, locale_loader=self.load_bundle,
@@ -864,6 +898,7 @@ class Dnd2024Runtime:
         self, rule: Any, character: dict[str, Any], locale: str = "",
     ) -> dict[str, Any]:
         del rule
+        from src.rulesets.dnd2024.character.authoring.roll import preserve_ability_roll
         canonical = character.get("ruleset_character")
         canonical_locale = (
             str(canonical.get("locale") or "") if isinstance(canonical, dict) else ""
@@ -881,13 +916,18 @@ class Dnd2024Runtime:
         except (TypeError, ValueError) as exc:
             raise ValueError("professional character level is invalid") from exc
         if level <= 1:
-            rebuilt = builder.normalize_submission(character)["ruleset_character"]
+            rebuilt = builder.normalize_submission(character, keep_pool_records=True)["ruleset_character"]
+            # 永久修正是建卡选择之外的事实，须在法术 DC/派生缓存按属性算之前贴回。
+            rebuilt = preserve_permanent_modifiers(bundle, canonical, rebuilt)
             spell_choices = build.get("class_spell_choices") if isinstance(build, dict) else None
             try:
                 rebuilt = self._configure_class_spells(bundle, rebuilt, spell_choices)
                 rebuilt = self._sync_class_resources(bundle, rebuilt)
             except SpellCatalogError as exc:
                 raise ValueError(f"professional character spell choices are invalid: {exc}") from exc
+            preserved_roll = preserve_ability_roll(canonical.get("ability_roll"))
+            if preserved_roll is not None:
+                rebuilt["ability_roll"] = preserved_roll
             return {
                 **builder.project_legacy(rebuilt),
                 "rule_binding": deepcopy(rebuilt["rule_binding"]),
@@ -924,12 +964,15 @@ class Dnd2024Runtime:
             try:
                 # 老卡是逐级重放出来的：这一路径允许"本切片之前没有池记录"
                 # 的卡跳过必填槽，否则任何 2 级以上的旧魔契师卡都打不开。
-                rebuilt = engine.apply_next_level(
-                    rebuilt, choices, allow_legacy_pool=True,
-                )
+                rebuilt = engine.apply_next_level(rebuilt, choices, allow_legacy_pool=True)
             except ProgressionCatalogError as exc:
                 raise ValueError(f"professional character advancement is invalid: {exc}") from exc
+        # 升级重放从建卡属性起步；重放后再贴回，ASI 仍按未加成属性校验。
+        rebuilt = preserve_permanent_modifiers(bundle, canonical, rebuilt)
         rebuilt = self._sync_class_resources(bundle, rebuilt)
+        preserved_roll = preserve_ability_roll(canonical.get("ability_roll"))
+        if preserved_roll is not None:
+            rebuilt["ability_roll"] = preserved_roll
         projected = builder.project_legacy(rebuilt)
         return {
             **projected,
@@ -952,9 +995,7 @@ class Dnd2024Runtime:
         del rule
         canonical = character.get("ruleset_character")
         locale = str(canonical.get("locale") or "") if isinstance(canonical, dict) else ""
-        return Dnd2024AdvancementEngine(self.load_bundle(locale)).preview_next_level(
-            character, choices
-        )
+        return Dnd2024AdvancementEngine(self.load_bundle(locale)).preview_next_level(character, choices)
 
     def apply_advancement(
         self, rule: Any, character: dict[str, Any], choices: dict[str, Any] | None = None,
@@ -966,6 +1007,15 @@ class Dnd2024Runtime:
         advanced = Dnd2024AdvancementEngine(bundle).apply_next_level(character, choices)
         advanced = self._sync_class_resources(bundle, advanced)
         return self._live_projection(character, advanced, bundle)
+
+    def apply_permanent_modifier(self, rule: Any, character: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
+        """Apply one held item's permanent effect; returns the live projection."""
+        del rule
+        canonical = character.get("ruleset_character") if isinstance(character, dict) else None
+        locale = str(canonical.get("locale") or "") if isinstance(canonical, dict) else ""
+        bundle = self.load_bundle(locale)
+        updated = apply_item_permanent_effect(character, bundle, request)
+        return self._live_projection(character, updated, bundle)
 
     def missing_advancement_choices(
         self, rule: Any, character: dict[str, Any],
@@ -1018,6 +1068,7 @@ class Dnd2024Runtime:
         recovery: dict[str, Any] | None = None,
         hunter_options: dict[str, Any] | None = None,
         wild_shape_forms: dict[str, Any] | None = None,
+        book_of_shadows: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         del rule
         canonical = character.get("ruleset_character")
@@ -1034,6 +1085,8 @@ class Dnd2024Runtime:
             raise ValueError("recovery must be an object keyed by feature id")
         if hunter_options is not None and not isinstance(hunter_options, dict):
             raise ValueError("hunter_options must be an object keyed by feature id")
+        if book_of_shadows is not None and not isinstance(book_of_shadows, dict):
+            raise ValueError("book_of_shadows must be an object")
         engine = Dnd2024RestEngine(bundle)
         if rest == "short":
             if land_terrain is not None:
@@ -1052,6 +1105,7 @@ class Dnd2024Runtime:
             result = engine.complete_short_rest(
                 character, hit_die_rolls, attunement=attunement, recovery=recovery,
                 hunter_options=hunter_options, prepared_spells=change,
+                book_of_shadows=book_of_shadows,
             )
         elif rest == "long":
             if hit_die_rolls:
@@ -1068,7 +1122,7 @@ class Dnd2024Runtime:
             result = engine.complete_long_rest(
                 character, land_terrain=land_terrain, prepared_spells=change,
                 free_cast=free_cast, hunter_options=hunter_options,
-                wild_shape_forms=wild_shape_forms,
+                wild_shape_forms=wild_shape_forms, book_of_shadows=book_of_shadows,
             )
         else:
             raise ValueError("rest must be short or long")
@@ -1147,27 +1201,7 @@ class Dnd2024Runtime:
         if not isinstance(options, dict) or not options:
             return
         # 每个声明项自己校验时机，新增选项不需要再改这个控制流。
-        if "attunement" in options and rest != "short":
-            raise ValueError("attunement changes are only valid during a short rest")
-        if "prepared_spells" in options and rest not in {"long", "short"}:
-            # 两种休息都可以换准备，但预算不同：长休按职业策略，短休按特性
-            # 声明（Memorize Spell）。时机不在这里按休息种类拒绝，引擎按预算判。
-            raise ValueError("prepared spells can only be changed during a rest")
-        if "land_terrain" in options and rest != "long":
-            raise ValueError("land_terrain is only valid for a long rest")
-        if "free_cast" in options and rest != "long":
-            raise ValueError("free_cast is only valid for a long rest")
-        if "recovery" in options and rest != "short":
-            raise ValueError("recovery is only valid for a short rest")
-        # Hunter 的两组选项在短休与长休都可以替换（SRD 原文 "Whenever you finish
-        # a Short or Long Rest"），所以这里只校验形状，不按休息种类拒绝。
-        if "hunter_options" in options and not isinstance(options["hunter_options"], dict):
-            raise ValueError("hunter_options must be an object keyed by feature id")
-        if "wild_shape_forms" in options:
-            if rest != "long":
-                raise ValueError("wild shape forms are only replaced on a long rest")
-            if not isinstance(options["wild_shape_forms"], dict):
-                raise ValueError("wild_shape_forms must be an object")
+        check_rest_option_timing(rest, options)
         checked = self.rest_option_names & set(options)
         if not checked:
             return
@@ -1196,6 +1230,8 @@ class Dnd2024Runtime:
             engine.validate_free_cast(canonical, options["free_cast"])
         if "recovery" in checked:
             engine.validate_short_recovery(canonical, options["recovery"])
+        if "book_of_shadows" in checked:
+            engine.validate_book_of_shadows(canonical, options["book_of_shadows"])
 
     @staticmethod
     def validate_rest_context(instance: Any, actor_id: str, rest: str) -> None:
@@ -1210,36 +1246,18 @@ class Dnd2024Runtime:
     ) -> dict[str, Any]:
         """Settle one ability or skill check the table asked for (G4).
 
-        修正取自角色卡已派生的 ``proficiencies.skill_values``——它已经含属性、
-        熟练与专精，所以这里不重算熟练；只做“掷一颗 d20 + 该值，对 DC 判成败”。
-        没有技能时退回属性修正。未知技能 / 非法属性一律拒绝，不猜。
+        The settlement itself lives in ``dnd2024.checks``: derived modifier,
+        Advantage/Disadvantage from the GM's source labels (cancelled before
+        any die is rolled), and the passive value.
         """
 
         sheet = instance.get_character_sheet(uid)
         canonical = sheet.get("ruleset_character") if isinstance(sheet, dict) else None
         if not isinstance(canonical, dict):
             raise ValueError("character is missing ruleset_character")
-        skill = str(check.get("skill") or "")
-        ability = str(check.get("ability") or "")
-        if skill:
-            values = (canonical.get("proficiencies") or {}).get("skill_values") or {}
-            if skill not in values:
-                raise ValueError(f"unknown skill: {skill}")
-            modifier = int(values[skill])
-        else:
-            if ability not in ABILITY_IDS:
-                raise ValueError("ability must be one of " + ", ".join(ABILITY_IDS))
-            modifier = ability_modifier(
-                int((canonical.get("abilities") or {}).get(ability, 10) or 10)
-            )
-        die = int((rng if rng is not None else server_rng()).randint(1, 20))
-        dc = int(check["dc"])
-        total = die + modifier
-        return {
-            "rolls": [die], "natural": die, "modifier": modifier,
-            "ability": ability, "skill": skill, "total": total, "dc": dc,
-            "success": total >= dc,
-        }
+        return settle_ability_check(
+            canonical, check, rng if rng is not None else server_rng(),
+        )
 
     def ability_check_options(self, instance: Any, uid: str) -> dict[str, list[str]]:
         """GM 可以点名的检定类型（G4）。
@@ -1312,14 +1330,10 @@ class Dnd2024Runtime:
         return hosted_intent_choices(self._combat_engine(instance, locale=locale), instance, seat_uid)
 
     def hosted_intent_context(self, instance: Any, seat_uid: str) -> dict[str, Any]:
-        if not self.hosted_intent_choices(instance, seat_uid):
-            return {}
+        from src.rulesets.dnd2024.combat.hosted_choices import hosted_intent_context
+
         locale = str(getattr(instance, "language", "") or "")
-        # Reuse the public combat projection, excluding campaign/Director context.
-        combat = self._combat_engine(instance, locale=locale).gameplay_view(instance)["combat"]
-        return {key: combat[key] for key in (
-            "status", "round", "current_actor_id", "initiative", "position_mode", "economy", "actors",
-        )}
+        return hosted_intent_context(self._combat_engine(instance, locale=locale), instance, seat_uid)
 
     def on_player_join(self, instance: Any, user_id: str) -> None:
         """Enroll a late-joining character in an already active encounter."""
@@ -1400,13 +1414,16 @@ class Dnd2024Runtime:
             )
         ]
 
-    def validate_intent(self, instance: Any, intent: dict[str, Any]) -> dict[str, Any]:
+    def validate_intent(
+        self, instance: Any, intent: dict[str, Any], *, travel: Any = None,
+    ) -> dict[str, Any]:
         locale = str(getattr(instance, "language", "") or "")
         bundle = self.load_bundle(locale)
         if str(intent.get("type") or "") in CAMPAIGN_INTENT_TYPES:
             return self._campaign_engine(instance, locale).validate_intent(instance, intent)
         if str(intent.get("type") or "") in EXPLORATION_INTENT_TYPES:
-            return self._exploration_engine(locale).validate_intent(instance, intent)
+            engine = self._exploration_engine(locale, travel, instance=instance)
+            return engine.validate_intent(instance, intent)
         campaign_engine = self._campaign_engine(instance, locale)
         campaign = campaign_engine.gameplay_view(instance)
         access = self._encounter_access(instance, campaign, intent)
@@ -1422,17 +1439,24 @@ class Dnd2024Runtime:
             self, instance, intent, requester_id, requester_is_gm=requester_is_gm,
         )
 
-    def resolve_intent(self, instance: Any, intent: dict[str, Any], rng: Any) -> dict[str, Any]:
+    def resolve_intent(
+        self, instance: Any, intent: dict[str, Any], rng: Any, *, travel: Any = None,
+    ) -> dict[str, Any]:
         locale = str(getattr(instance, "language", "") or "")
         bundle = self.load_bundle(locale)
         if str(intent.get("type") or "") in CAMPAIGN_INTENT_TYPES:
             return self._campaign_engine(instance, locale).resolve_intent(instance, intent, rng)
         if str(intent.get("type") or "") in EXPLORATION_INTENT_TYPES:
-            return self._exploration_engine(locale).resolve_intent(instance, intent, rng)
+            engine = self._exploration_engine(locale, travel, instance=instance)
+            return engine.resolve_intent(instance, intent, rng)
         campaign_engine = self._campaign_engine(instance, locale)
         campaign = campaign_engine.gameplay_view(instance)
         access = self._encounter_access(instance, campaign, intent)
         return self._combat_engine(instance, access, locale).resolve_intent(instance, intent, rng)
+
+    def resolve_scene_revision(self, instance: Any, action: str, request: Mapping[str, Any], rng: Any, *, travel: Any = None) -> dict[str, Any]:
+        locale = str(getattr(instance, "language", "") or "")
+        return resolve_revision(self._exploration_engine(locale, travel, instance=instance), instance, action, request, rng)
 
     def apply_event_batch(
         self, instance: Any, batch: dict[str, Any],
@@ -1453,13 +1477,6 @@ class Dnd2024Runtime:
                 instance.replace_persisted_state_from(staged)
             return result
         result = self._apply_event_batch_in_place(instance, batch, locale)
-        if result.get("applied"):
-            # 战斗结束时给刚写下的历史条目补叙事回合：reducer 只认 combat，
-            # 只有这一层同时看得到 progression 与刚落地的事实。
-            encounter_rhythm.stamp_encounter_round(
-                ruleset_runtime.state(instance), batch.get("events") or [],
-                progression.current_round(instance),
-            )
         return result
 
     def _apply_event_batch_in_place(
@@ -1471,7 +1488,7 @@ class Dnd2024Runtime:
             uid: deepcopy(instance.get_character_sheet(uid).get("ruleset_character"))
             for uid in getattr(instance, "players", {})
         }
-        if str(batch.get("intent_type") or "") in EXPLORATION_INTENT_TYPES:
+        if str(batch.get("intent_type") or "") in EXPLORATION_INTENT_TYPES | SCENE_REVISION_INTENT_TYPES:
             result = self._exploration_engine(locale).apply_batch(instance, batch)
         elif str(batch.get("intent_type") or "") in CAMPAIGN_INTENT_TYPES:
             campaign_engine = self._campaign_engine(instance, locale)
@@ -1522,15 +1539,14 @@ class Dnd2024Runtime:
         locale = str(getattr(instance, "language", "") or "")
         bundle = self.load_bundle(locale)
         campaign_engine = self._campaign_engine(instance, locale)
-        campaign = campaign_engine.gameplay_view(
-            instance, viewer_id, viewer_is_gm,
-        )
+        campaign = campaign_engine.gameplay_view(instance, viewer_id, viewer_is_gm)
         access = self._encounter_access(instance, campaign)
         combat_engine = self._combat_engine(instance, access, locale)
-        view = combat_engine.gameplay_view(
-            instance, viewer_id=viewer_id, viewer_is_gm=viewer_is_gm,
-        )
-        request = ruleset_runtime.read_state(instance).get("encounter_request")
+        view = combat_engine.gameplay_view(instance, viewer_id=viewer_id, viewer_is_gm=viewer_is_gm)
+        state = ruleset_runtime.read_state(instance)
+        request = state.get("encounter_request")
+        view["scene"] = scene_card(state, instance=instance, bundle=bundle, is_gm=viewer_is_gm)
+        view["scene_facts"] = scene_facts_view(state, viewer_is_gm=viewer_is_gm)
         if isinstance(request, dict):
             projected_request = deepcopy(request)
             required_ids = required_encounter_player_ids(instance)
@@ -1574,8 +1590,8 @@ class Dnd2024Runtime:
             view.pop("encounter_presets", None)
             # 阵容是 stat block；身份 ``wilderness:12:2`` 是元信息（掷表来的、第 2 个选项）。
             if isinstance(view.get("encounter_request"), dict):
-                view["encounter_request"].pop("enemies", None)
-                view["encounter_request"].pop("encounter_instance_id", None)
+                for key in ("enemies", "roster", "difficulty", "encounter_instance_id"):
+                    view["encounter_request"].pop(key, None)
         director = self.director_proposal(instance, campaign)
         # Gameplay clients need the recommendation, not the Director's
         # bounded copy of every player action. Full context stays LLM-only.
@@ -1605,8 +1621,8 @@ class Dnd2024Runtime:
             "dnd2024.concentration.started", "dnd2024.concentration.retargeted",
         }
         allowed_fields = {
-            "type", "kind", "actor_id", "target_id", "text", "natural", "modifier",
-            "total", "target", "success", "critical", "delta", "amount", "damage_type",
+            "type", "kind", "actor_id", "target_id", "text", "natural", "modifier", "ability",
+            "total", "target", "success", "critical", "delta", "amount", "damage_type", "resisted", "resistance",
             "healing",
             "rolls", "advantage_mode", "advantage_sources", "check_bonus",
             "death_save_crit_threshold",
@@ -1615,7 +1631,7 @@ class Dnd2024Runtime:
             "blocked_by_feature",
             "distance", "round", "turn_index", "previous_actor_id", "condition", "reason",
             "spell_ref", "resource", "roll", "successes", "failures", "stable", "dead", "hp",
-            "item_ref", "granted", "feature_id",
+            "item_ref", "instance_id", "granted", "feature_id",
             # 目标列表与标记对象：``spell.cast`` 只带 ``target_ids``（复数），
             # 转移只带 ``target_id``；两者都是"打的是谁"这一事实的写法。
             "target_ids", "mark_target_id", "mark_expires_hours",
@@ -1625,12 +1641,12 @@ class Dnd2024Runtime:
             "channel_effect", "maximized", "rider", "rider_target_id",
             "pool_total", "allocated_amount", "slot_level", "source_spell_ref",
             "turn_effect_preserved",
-            # 神圣武器的绑定对象与攻击加值、以及它"只报事实不参与判定"的
+            # 圣洁武器的绑定对象与攻击加值、以及它"只报事实不参与判定"的
             # 光照字段；掩蔽加值与来源同理。
             "weapon_ref", "sacred_weapon_bonus", "bright_light_radius",
             "dim_light_beyond", "light_automation",
             "cover_bonus", "cover_sources",
-            # 不屈之力只改写总值：公开 feed 需要能说明"这个 18 来自属性而非骰面"，
+            # 不屈勇武只改写总值：公开 feed 需要能说明"这个 18 来自属性而非骰面"，
             # 所以三个审计数字与原天然骰并存，任何一方都不覆盖另一方。
             "ordinary_total", "replacement_score", "total_replaced",
         }
@@ -1751,6 +1767,10 @@ class Dnd2024Runtime:
         # 野外遭遇没有 preset：携带服务端已校验的阵容，GM 确认后才能开打。
         request.update(request_enemies(proposal, preset_id))
         state["encounter_request"] = request
+        # 不再从 journey 里抹掉停点。停点是一个开放场景，只有显式的
+        # ``travel.resume`` 能结束它：拒绝开打、打完、或什么也没打，队伍都还
+        # 站在那个场景里。抹掉它等于让叙事动作偷偷"结算"了场景，而那条路
+        # 现在归 resume 管，不归这里。
         return True
 
     def deferred_narrative_check_action_ids(self, instance: Any) -> list[str]:
@@ -1792,13 +1812,13 @@ class Dnd2024Runtime:
         director = self.director_proposal(instance, gameplay.get("campaign"))
         event_ledger = ruleset_runtime.read_event_ledger(instance)
         state["ruleset_authority"] = {
-            "runtime_id": self.runtime_id,
-            "state_version": gameplay["state_version"],
+            "runtime_id": self.runtime_id, "state_version": gameplay["state_version"],
             "combat": gameplay["combat"],
             "campaign": gameplay["campaign"],
             "latest_event_batch": deepcopy(event_ledger[-1]) if event_ledger else None,
             "director": director,
             "policy": "Narrate resolved events only; never invent or mutate mechanics.",
+            **scene_narrative_context(gameplay.get("scene"), ruleset_runtime.read_state(instance), instance),
         }
         return state
 
@@ -1945,18 +1965,17 @@ class Dnd2024Runtime:
 
     async def plan_wilderness_encounter(
         self, instance: Any, llm_client: Any, environment: str, tier: str,
-        *, table_id: str = "srd_wilderness_tables", rng: Any = None,
+        *, table_id: str = "", rng: Any = None,
     ) -> dict[str, Any] | None:
-        """S7：掷几条候选由模型挑一条；只读，GM 确认后仍走 ``combat.start``。"""
+        """Retired: the road rolls once, in ``roll_leg``, and the roll is the row.
 
-        locale = str(getattr(instance, "language", "") or "")
-        campaign = self._campaign_engine(instance, locale).gameplay_view(instance)
-        bundle = self.load_bundle(locale)
-        return await plan_wilderness_encounter(
-            instance, campaign, llm_client,
-            EncounterPricing.for_instance(instance, bundle),
-            load_table(bundle, table_id), environment, tier,
-            table_id=table_id, rng=rng,
+        Kept as a named refusal rather than silently returning ``None`` so a
+        stale caller learns the truth instead of believing the road was clear.
+        """
+
+        raise NotImplementedError(
+            "wilderness encounters are rolled by the travel leg; "
+            "read the open scene from the journey halt instead"
         )
 
     def filter_narrative_state_update(
@@ -2007,9 +2026,7 @@ class Dnd2024Runtime:
         # refs 一律走 owning module 的唯一读取入口，畸形段降级为空集而不是抛错。
         attunement = attunement_state_for_projection(canonical, capacity)
         pending = derived.get("attunement_pending")
-        attunement["pending"] = (
-            sorted(str(ref) for ref in pending) if isinstance(pending, list) else []
-        )
+        attunement["pending"] = sorted(str(ref) for ref in pending) if isinstance(pending, list) else []
         projected = {
             **Dnd2024CharacterBuilder(bundle).project_legacy(canonical),
             "rule_binding": deepcopy(canonical["rule_binding"]),
@@ -2068,71 +2085,46 @@ class Dnd2024Runtime:
             if isinstance(canonical, dict):
                 reconciler.reconcile_canonical(canonical)
 
-    def reconcile_character_state(
-        self,
-        instance: Any,
-        user_id: str,
-        changed_domains: frozenset[str],
-    ) -> dict[str, Any] | None:
-        """Re-derive canonical mechanics after generic live state changed.
-
-        Thin delegate on purpose: the equipment projection, the armor class
-        re-derivation and the revision/log bookkeeping all live in
-        :mod:`~src.rulesets.dnd2024.character.reconciliation`.
-        """
-
+    def _professional_sheet_bundle(self, instance: Any, user_id: str) -> tuple[dict[str, Any], Any] | None:
         sheet = instance.get_character_sheet(user_id)
         if not isinstance(sheet, dict) or not isinstance(sheet.get("ruleset_character"), dict):
-            # 不是专业角色卡（legacy 导入 / 尚未建卡）：没有可投影的 canonical state。
             return None
-        locale = str(
-            sheet["ruleset_character"].get("locale")
-            or getattr(instance, "language", "")
-            or ""
-        )
-        bundle = self.load_bundle(locale)
+        locale = str(sheet["ruleset_character"].get("locale") or getattr(instance, "language", "") or "")
+        return sheet, self.load_bundle(locale)
+
+    def reconcile_character_state(
+        self, instance: Any, user_id: str, changed_domains: frozenset[str],
+    ) -> dict[str, Any] | None:
+        """Re-derive canonical mechanics after generic live state changed."""
+
+        loaded = self._professional_sheet_bundle(instance, user_id)
+        if loaded is None:
+            return None
+        sheet, bundle = loaded
         result = self._reconciler(bundle).reconcile(sheet, changed_domains)
         if result is not None:
             instance.set_character_sheet(user_id, sheet)
         return result
 
-    def prepare_owned_items(
-        self,
-        instance: Any,
-        user_id: str,
-        item_names: frozenset[str],
-    ) -> None:
-        """Canonicalize owned rows before the generic layer equips them.
+    def prepare_owned_items(self, instance: Any, user_id: str, item_names: frozenset[str]) -> None:
+        """Canonicalize owned rows before the generic layer equips them."""
 
-        The generic equip derives a target slot from the row it is handed, so an
-        old save whose shield row carries no ruleset metadata would be placed at
-        ``body`` and evict the armor actually worn.  Doing this first keeps that
-        knowledge in the ruleset: the generic layer only asks "prepare these
-        owned item names", and never learns what a shield is.
-        """
-
-        sheet = instance.get_character_sheet(user_id)
-        if not isinstance(sheet, dict) or not isinstance(sheet.get("ruleset_character"), dict):
+        loaded = self._professional_sheet_bundle(instance, user_id)
+        if loaded is None:
             return
-        locale = str(
-            sheet["ruleset_character"].get("locale")
-            or getattr(instance, "language", "")
-            or ""
-        )
-        bundle = self.load_bundle(locale)
-        prepared = Dnd2024CharacterStateReconciler(
+        sheet, bundle = loaded
+        reconciler = Dnd2024CharacterStateReconciler(
             bundle,
-            locale_bundles=[
-                self.load_bundle(supported)
-                for supported in bundle.manifest.supported_locales
-            ],
-        ).prepare_owned_rows(sheet, item_names)
-        if prepared:
+            locale_bundles=[self.load_bundle(loc) for loc in bundle.manifest.supported_locales],
+        )
+        if reconciler.prepare_owned_rows(sheet, item_names):
             instance.set_character_sheet(user_id, sheet)
 
     def project_legacy_character(self, character: dict[str, Any]) -> dict[str, Any]:
         locale = str(character.get("locale") or "")
-        return Dnd2024CharacterBuilder(self.load_bundle(locale)).project_legacy(character)
+        sheet = Dnd2024CharacterBuilder(self.load_bundle(locale)).project_legacy(character)
+        sync_health_display(sheet, character)
+        return sheet
 
     def migrate_state(self, payload: dict[str, Any], from_version: int) -> dict[str, Any]:
         if from_version != 1:
@@ -2141,26 +2133,9 @@ class Dnd2024Runtime:
 
 
 def project_combat_view(instance: Any) -> dict[str, Any] | None:
-    """Read-only combat turn view derived from ``ruleset_state["combat"]``."""
+    """Kept as a module-level name for callers that import it from here."""
 
-    combat = ruleset_runtime.read_state(instance).get("combat")
-    if not isinstance(combat, Mapping):
-        return None
-    active = combat.get("status") == "active"
-    try:
-        turn_index = int(combat.get("turn_index", 0) or 0)
-    except (TypeError, ValueError):
-        turn_index = 0
-    view = {
-        "combat_state": "active" if active else "none",
-        "combat_active": active,
-        "initiative_order": list(combat.get("initiative") or []),
-        "initiative_current": turn_index,
-    }
-    if active:
-        slot = current_turn_slot(combat) if type(combat.get("turn_index")) is int else None
-        view["current_actor_id"] = str(slot["actor_id"]) if slot is not None else ""
-    return view
+    return combat_view.project_combat_view(instance)
 
 
 # Registered where the runtime is defined: any code path that can hold this

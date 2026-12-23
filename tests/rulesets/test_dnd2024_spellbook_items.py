@@ -27,6 +27,7 @@ from tests.rulesets.test_dnd2024_item_activation import (
     _charged_potion,
     _reconcile,
     _start,
+    _state_key,
 )
 
 
@@ -262,6 +263,7 @@ def test_use_magic_device_waives_the_charge_in_combat_too() -> None:
     instance = _instance(sheet)
     engine = Dnd2024CombatEngine(runtime.load_bundle("en"), EncounterAccess.sandbox())
     _start(engine, instance)
+    charged_key = _state_key(instance.get_character_sheet("gm"), item_ref)
 
     resolved = engine.resolve_intent(instance, {
         "intent_id": "umd-combat", "type": "activate_item", "expected_version": 1,
@@ -276,7 +278,7 @@ def test_use_magic_device_waives_the_charge_in_combat_too() -> None:
     assert engine.apply_batch(instance, resolved["event_batch"])["applied"] is True
     charges = instance.get_character_sheet("gm")["ruleset_character"][
         "equipment"
-    ]["item_state"][item_ref]["charges"]
+    ]["item_state"][charged_key]["charges"]
     assert charges["current"] == 2
 
 
@@ -291,6 +293,7 @@ def test_combat_spends_the_declared_charge_on_a_low_roll() -> None:
     instance = _instance(sheet)
     engine = Dnd2024CombatEngine(runtime.load_bundle("en"), EncounterAccess.sandbox())
     _start(engine, instance)
+    charged_key = _state_key(instance.get_character_sheet("gm"), item_ref)
 
     resolved = engine.resolve_intent(instance, {
         "intent_id": "umd-combat-low", "type": "activate_item", "expected_version": 1,
@@ -305,7 +308,7 @@ def test_combat_spends_the_declared_charge_on_a_low_roll() -> None:
     assert engine.apply_batch(instance, resolved["event_batch"])["applied"] is True
     charges = instance.get_character_sheet("gm")["ruleset_character"][
         "equipment"
-    ]["item_state"][item_ref]["charges"]
+    ]["item_state"][charged_key]["charges"]
     assert charges["current"] == 1
 
 
@@ -377,8 +380,14 @@ def test_ritual_adept_offers_an_unprepared_ritual_from_the_book() -> None:
         for spell in action.get("spells") or []
     ]
     ritual = [spell for spell in offered if spell.get("ritual")]
-    assert [spell["spell_ref"] for spell in ritual] == ["spell:detect_magic"]
-    assert ritual[0]["available_slot_levels"] == [0]
+    detect = [spell for spell in ritual if spell["spell_ref"] == "spell:detect_magic"]
+    assert len(detect) == 1
+    assert detect[0]["available_slot_levels"] == [0]
+    # 已准备的仪式法术（这里书里同时准备了 find_familiar）也算仪式：
+    # 它能按仪式放（不花槽），也保留正常的法术位路线。
+    familiar = [spell for spell in offered if spell["spell_ref"] == "spell:find_familiar"]
+    assert len(familiar) == 1 and familiar[0]["ritual"] is True
+    assert set(familiar[0]["available_slot_levels"]) >= {0, 1}
 
 
 def test_a_ritual_cast_spends_no_spell_slot() -> None:

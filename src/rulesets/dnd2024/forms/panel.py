@@ -29,6 +29,7 @@ was already running when the creature changed shape, which SRD p187 forbids.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace as dc_replace
 from typing import Any
 
@@ -63,12 +64,13 @@ WILD_SHAPE_POLICY: dict[str, str] = {
     "attacks": "replace",
 }
 
-#: Polymorph (SRD 5.2.1 p153): 游戏统计**全部**换成形态的，只保留性格与阵营，
-#: 且不能施法、不能说话。所以除类型外一律 replace。
+#: Polymorph (SRD 5.2.1 p153): 游戏统计换成形态的，但原文保留阵营、性格、
+#: **生物类型、当前 HP 与 HP 骰**（形态另给等于形态 HP 的临时 HP）；且不能施法、
+#: 不能说话。HP / HP 骰 / 生物类型因此是 keep，其余 replace。
 POLYMORPH_POLICY: dict[str, str] = {
-    "hp": "replace",
-    "hit_dice": "replace",
-    "creature_type": "replace",
+    "hp": "keep",
+    "hit_dice": "keep",
+    "creature_type": "keep",
     "languages": "replace",
     "abilities.str": "replace",
     "abilities.dex": "replace",
@@ -276,6 +278,25 @@ def panel_from_statblock(entry: dict[str, Any]) -> StatPanel:
     )
 
 
+def _senses_as_dict(raw: Any) -> dict[str, int]:
+    """``view["senses"]`` is a sourced row list since S0-GEO8; the panel wants
+    ``code -> range``.
+
+    A stat block still hands a plain dict, so both shapes are accepted here
+    instead of pushing the difference onto every caller.  Reading the list as a
+    dict raises "update sequence element has length 3" -- which is how this was
+    found: a wild-shaped character was the first path to reach it.
+    """
+
+    if isinstance(raw, Mapping):
+        return {str(code): int(range_ft or 0) for code, range_ft in raw.items()}
+    return {
+        str(row["code"]): int(row.get("range_ft") or 0)
+        for row in (raw or ())
+        if isinstance(row, Mapping) and row.get("code")
+    }
+
+
 def panel_from_view(view: dict[str, Any]) -> StatPanel:
     """A derived character (or companion) view as a panel.
 
@@ -289,7 +310,7 @@ def panel_from_view(view: dict[str, Any]) -> StatPanel:
         },
         armor_class=int(view.get("armor_class") or 0),
         speeds={"walk": int(view.get("speed") or 0)},
-        senses=dict(view.get("senses") or {}),
+        senses=_senses_as_dict(view.get("senses")),
         size=str(view.get("size") or ""),
         creature_type=str(view.get("creature_type") or ""),
         saving_throws={

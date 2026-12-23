@@ -1,0 +1,12 @@
+{
+  "locale_schema_version": 1,
+  "locale": "en",
+  "target": {
+    "kind": "item",
+    "id": "potion_of_lightning_resistance"
+  },
+  "fields": {
+    "name": "Potion of Lightning Resistance",
+    "description": "Potion of Lightning Resistance: drink as a Bonus Action to gain Resistance to lightning damage for 1 hour."
+  }
+}

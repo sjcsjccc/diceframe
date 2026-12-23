@@ -8,6 +8,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 from src.rulesets.dnd2024.character.builder import ability_modifier
+from ..character.item_targets import first_owned_instance_id
 from .effect_items import (
     ORDER_SOURCE_FEATURE,
     EffectSource,
@@ -17,14 +18,18 @@ from .primitives import (
     CombatIntentError,
     attack_damage_parts,
     trait_ids,
+    weapon_attack_is_ranged,
     two_handed_weapon_refs,
 )
 from .check_modes import condition_check_bonus_rolls, condition_flags, mode_from_sources
+from .flanking import flanking_bonus_rolls, flanking_source
+from src.rulesets.dnd2024.options import option_values
 from src.rulesets.dnd2024.features.feat_parameters import (
     grapple_with_unarmed_damage,
 )
 from src.rulesets.dnd2024.features.attack_declarations import (
-    BRUTAL_STRIKE, LIGHT_EXTRA_ATTACK, SACRED_WEAPON, declaration_value,
+    BRUTAL_STRIKE, LIGHT_EXTRA_ATTACK, PACT_WEAPON_DAMAGE_KEY, SACRED_WEAPON,
+    declaration_value,
 light_extra_attack_source,
     unarmed_option,
 )
@@ -170,15 +175,25 @@ class CombatAttackResolutionMixin:
         self, instance: Any, combat: dict[str, Any], actor: dict[str, Any],
         target: dict[str, Any], range_disadvantage: bool, *,
         ability: str, declared_reckless: bool, spend_luck: bool = False,
-        use_grant: bool = True, opportunity: bool = False,
+        use_grant: bool = True, opportunity: bool = False, melee: bool = False,
+        options: dict[str, str | int] | None = None,
     ) -> dict[str, Any]:
         """Every Advantage/Disadvantage source on a weapon attack roll.
 
         The registry supplies condition-borne sources (including the
         target-side Advantage that Reckless grants to attackers), and this
-        method adds the three code facts that are not conditions: Lucky's
-        declared face, Reckless's *Strength-only* self-Advantage, and
-        untrained armor.
+        method adds the code facts that are not conditions: Lucky's declared
+        face, Reckless's *Strength-only* self-Advantage, untrained armor, and
+        the table rule for Flanking.
+
+        ``melee`` is passed in rather than derived here: this method never sees
+        the weapon, and guessing "is it melee" from ``range_disadvantage``
+        would silently grant Flanking to a bow at point-blank range.
+
+        ``options`` is the already-read rules-option slot.  The caller reads it
+        once for the whole attack (the bonus die below needs the same values);
+        leaving it out costs a full deep copy of the ruleset state, event
+        ledger included, on every attack.
 
         Reckless cannot live in the condition registry because the registry
         cannot say "only Strength rolls": a Dexterity Barbarian would get
@@ -232,9 +247,18 @@ class CombatAttackResolutionMixin:
                 combat, actor, target, opportunity=opportunity,
             )
         )
+        # 桌规夹击：成立条件是"两个位置事实 + 这一桌开了它"，不是任何一方
+        # 身上的状态，所以注入来源而不是往条件注册表里塞一条隐式条件。
+        extra.extend(
+            flanking_source(
+                self, instance, combat, actor, target, melee=melee,
+                options=options if options is not None else option_values(instance),
+            )
+        )
         check_mode = attack_mode(
             self, instance, actor, target, range_disadvantage,
             use_grant=use_grant, extra_sources=tuple(extra), combat=combat,
+            ranged=not melee,
         )
         # 未受训护甲：武器/徒手攻击（力/敏掷骰）具有劣势。这里内联而不进
         # check_modes，因为 spell_attack 也用 attack_mode 但走施法属性，不能误伤。
@@ -519,7 +543,8 @@ class CombatAttackResolutionMixin:
                     # 这一 part 是本批次做的第一件事，动作由它买断：即使它立刻
                     # 把人打倒或挂起决策窗口，也已经精确花掉 1 次 Action。
                     events.append(self._attack_cost_event(
-                        combat, actor, attacks_per_action=total,
+                        combat, actor, verb="", attack_action=False,
+                        attacks_per_action=total,
                     ))
                     action_paid = True
                 part_events = self._multiattack_action_part_events(
@@ -578,6 +603,7 @@ class CombatAttackResolutionMixin:
                     spend_attack_action=pays,
                     # Multiattack is its own action, not the Attack action.
                     from_attack_action=False,
+                    multiattack=True,
                 )
                 if made == 0:
                     action_paid = True
@@ -758,9 +784,9 @@ class CombatAttackResolutionMixin:
         ``settlement``, also means the check-window finisher applies the same
         rule instead of deriving a second opinion.
 
-        The engine cannot tell a thrown melee weapon from a stabbed one
-        (``attack_is_ranged`` documents the same limit), so a thrown spear is
-        treated as a melee use here -- the existing boundary, not a new one.
+        The floor reads the held profile rather than the attack's distance, so
+        a thrown use keeps its melee profile here; the grip predicate below is
+        what decides two-handedness.
         """
 
         floor = int(actor.get("two_handed_melee_damage_die_minimum") or 0)
@@ -853,6 +879,7 @@ class CombatAttackResolutionMixin:
         attacks_in_action: int = 0,
         opportunity: bool = False,
         from_attack_action: bool | None = None,
+        multiattack: bool = False,
     ) -> list[dict[str, Any]]:
         if from_attack_action is None:
             # Only a real Attack action qualifies for Punch and Grab.  Internal
@@ -902,11 +929,16 @@ class CombatAttackResolutionMixin:
                 is_ranged_weapon = bool(weapon.get("ranged"))
                 ability = self.attack_ability(actor, weapon)
                 modifier = ability_modifier(actor["abilities"][ability])
-                if weapon.get("unarmed") or (
-                    f"weapon_category:{weapon.get('category')}" in actor["weapon_category_refs"]
+                if (
+                    weapon.get("unarmed")
+                    or weapon.get("pact_weapon")
+                    or f"weapon_category:{weapon.get('category')}" in actor["weapon_category_refs"]
                 ):
                     # 徒手打击是每个 player-like actor 都会使用的天然攻击：熟练
-                    # 加值始终生效，不依赖 weapon_category 熟练列表。
+                    # 加值始终生效，不依赖 weapon_category 熟练列表。契约刃同理
+                    # 但理由不同：SRD 写的是"*until the bond ends*, you have
+                    # proficiency with the weapon"——那是绑定给的一份熟练，不是
+                    # 角色的职业熟练，所以解绑后必须立刻消失。
                     proficiency = actor["proficiency_bonus"]
                 else:
                     proficiency = 0
@@ -915,6 +947,15 @@ class CombatAttackResolutionMixin:
                     # 战斗风格专长的远程武器加值是特性投影字段：只在真远程武器
                     # 生效，投掷近战武器不适用（与上方 Thrown 语义划分一致）。
                     attack_bonus += int(actor.get("ranged_attack_bonus") or 0)
+                # 穿戴物品的加值只属于"用这件物品发动的那一次攻击"（IT-1）：
+                # 按本次引用的 ref 取，绝不串到同名的另一把武器上。投影里的
+                # 武器引用带实例后缀（``item:x@inst-N``），而 worn 表按物品
+                # 定义逐条记录，所以查表前先剥掉实例段。
+                attack_bonus += int(
+                    (actor.get("worn") or {}).get("attack_bonus", {}).get(
+                        str(weapon.get("weapon_ref") or "").split("@", 1)[0], 0,
+                    )
+                )
                 # 一次攻击的伤害是一到两段。玩家武器只有一段，形态（野兽的
                 # ``attacks[]``）可以带第二段；同一个读取函数让两条路都不用
                 # 关心数据形状。
@@ -925,7 +966,7 @@ class CombatAttackResolutionMixin:
                     # 两用武器双手持用换用更大的骰式；validation 已保证只有声明
                     # damage_two_handed 的武器才允许声明该意图。
                     damage_formula = str(weapon.get("damage_two_handed") or damage_formula)
-                # 神圣武器只祝福被绑定的那一把：加值是攻击检定上的独立加成，
+                # 圣洁武器只祝福被绑定的那一把：加值是攻击检定上的独立加成，
                 # 不改属性、不改熟练，也不波及同名的另一把武器。
                 sacred_bonus = self._sacred_weapon_bonus(
                     actor, str(weapon.get("weapon_ref") or ""),
@@ -940,6 +981,12 @@ class CombatAttackResolutionMixin:
                         # 选择只改本次该武器的伤害类型：武器骰不变、数量不变，
                         # 也不会把别的 rider 的既定类型一起改写。
                         damage_type = "radiant"
+                pact_damage = str(intent.get(PACT_WEAPON_DAMAGE_KEY) or "")
+                if pact_damage and weapon.get("pact_weapon"):
+                    # 契约刃的三选一同走"只改这一骰"的位置：骰式、骰数与 rider
+                    # 的既定类型都不动。`pact_weapon` 标记只在绑定武器上存在，
+                    # 所以这里不需要再比一次 ref——校验用的是同一个标记。
+                    damage_type = pact_damage
                 range_disadvantage = self.attack_range_disadvantage(weapon, distance)
         else:
             weapon = next(item for item in actor["attacks"] if item["id"] == intent["attack_id"])
@@ -964,12 +1011,20 @@ class CombatAttackResolutionMixin:
         # Lucky's advantage face is declared before the roll: it adds one
         # source and is consumed unconditionally (validation proves the pool).
         spend_luck = bool(intent.get("spend_luck"))
+        # Whether this roll is a ranged attack is positional for thrown and
+        # dual-form weapons, and stat-block bows carry no ``ranged`` flag.
+        # ``weapon_attack_is_ranged`` is the same call the preview makes, and
+        # ``rider_attack_kind`` delegates to it so the riders agree.
+        melee = not weapon_attack_is_ranged(weapon, distance)
+        # 桌规槽一次读到底：同一次攻击要问两次（优势来源、额外骰），而每次都
+        # 是整槽深拷贝（含事件台账）。
+        options = option_values(instance)
         check_mode = self._attack_check_mode(
             instance, combat, actor, target, range_disadvantage,
             ability=ability,
             declared_reckless=declaration["reckless"],
             spend_luck=spend_luck, use_grant=spend_attack_action,
-            opportunity=opportunity,
+            opportunity=opportunity, melee=melee, options=options,
         )
         if declaration["brutal"]:
             # 放弃全部 Advantage：来源仍写进事件留痕，但这一掷只掷一颗 d20。
@@ -980,10 +1035,18 @@ class CombatAttackResolutionMixin:
         first = int(rng.randint(1, 20))
         second = int(rng.randint(1, 20)) if advantage or disadvantage else None
         natural = max(first, second) if advantage and second else min(first, second) if disadvantage and second else first
-        check_bonus_rolls = condition_check_bonus_rolls(
-            self.catalog.conditions,
-            self._effective_conditions(instance, combat, actor), "attack", rng,
-        )
+        check_bonus_rolls = [
+            *condition_check_bonus_rolls(
+                self.catalog.conditions,
+                self._effective_conditions(instance, combat, actor), "attack", rng,
+            ),
+            # 桌规额外骰排在条件骰之后。顺序固定，同 seed 才能复现同一份骰迹；
+            # 夹击是"有盟友在那边"这一个事实，不按盟友数量发骰。
+            *flanking_bonus_rolls(
+                self, instance, combat, actor, target, melee=melee, rng=rng,
+                options=options,
+            ),
+        ]
         check_bonus = sum(row["roll"] for row in check_bonus_rolls)
         # Sundering Blow：另一个生物对该目标的第一次攻击 +5。攻击者本人
         # 不受益，所以这里必须比对施加者；条件本身是唯一的（同一条件下一次
@@ -992,8 +1055,12 @@ class CombatAttackResolutionMixin:
         total = natural + attack_bonus + check_bonus + sundering_bonus
         # 掩蔽是位置事实，不是目标身上的状态：同一只生物走出灵光就失去它，
         # 走回来（效果尚未到期）又恢复。查询与光环豁免加值同源。
-        cover = self._cover_record(instance, combat, target)
-        target_ac = effective_armor_class(target) + int(cover["armor_class_bonus"])
+        cover = self._cover_record(
+            instance, combat, target, observer_id=actor_id,
+        )
+        target_ac = effective_armor_class(
+            target, self.catalog.conditions,
+        ) + int(cover["armor_class_bonus"])
         # 精通重击 / 高效重击只拓宽武器与徒手攻击的重击阈值：取已拥有特性中
         # 最小的阈值，缺省 20。天然 1 的失手判定继续由下方 hit 组合表达。
         crit_threshold = self.features.min_feature_value(
@@ -1029,6 +1096,8 @@ class CombatAttackResolutionMixin:
                     if declaration_value(intent, LIGHT_EXTRA_ATTACK) else ""
                 ),
                 nick_extra=nick_here,
+                verb="attack" if from_attack_action else "",
+                attack_action=not multiattack,
                 free=bool(nick_here or intent.get("cleave_from")),
                 cleave_extra=bool(intent.get("cleave_from")),
                 weapon=weapon,
@@ -1054,12 +1123,18 @@ class CombatAttackResolutionMixin:
             })
         ammo_ref = weapon.get("ammunition_item_ref")
         if ammo_ref and actor["kind"] == "player":
-            events.append({
+            ammo_instance = first_owned_instance_id(
+                instance.get_character_sheet(actor["id"]), str(ammo_ref),
+            )
+            event: dict[str, Any] = {
                 "type": "dnd2024.item.consumed",
                 "actor_id": actor_id,
                 "item_ref": str(ammo_ref),
                 "amount": 1,
-            })
+            }
+            if ammo_instance:
+                event["instance_id"] = ammo_instance
+            events.append(event)
         if spend_luck:
             events.append({
                 "type": "dnd2024.class_resource.spent", "actor_id": actor_id,
@@ -1082,7 +1157,7 @@ class CombatAttackResolutionMixin:
             # 否则事件里再也看不出这一掷吃过破甲一击。
             check_event["sundering_bonus"] = sundering_bonus
         if sacred_bonus:
-            # 神圣武器是真实攻击加值（已计入 modifier），这里只留一份可审计的
+            # 圣洁武器是真实攻击加值（已计入 modifier），这里只留一份可审计的
             # 来源，让日志看得出这一掷里有多少来自被祝福的武器。
             check_event["sacred_weapon_bonus"] = sacred_bonus
         if int(cover["armor_class_bonus"]):

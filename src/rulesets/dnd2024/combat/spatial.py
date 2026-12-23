@@ -21,6 +21,29 @@ import math
 from copy import deepcopy
 from typing import Any, Iterable, Mapping
 
+from .diagonal import FLAT, step_extra_cells
+from .board_terrain import normalize_terrain
+from .light import normalize_ambient, normalize_lights
+from .spatial_walls import (
+    DOOR_STATES,
+    WALL_CHANNELS,
+    SpatialError,
+    _anchor,
+    _blocks_on_channel,
+    _board_door_state,
+    _board_flag,
+    _effective_door_state,
+    _normalised_doors,
+    _on_segment,
+    _orientation,
+    _segments_cross,
+    door_overrides,
+    first_blocking_wall,
+    point_as_position,
+    wall_blocks,
+)
+from .zone_walls import combat_zone_walls
+
 POSITION_MODE_GRID = "grid"
 DEFAULT_CELL_SIZE_FT = 5
 DISTANCE_METRIC = "dnd2024"
@@ -28,14 +51,6 @@ _MAX_FOOTPRINT = 64
 _NEIGHBORS = tuple(
     (dx, dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1) if (dx, dy) != (0, 0)
 )
-
-
-class SpatialError(ValueError):
-    """A grid move or board input was refused; ``code`` is stable."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(f"{code}: {message}")
-        self.code = code
 
 
 def is_grid(combat: Mapping[str, Any]) -> bool:
@@ -80,16 +95,53 @@ def normalize_board(raw: Any) -> dict[str, Any]:
     walls_raw = raw.get("walls") or []
     if not isinstance(walls_raw, list):
         raise SpatialError("INVALID_BOARD", "board.walls must be an array")
-    walls: list[dict[str, float]] = []
+    walls: list[dict[str, Any]] = []
     for index, wall in enumerate(walls_raw):
         if not isinstance(wall, Mapping):
             raise SpatialError("INVALID_BOARD", f"board.walls[{index}] must be an object")
         walls.append({
+            "id": str(wall.get("id") or ""),
             "x0": _finite(wall.get("x0"), "INVALID_BOARD", f"walls[{index}].x0"),
             "y0": _finite(wall.get("y0"), "INVALID_BOARD", f"walls[{index}].y0"),
             "x1": _finite(wall.get("x1"), "INVALID_BOARD", f"walls[{index}].x1"),
             "y1": _finite(wall.get("y1"), "INVALID_BOARD", f"walls[{index}].y1"),
+            # A wall that reached the board has already been decided to be a
+            # wall: a hand-written board names coordinates only, and the scene
+            # route carries every wall the GM placed, blocked or not. So both
+            # defaults are "blocks", which is what those two routes mean.
+            #
+            # `blocks_sight` defaults with `blocks_movement`, not against it,
+            # because of the boards that predate the channel: until this slice
+            # `wall_blocks` gave one answer for every wall, so a board naming
+            # four coordinates was blocking sight as well. A missing key is
+            # that old board, and it is replayed by `apply_started` on every
+            # event reduce -- answering "does not block" here would let an
+            # archer shoot through stone the moment an old save is reloaded.
+            # A wall that really stops nothing (Wall of Force, a curtain) says
+            # so, and the scene route always says so explicitly.
+            "blocks_movement": _board_flag(
+                wall.get("blocks_movement"),
+                f"walls[{index}].blocks_movement", default=True,
+            ),
+            "blocks_sight": _board_flag(
+                wall.get("blocks_sight"),
+                f"walls[{index}].blocks_sight", default=True,
+            ),
+            # Same default, same reason: a board that predates the channel had
+            # every wall stopping light.
+            "blocks_light": _board_flag(
+                wall.get("blocks_light"),
+                f"walls[{index}].blocks_light", default=True,
+            ),
+            "door": _board_flag(
+                wall.get("door"), f"walls[{index}].door", default=False,
+            ),
+            "door_state": _board_door_state(
+                wall.get("door_state"), f"walls[{index}].door_state",
+            ),
         })
+    terrain = normalize_terrain(raw.get("terrain"))
+    ambient = normalize_ambient(raw.get("ambient"))
     return {
         "id": scene_ref,
         "width": width,
@@ -97,6 +149,17 @@ def normalize_board(raw: Any) -> dict[str, Any]:
         "cell_size": cell_size,
         "distance_metric": metric,
         "walls": walls,
+        # Only maps that carry difficult ground get a block at all: an empty
+        # dict would make every board look like it answered "none", which is a
+        # different claim from "this board predates the question".
+        **({"terrain": terrain} if terrain else {}),
+        # Scene baseline (S0-GEO12): optional like terrain, because a board
+        # with no ambient fact predates the light exit and must replay as it
+        # was answered then.
+        **({"ambient": ambient} if ambient else {}),
+        # Scene fact like the walls, frozen at the same moment and for the same
+        # reason -- see `combat/light.py`.
+        "lights": normalize_lights(raw.get("lights")),
         **_scene_revision(raw),
     }
 
@@ -280,60 +343,6 @@ def position_delta(combat: Mapping[str, Any], event: Mapping[str, Any]) -> int:
     return int(event.get("distance") or 0)
 
 
-def _anchor(position: Mapping[str, Any]) -> tuple[float, float]:
-    footprint = position.get("footprint") or {}
-    return (
-        float(position.get("x", 0) or 0) + float(footprint.get("w", 1) or 1) / 2.0,
-        float(position.get("y", 0) or 0) + float(footprint.get("h", 1) or 1) / 2.0,
-    )
-
-
-def _orientation(ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> float:
-    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-
-
-def _on_segment(ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> bool:
-    return (
-        min(ax, bx) <= cx <= max(ax, bx)
-        and min(ay, by) <= cy <= max(ay, by)
-    )
-
-
-def _segments_cross(
-    ax: float, ay: float, bx: float, by: float,
-    cx: float, cy: float, dx: float, dy: float,
-) -> bool:
-    o1 = _orientation(ax, ay, bx, by, cx, cy)
-    o2 = _orientation(ax, ay, bx, by, dx, dy)
-    o3 = _orientation(cx, cy, dx, dy, ax, ay)
-    o4 = _orientation(cx, cy, dx, dy, bx, by)
-    if (o1 > 0) != (o2 > 0) and (o3 > 0) != (o4 > 0):
-        return True
-    if o1 == 0 and _on_segment(ax, ay, bx, by, cx, cy):
-        return True
-    if o2 == 0 and _on_segment(ax, ay, bx, by, dx, dy):
-        return True
-    if o3 == 0 and _on_segment(cx, cy, dx, dy, ax, ay):
-        return True
-    if o4 == 0 and _on_segment(cx, cy, dx, dy, bx, by):
-        return True
-    return False
-
-
-def wall_blocks(board: Mapping[str, Any], start: Mapping[str, Any], end: Mapping[str, Any]) -> bool:
-    """Whether the straight segment between two anchors crosses a wall."""
-
-    ax, ay = _anchor(start)
-    bx, by = _anchor(end)
-    for wall in board.get("walls") or []:
-        if _segments_cross(
-            ax, ay, bx, by,
-            float(wall["x0"]), float(wall["y0"]), float(wall["x1"]), float(wall["y1"]),
-        ):
-            return True
-    return False
-
-
 def move_cost_ft(
     combat: Mapping[str, Any], actor_id: str, target: Mapping[str, Any],
 ) -> int:
@@ -341,7 +350,7 @@ def move_cost_ft(
     return distance_ft(board, position_of(combat, actor_id), target)
 
 
-def _intent_swarm_ids(payload: Mapping[str, Any]) -> frozenset[str]:
+def intent_swarm_ids(payload: Mapping[str, Any]) -> frozenset[str]:
     """swarm 档案 id，从 `combat.start` 的意图里取（此时 combat 还不存在）。"""
 
     found: set[str] = set()
@@ -369,7 +378,8 @@ def swarm_actor_ids(combat: Mapping[str, Any]) -> frozenset[str]:
     """Actors whose stat block declares the ``swarm`` trait.
 
     这里重复了一遍 ``primitives.trait_ids`` 的判定，是**故意的**：spatial 是叶子
-    模块，整个文件不 import 任何战斗包内的东西（否则 move/占据与 reducer 会成环）。
+    模块，整个文件不 import 任何带业务依赖的战斗模块（否则 move/占据与 reducer 会成环）。
+    ``diagonal`` 是唯一的例外，因为它是零导入的纯算术，不构成环。
     重复的是三行谓词，不是规则。
     """
 
@@ -429,7 +439,10 @@ def check_move(
                 "GRID_MOVE_CELL_OCCUPIED",
                 f"target cell {cell} is occupied by {claimed[cell]}",
             )
-    if wall_blocks(board, start, target):
+    if wall_blocks(
+        board, start, target, channel="move", doors=door_overrides(combat),
+        extra_walls=combat_zone_walls(combat),
+    ):
         raise SpatialError("GRID_MOVE_BLOCKED_BY_WALL", "a wall blocks this move")
     cost = move_cost_ft(combat, actor_id, target)
     # S0-MM9C：一段位移可以"走 30 尺只扣 10 尺"。`charge_ft` 是实际扣费，
@@ -507,7 +520,7 @@ def start_input(
         raise SpatialError("INVALID_BOARD", "spatial_positions requires board")
     board = normalize_board(payload.get("board"))
     positions = normalize_positions(
-        payload.get("spatial_positions"), board, share=_intent_swarm_ids(payload),
+        payload.get("spatial_positions"), board, share=intent_swarm_ids(payload),
     )
     return board, positions
 
@@ -520,9 +533,21 @@ def view(combat: Mapping[str, Any]) -> dict[str, Any]:
     """The grid portion of one gameplay view (board + one authority per actor)."""
 
     board = combat.get("board")
+    overrides = door_overrides(combat)
+    projected = dict(board) if isinstance(board, Mapping) else None
+    if projected is not None and overrides:
+        # The projection answers with the state in force, not the frozen one:
+        # a GM who opened the door must not read "closed" off the board next
+        # to the combat that records the change. Only the walls the overlay
+        # actually names are rewritten, so every other wall keeps its shape.
+        projected["walls"] = [
+            {**wall, "door_state": _effective_door_state(wall, overrides)}
+            if str(wall.get("id") or "") in overrides else wall
+            for wall in projected.get("walls") or []
+        ]
     positions = combat.get("spatial_position") or {}
     return {
-        "board": dict(board) if isinstance(board, Mapping) else None,
+        "board": projected,
         "spatial_position": {
             str(actor): dict(value)
             for actor, value in positions.items()
@@ -596,6 +621,29 @@ def apply_move_event(
         raise SpatialError("GRID_MOVE_SHAPE", "grid movement must carry target_cell")
 
 
+def moved_diagonal_steps(
+    combat: Mapping[str, Any], actor_id: str, event: Mapping[str, Any],
+) -> int:
+    """How many diagonal steps one position event crosses.
+
+    Read off the event's cells rather than off its price, so it stays correct
+    when the move was quoted by an earlier intent — an opportunity-attack window
+    splits one move into two, and the second half must still advance the turn's
+    parity.  An event that names no cell (a forced move written as "N feet away
+    from that actor") crosses no *chosen* diagonal: ``forced_target_cell`` picks
+    one, and charging the variant for a push would be inventing a cost.
+    """
+
+    cell = event.get("target_cell")
+    current = (combat.get("spatial_position") or {}).get(str(actor_id))
+    if not isinstance(cell, Mapping) or not isinstance(current, Mapping):
+        return 0
+    return min(
+        abs(int(cell.get("x", 0) or 0) - int(current.get("x", 0) or 0)),
+        abs(int(cell.get("y", 0) or 0) - int(current.get("y", 0) or 0)),
+    )
+
+
 def _sign(value: int) -> int:
     return (value > 0) - (value < 0)
 
@@ -657,6 +705,8 @@ def forced_target_cell(
     origin_x = int(current.get("x", 0) or 0)
     origin_y = int(current.get("y", 0) or 0)
     target = {"x": origin_x, "y": origin_y}
+    doors = door_overrides(combat)
+    zone_walls = combat_zone_walls(combat)
     for step in range(1, steps + 1):
         candidate = {
             "x": origin_x + sx * step,
@@ -667,7 +717,10 @@ def forced_target_cell(
             break
         if _occupied_by_other(combat, actor_id, candidate):
             break
-        if wall_blocks(board, current, candidate):
+        if wall_blocks(
+            board, current, candidate, channel="move", doors=doors,
+            extra_walls=zone_walls,
+        ):
             break
         target = {"x": candidate["x"], "y": candidate["y"]}
     return target
@@ -675,20 +728,27 @@ def forced_target_cell(
 
 def teleport_target_cell(
     combat: Mapping[str, Any], actor_id: str, payload: Mapping[str, Any],
-    *, range_ft: int,
+    *, range_ft: int, start_actor_id: str | None = None,
+    allow_occupied: bool = False,
 ) -> dict[str, int]:
     """Validate a grid ``target_cell`` teleport: in range, free, in the board.
 
     Teleportation is not movement: it ignores walls and spends no movement, but
     it still may not land on another creature or outside the board.
+    ``start_actor_id`` measures the distance from another creature's space
+    (Gaze of Two Minds); occupancy still checks the creature that lands.
+    ``allow_occupied`` is for teleports whose declaration settles a blocked
+    landing itself (Dimension Door's failed arrival); the caller then owns the
+    occupancy verdict for every traveller.
     """
 
     board = combat.get("board") or {}
     if not isinstance(board, Mapping) or "cell_size" not in board:
         raise SpatialError("INVALID_BOARD", "grid combat has no board")
     raw = require_target_cell(payload)
-    start = position_of(combat, actor_id)
-    target = normalize_position({**raw, "footprint": start.get("footprint")}, board)
+    landing = position_of(combat, actor_id)
+    start = landing if start_actor_id is None else position_of(combat, start_actor_id)
+    target = normalize_position({**raw, "footprint": landing.get("footprint")}, board)
     if chebyshev(start, target) == 0:
         raise SpatialError(
             "GRID_TELEPORT_NO_DISTANCE", "teleport target is the current cell",
@@ -699,29 +759,83 @@ def teleport_target_cell(
             f"teleport target is {distance_ft(board, start, target)} feet away, "
             f"range is {range_ft}",
         )
-    if _occupied_by_other(combat, actor_id, target):
+    if not allow_occupied and _occupied_by_other(combat, actor_id, target):
         raise SpatialError(
             "GRID_TELEPORT_CELL_OCCUPIED", "another creature occupies that cell",
         )
     return {"x": target["x"], "y": target["y"]}
 
 
+def summon_space_cell(
+    combat: Mapping[str, Any], actor_id: str, payload: Mapping[str, Any],
+    *, range_ft: int, footprint: Mapping[str, Any] | None = None,
+) -> dict[str, int]:
+    """Validate a grid ``target_cell`` where a summon arrives.
+
+    A summon is placed by its caster: the cell must be inside the board, within
+    the spell's range of the caster and free of every creature -- the caster
+    included (a summon does not land on its own summoner).
+    """
+
+    board = combat.get("board") or {}
+    if not isinstance(board, Mapping) or "cell_size" not in board:
+        raise SpatialError("INVALID_BOARD", "grid combat has no board")
+    raw = require_target_cell(payload)
+    shape = footprint or {"w": 1, "h": 1}
+    target = normalize_position({**raw, "footprint": shape}, board)
+    caster = position_of(combat, actor_id)
+    distance = distance_ft(board, caster, target)
+    if distance > int(range_ft or 0):
+        raise SpatialError(
+            "GRID_SUMMON_OUT_OF_RANGE",
+            f"summon cell is {distance} feet away, range is {range_ft}",
+        )
+    caster_cells = occupied_cells(caster)
+    if caster_cells & occupied_cells(target):
+        raise SpatialError(
+            "GRID_SUMMON_CELL_OCCUPIED", "the summoner occupies that cell",
+        )
+    if _occupied_by_other(combat, actor_id, target):
+        raise SpatialError(
+            "GRID_SUMMON_CELL_OCCUPIED", "another creature occupies that cell",
+        )
+    return {"x": target["x"], "y": target["y"]}
+
+
 def automatic_move_target(
     combat: Mapping[str, Any], actor_id: str, target_id: str, budget_ft: int,
+    *, diagonal_mode: str = FLAT, diagonal_taken: int = 0,
+    goal_ft: int | None = None,
 ) -> dict[str, int] | None:
-    """A greedy grid step toward ``target_id`` that costs at most ``budget_ft``.
+    """A greedy grid step toward ``target_id`` the budget can actually pay for.
 
     One step per iteration, always reducing Chebyshev distance, never entering
     an occupied cell or crossing a wall.  ``None`` means no legal step exists
-    (or no budget), and the automatic ladder falls back to its next choice.
+    (or no affordable one), and the automatic ladder falls back to its next
+    choice.
+
+    Each step is charged **its own** price, so a step that does not fit stops
+    the walk instead of being taken and refused later.  The old shape — "as many
+    steps as ``budget // cell_size``" — silently assumed every step costs one
+    cell, which stopped being true the moment diagonals could cost two.
+
+    ``budget_ft`` is the purse and ``goal_ft`` is the geometry.  They are two
+    different numbers and must not be collapsed: a caller that wants "close
+    5 feet" passes ``goal_ft=5`` with its whole remaining movement as the purse,
+    because a diagonal step that closes 5 may cost 10.  Passing the geometry as
+    the purse instead spends the gap as if it were money, which is how a
+    surcharged step stops being affordable at all.  Without ``goal_ft`` the
+    purse alone bounds the walk, which is what the price tests want.
     """
 
     board = combat.get("board") or {}
     if not isinstance(board, Mapping) or "cell_size" not in board:
         return None
     cell_size = max(1, int(board.get("cell_size") or 1))
-    budget_cells = int(budget_ft or 0) // cell_size
-    if budget_cells <= 0:
+    max_steps = int(budget_ft or 0) // cell_size
+    if goal_ft is not None:
+        max_steps = min(max_steps, int(goal_ft or 0) // cell_size)
+    if max_steps <= 0:
         return None
     try:
         current = position_of(combat, actor_id)
@@ -731,10 +845,21 @@ def automatic_move_target(
     start = {"x": int(current.get("x", 0) or 0), "y": int(current.get("y", 0) or 0)}
     best = start
     footprint = current.get("footprint") or {"w": 1, "h": 1}
-    for _ in range(budget_cells):
+    remaining = int(budget_ft or 0)
+    diagonals = 0
+    for _ in range(max_steps):
         step = _greedy_step(combat, actor_id, board, best, goal, footprint)
         if step is None:
             break
+        diagonal_step = step["x"] != best["x"] and step["y"] != best["y"]
+        price = cell_size
+        if diagonal_step:
+            price += step_extra_cells(diagonal_mode, diagonal_taken + diagonals) * cell_size
+        if price > remaining:
+            break
+        remaining -= price
+        if diagonal_step:
+            diagonals += 1
         best = step
         if chebyshev(best, goal) == 0:
             break
@@ -742,6 +867,8 @@ def automatic_move_target(
         return None
     if wall_blocks(
         board, {**start, "footprint": footprint}, {**best, "footprint": footprint},
+        channel="move", doors=door_overrides(combat),
+        extra_walls=combat_zone_walls(combat),
     ):
         # The grid move validator checks the straight start -> target segment;
         # a stepwise path that crosses a wall end-to-end is not a legal move.
@@ -754,6 +881,8 @@ def _greedy_step(
     current: Mapping[str, Any], goal: Mapping[str, Any], footprint: Any,
 ) -> dict[str, int] | None:
     here = chebyshev(current, goal)
+    doors = door_overrides(combat)
+    zone_walls = combat_zone_walls(combat)
     options: list[tuple[int, int, int, int, dict[str, int]]] = []
     for dx, dy in _NEIGHBORS:
         cell = {
@@ -768,7 +897,10 @@ def _greedy_step(
             continue
         if _occupied_by_other(combat, actor_id, cell):
             continue
-        if wall_blocks(board, current, cell):
+        if wall_blocks(
+            board, current, cell, channel="move", doors=doors,
+            extra_walls=zone_walls,
+        ):
             continue
         # Prefer straight over diagonal, then a stable ordering.
         options.append((distance, abs(dx) + abs(dy), dx, dy, {
@@ -816,8 +948,13 @@ def guard_automatic_intent(
 # （footprint 以格计），不是被判断的对象。
 
 AREA_SHAPES_IMPLEMENTED = frozenset({
-    "sphere", "cube", "cylinder", "emanation", "cone", "line",
+    "sphere", "cube", "cylinder", "emanation", "cone", "line", "wall",
 })
+#: 墙的哪一侧。几何把走向 ``u`` 的法向 ``n = (-uy, ux)`` 当 ``right``——
+#: 网格坐标 y 向下，于是 ``direction_deg = 0`` 时 ``n`` 指南，正是"沿走向前进
+#: 时的右手边"。``left`` 取 ``-n``。这条约定必须与用例逐字对齐：翻一次手性，
+#: 一半的墙会把伤害打到背对施法者的那一侧，而场上没有任何提示。
+WALL_SIDES = frozenset({"left", "right"})
 #: 只挡「零面积相切」，不是阈值：0.01 ft² 的擦碰照样算命中（D5）。
 _AREA_TOUCH_EPSILON_FT2 = 1e-6
 #: 锥的半角：2024 原文「截面上任意一点的直径等于该点到源点的距离」，
@@ -840,6 +977,11 @@ def anchor_point(position: Mapping[str, Any]) -> dict[str, float]:
 #: changes shape between the event that created it and the query that reads it.
 AREA_GEOMETRY_KEYS = (
     "shape", "size_ft", "length_ft", "width_ft", "origin_mode", "direction_deg",
+    # S0-GEO6：墙的哪一侧。它是墙的形状事实（一堵墙只有一面热），不是结算
+    # 参数，所以与走向同层。带 ``wall_`` 前缀是因为 ``side`` 在这个仓库里已经
+    # 属于阵营（``actor["side"]`` / `catalog` 的 ``"actor"|"target"``）——同名
+    # 会让读的人以为 ``zone["side"]`` 是"这堵墙属于哪一边"。
+    "wall_side",
 )
 
 
@@ -874,9 +1016,9 @@ def area_intersects_position(
     cell = int(board.get("cell_size") or DEFAULT_CELL_SIZE_FT)
     if cell <= 0:
         raise SpatialError("INVALID_BOARD", "board.cell_size must be positive")
-    # 线的尺寸是长度不是半径/边长：它有自己的两个参数。
+    # 线与墙的尺寸是长度不是半径/边长：它们有自己的两个参数。
     size = int(
-        (area.get("length_ft") if shape == "line" else area.get("size_ft")) or 0
+        (area.get("length_ft") if shape in {"line", "wall"} else area.get("size_ft")) or 0
     )
     if size <= 0:
         raise SpatialError("INVALID_AREA", f"area {shape} needs a positive size")
@@ -914,7 +1056,7 @@ def area_intersects_position(
         dx = max(0.0, max(sx0 - x1, x0 - sx1))
         dy = max(0.0, max(sy0 - y1, y0 - sy1))
         return math.hypot(dx, dy) < float(size) - 1e-9
-    if shape in {"cone", "line"}:
+    if shape in {"cone", "line", "wall"}:
         return _polygon_rect_area(
             _rotated_shape(area, shape, ox, oy), x0, y0, x1, y1,
         ) > _AREA_TOUCH_EPSILON_FT2
@@ -1035,16 +1177,19 @@ def _direction_radians(area: Mapping[str, Any]) -> float:
 def _rotated_shape(
     area: Mapping[str, Any], shape: str, ox: float, oy: float,
 ) -> list[tuple[float, float]]:
-    """The cone or line as a convex polygon in feet, around ``(ox, oy)``.
+    """The cone, line or wall as a convex polygon in feet, around ``(ox, oy)``.
 
     A cone is a triangle: 2024 defines its width at any distance as that
     distance, so half-width grows at 1:2 and the half-angle is ``atan(0.5)``.
     A line is a rectangle of ``width_ft`` starting at the origin.
+    A wall is the same rectangle **centred** on the origin, optionally widened
+    on one side only (``wall_side`` + ``wall_reach_ft``).
     """
 
     angle = _direction_radians(area)
     ux, uy = math.cos(angle), math.sin(angle)
-    # 法向：逆时针转 90°，用于给线宽和锥底定位。
+    # 法向：逆时针转 90°，用于给线宽和锥底定位。``n`` 同时是墙的 ``right`` 侧
+    # （见 ``WALL_SIDES``）。
     nx, ny = -uy, ux
     if shape == "cube":
         size = float(int(area.get("size_ft", 0) or 0))
@@ -1068,6 +1213,29 @@ def _rotated_shape(
             (ox, oy),
             (ox + length * left[0], oy + length * left[1]),
             (ox + length * right[0], oy + length * right[1]),
+        ]
+    if shape == "wall":
+        length = float(int(area.get("length_ft", 0) or 0))
+        thickness = float(int(area.get("width_ft", 0) or 0))
+        if length <= 0 or thickness <= 0:
+            raise SpatialError(
+                "INVALID_AREA", "wall needs positive length_ft and width_ft",
+            )
+        # 选定侧与"扩多少尺"必须同时在场才扩：只有扩张距离而不知道是哪一侧，
+        # 扩哪边是未定义的（旧存档的墙就没有 ``wall_side``）。缺一侧就只算墙
+        # 本身——少算一次伤害好过打到背对施法者的人。
+        side = str(area.get("wall_side") or "")
+        reach = float(int(area.get("wall_reach_ft", 0) or 0)) if side in WALL_SIDES else 0.0
+        if side == "left":
+            near, far = -(thickness / 2.0 + reach), thickness / 2.0
+        else:
+            near, far = -thickness / 2.0, thickness / 2.0 + reach
+        half = length / 2.0
+        return [
+            (ox + near * nx - half * ux, oy + near * ny - half * uy),
+            (ox + near * nx + half * ux, oy + near * ny + half * uy),
+            (ox + far * nx + half * ux, oy + far * ny + half * uy),
+            (ox + far * nx - half * ux, oy + far * ny - half * uy),
         ]
     length = float(int(area.get("length_ft", 0) or 0))
     width = float(int(area.get("width_ft", 0) or 0))
@@ -1282,3 +1450,50 @@ def require_area_placement(
                 "INVALID_AREA_DIRECTION", "direction_deg must be a finite number",
             )
     return point, direction
+
+
+def area_side(payload: Mapping[str, Any]) -> str | None:
+    """Which side of a wall the cast named, or ``None`` when it named none.
+
+    The reader, not the gate: ``require_area_side`` refuses the intent.  A value
+    outside ``WALL_SIDES`` reads as absent here for the same reason malformed
+    numbers do in ``area_placement`` -- the cast already passed the gate, and
+    turning an impossible side into a 500 on the resolution path is worse than
+    treating it as "not said".
+    """
+
+    raw = payload.get("wall_side")
+    return str(raw) if str(raw) in WALL_SIDES else None
+
+
+def require_area_side(
+    payload: Mapping[str, Any], effect: Mapping[str, Any],
+) -> str | None:
+    """Check the side a cast asked for, or refuse it.
+
+    Two refusals, and both are the #905 shape (a field that is accepted but read
+    by nobody): a spell with no wall taking ``wall_side``, and a wall taking a
+    side that is not one of two.  The second is not pedantry -- an unusable side
+    reads as "no side", and the geometry's fallback for that is the closed wall,
+    so the cast would quietly lose the side it paid for.
+
+    Absence is not an error: a wall declares its own default in content, and a
+    cast that says nothing gets exactly that.
+    """
+
+    raw = payload.get("wall_side")
+    declared = str(effect.get("wall_side") or "")
+    if raw is None:
+        return declared or None
+    side = str(raw)
+    if side not in WALL_SIDES:
+        raise SpatialError(
+            "INVALID_WALL_SIDE", "wall_side must be 'left' or 'right'",
+        )
+    if not declared:
+        raise SpatialError(
+            "WALL_SIDE_NOT_APPLICABLE",
+            "this area is not a wall, so it has no side to choose"
+            f" (shape={effect.get('shape')})",
+        )
+    return side

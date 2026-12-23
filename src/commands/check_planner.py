@@ -48,6 +48,12 @@ from src.engine.intent.locale_messages import locale_message
 from src.engine.language import localized_text
 from src.engine.modules import economy_state, progression_state, ruleset_runtime
 from src.engine.modules.check_modes import apply_grant
+from src.engine.state_mutation_legality import (
+    MAX_MUTATION_QTY,
+    MAX_RESOURCE_DELTA,
+    MAX_STATE_MUTATIONS,
+    MUTATION_KINDS,
+)
 from src.engine.world_events import MAX_ADVANCE_MINUTES
 from src.engine.world_legality import (
     MAX_ROUTE_HOPS,
@@ -57,6 +63,7 @@ from src.engine.world_legality import (
 from src.engine.world_state import project_visible_state
 from src.llm.parser import sanitize_narration
 from src.llm.tools import DICE_CHECKS_TOOL, DICE_CHECKS_TOOL_NAME, build_dice_checks_tool
+from src.localization.messages import t as _message_t
 from src.rules.rule_system import RuleSystem
 from src.tool_arguments import validate_arguments
 
@@ -269,6 +276,15 @@ def _label(
     })
 
 
+def _check_issue(instance: GameInstance, key: str, index: int) -> str:
+    return _message_t(
+        f"commands.check_planner.{key}",
+        getattr(instance, "language", "") or None,
+        index=index,
+        number=index + 1,
+    )
+
+
 def normalize_check_specs(
     instance: GameInstance,
     rule: RuleSystem | None,
@@ -286,23 +302,26 @@ def normalize_check_specs(
     dice_system = str(rule.dice_system if rule else "d20").lower()
     for index, raw in enumerate(raw_checks[:8]):
         if not isinstance(raw, dict):
-            errors.append(f"checks[{index}] 不是 object")
+            errors.append(_check_issue(instance, "not_object", index))
             continue
         uid = _match_player(instance, raw.get("player"))
-        if not uid or uid not in action_by_uid:
-            errors.append(f"checks[{index}] player 不存在或本轮未行动")
+        if not uid:
+            errors.append(_check_issue(instance, "player_unknown", index))
+            continue
+        if uid not in action_by_uid:
+            errors.append(_check_issue(instance, "player_not_submitted", index))
             continue
         if uid in seen_players:
-            errors.append(f"checks[{index}] 同一玩家每轮只允许一个主检定")
+            errors.append(_check_issue(instance, "duplicate_player", index))
             continue
         # 检定主体：默认行动玩家本人；模型显式委派 AI 队友时切换到队友角色卡。
         # 行动仍然挂回委派玩家（骰子由玩家掷，safety net 以 actor_uid 去重）。
         actor_kind_raw, actor_id = _match_actor(instance, raw.get("actor"))
         if raw.get("actor") and not actor_kind_raw:
-            errors.append(f"checks[{index}] actor 不存在或存在歧义")
+            errors.append(_check_issue(instance, "actor_unknown", index))
             continue
         if actor_kind_raw == "player" and actor_id != uid:
-            errors.append(f"checks[{index}] actor 与行动玩家不一致")
+            errors.append(_check_issue(instance, "actor_mismatch", index))
             continue
         is_companion = actor_kind_raw == "companion"
         actor_ref = f"{actor_kind_raw}:{actor_id}" if is_companion else f"player:{uid}"
@@ -376,13 +395,11 @@ def normalize_check_specs(
         if attribute and attribute not in sheet_attributes and not stat_key:
             attribute = ""
         if skill_input and not skill:
-            errors.append(f"checks[{index}] skill={skill_input!r} 不在角色卡中")
+            errors.append(_check_issue(instance, "skill_unknown", index))
             continue
         if dice_system == "d100":
             if not attribute and not skill:
-                errors.append(
-                    f"checks[{index}] attribute={attribute_input!r} 既不是当前属性也不是角色技能"
-                )
+                errors.append(_check_issue(instance, "attribute_or_skill_unknown", index))
                 continue
             if untrained_base is not None:
                 target = max(1, min(99, untrained_base))
@@ -392,12 +409,12 @@ def normalize_check_specs(
                 target = _d100_target(sheet, attribute, skill)
         else:
             if not attribute:
-                errors.append(f"checks[{index}] attribute={attribute_input!r} 不在当前规则或角色卡中")
+                errors.append(_check_issue(instance, "attribute_unknown", index))
                 continue
             try:
                 target = int(raw.get("target"))
             except (TypeError, ValueError):
-                errors.append(f"checks[{index}] target 无效")
+                errors.append(_check_issue(instance, "target_invalid", index))
                 continue
             # DC 硬上限由规则显式配置（默认 20），不从难度档位表反推：
             # 防止后期情境报出 25–30 的失控 DC 导致“只有自然 20 才成功”。
@@ -448,14 +465,14 @@ def normalize_check_specs(
         if kind == "attack" and not opponent_raw:
             opponent = find_action_opponent(instance, uid, action.get("text"))
         if opponent_raw and not opponent:
-            errors.append(f"checks[{index}] opponent 不存在")
+            errors.append(_check_issue(instance, "opponent_unknown", index))
             continue
         assistants: list[str] = []
         invalid_assistant = False
         for assistant in (raw.get("assist") or [])[:5]:
             assist_kind, assist_id = _match_actor(instance, assistant)
             if not assist_kind:
-                errors.append(f"checks[{index}] assist 包含不存在的玩家或队友")
+                errors.append(_check_issue(instance, "assist_unknown", index))
                 invalid_assistant = True
                 break
             # 玩家沿用 uid 兼容既有显示；队友用 companion:<id> 引用。
@@ -777,16 +794,19 @@ from src.commands.economy_planner import (
 
 def _unavailable_plan(
     instance: GameInstance, rule: RuleSystem | None, reason: str,
-    paid_tokens: int = 0,
+    paid_tokens: int = 0, *, errors: list[str] | None = None,
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], dict[str, Any]]:
     recovered_offers: list[dict[str, Any]] = []
     recovered_unpriced: list[dict[str, Any]] = []
     _recover_purchase_intents_from_player_actions(
         instance, rule, recovered_offers, recovered_unpriced,
     )
+    details = list(errors) if errors else [reason]
     return [], {
         "available": False,
-        "errors": [reason],
+        "error_code": reason,
+        "errors": details,
+        "error_details": details,
         # P3：被拒方案也是已计费调用——如实上报，实例侧用量不漏记。
         "total_tokens": max(0, int(paid_tokens or 0)),
         "economy_offers": recovered_offers,
@@ -861,6 +881,7 @@ async def plan_round_checks(
         include_companions=bool(_companion_roster(instance)),
         include_idea_roll=bool(rule and rule.idea_roll_attribute),
         include_difficulty_levels=bool(rule and rule.percentile_difficulty_levels),
+        include_state_mutations=not economy_only,
         economy_only=economy_only,
     )
     response = await llm_client.call_tools(
@@ -882,11 +903,12 @@ async def plan_round_checks(
     planned, errors = normalize_check_specs(instance, rule, raw_checks)
     if errors:
         return _unavailable_plan(instance, rule, "unresolvable_check",
-                                 _paid_tokens(response))
+                                 _paid_tokens(response), errors=errors)
     raw_economy_actions: list[Any] = []
     overreach_notes: list[dict[str, str]] = []
     world_requirements: list[dict[str, Any]] = []
     world_time_advance: dict[str, Any] | None = None
+    state_mutations: list[dict[str, Any]] = []
     # economy_actions 与 checks/overreach 独立解析：畸形/缺失只影响报价本身。
     try:
         economy = arguments.get("economy_actions")
@@ -961,6 +983,77 @@ async def plan_round_checks(
             "world_time_advance 解析失败，已忽略 (round=%d)",
             progression_state.round_value(instance), exc_info=True,
         )
+    # state_mutations 与 checks 独立解析：形状与花名册校验在此完成，真实背包/资源上下限与
+    # NPC 准入由 server 侧 state_mutation_legality 判定。畸形/缺失绝不波及检定规划。
+    try:
+        raw_mutations = arguments.get("state_mutations")
+        if isinstance(raw_mutations, list):
+            for item in raw_mutations[:MAX_STATE_MUTATIONS]:
+                if len(state_mutations) >= MAX_STATE_MUTATIONS:
+                    break
+                if not isinstance(item, dict):
+                    continue
+                kind = str(item.get("kind") or "").strip()
+                if kind not in MUTATION_KINDS:
+                    continue
+                entry: dict[str, Any] = {"kind": kind}
+                note = str(item.get("reason") or "").strip()[:160]
+                if note:
+                    entry["reason"] = note
+                if kind in ("inventory_consume", "inventory_add"):
+                    uid = _match_player(instance, item.get("player"))
+                    item_name = str(item.get("item") or "").strip()[:120]
+                    qty = item.get("quantity", 1)
+                    if not uid or not item_name or isinstance(qty, bool) or not isinstance(qty, int) or not (1 <= qty <= MAX_MUTATION_QTY):
+                        continue
+                    entry["player"] = uid
+                    entry["item"] = item_name
+                    entry["quantity"] = qty
+                elif kind == "resource_delta":
+                    uid = _match_player(instance, item.get("player"))
+                    resource = str(item.get("resource") or "").strip()[:64]
+                    delta = item.get("delta")
+                    if not uid or not resource or isinstance(delta, bool) or not isinstance(delta, int) or delta == 0 or abs(delta) > MAX_RESOURCE_DELTA:
+                        continue
+                    entry["player"] = uid
+                    entry["resource"] = resource
+                    entry["delta"] = delta
+                elif kind == "scene_change":
+                    scene = str(item.get("scene") or "").strip()[:200]
+                    if not scene:
+                        continue
+                    entry["scene"] = scene
+                elif kind == "quest_update":
+                    qname = str(item.get("quest_name") or "").strip()[:120]
+                    qstatus = str(item.get("quest_status") or "active").strip().lower()
+                    if not qname or qstatus not in ("active", "completed", "failed"):
+                        continue
+                    entry["quest_name"] = qname
+                    entry["quest_status"] = qstatus
+                    qdesc = str(item.get("quest_description") or "").strip()[:240]
+                    if qdesc:
+                        entry["quest_description"] = qdesc
+                elif kind == "npc_upsert":
+                    npc_name = str(item.get("npc_name") or "").strip()[:80]
+                    npc_rel = str(item.get("npc_relation") or "neutral").strip().lower()
+                    if not npc_name or npc_rel not in ("friendly", "neutral", "hostile", "boss"):
+                        continue
+                    entry["npc_name"] = npc_name
+                    entry["npc_relation"] = npc_rel
+                    npc_desc = str(item.get("npc_description") or "").strip()[:240]
+                    if npc_desc:
+                        entry["npc_description"] = npc_desc
+                elif kind == "memory_note":
+                    mem = str(item.get("memory_content") or "").strip()[:240]
+                    if not mem:
+                        continue
+                    entry["memory_content"] = mem
+                state_mutations.append(entry)
+    except Exception:
+        logger.warning(
+            "state_mutations parse skipped (round=%d)",
+            progression_state.round_value(instance), exc_info=True,
+        )
     planned = _merge_safety_net_checks(instance, rule, planned)
     planned = _apply_d20_assistance(instance, rule, planned)
     planned = _apply_granted_advantage_modes(instance, rule, planned)
@@ -974,6 +1067,7 @@ async def plan_round_checks(
         overreach_notes = []
         world_requirements = []
         world_time_advance = None
+        state_mutations = []
     economy_offers, economy_intents_unpriced, economy_errors = normalize_economy_actions(
         instance, raw_economy_actions, rule,
     )
@@ -1055,6 +1149,7 @@ async def plan_round_checks(
         "world_requirements": world_requirements,
         # 本轮经过的逻辑时间（模型提议，server 推进并结算到期事件）。
         "world_time_advance": world_time_advance,
+        "state_mutations": state_mutations,
         # 由调用方在过时检查通过后落库；这里不直接改动经济状态，
         # 否则创建提案推进的 revision 会让本轮规划被误判为过期。
         "economy_offers": economy_offers,

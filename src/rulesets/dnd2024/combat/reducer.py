@@ -37,6 +37,7 @@ from .reducer_health import (
 from .reducer_resources import MAX_TEMPORARY_SLOT_LEVEL, RESOURCE_HANDLERS
 from .reducer_spatial import SPATIAL_HANDLERS
 from .reducer_spatial import position_delta as _position_delta
+from .reducer_summons import SUMMON_HANDLERS
 from .reducer_turn import TURN_HANDLERS
 
 if TYPE_CHECKING:
@@ -115,6 +116,7 @@ EVENT_HANDLERS: dict[str, EventHandler] = _build_dispatch_table(
     CONDITION_HANDLERS,
     SPATIAL_HANDLERS,
     HEALTH_HANDLERS,
+    SUMMON_HANDLERS,
 )
 
 __all__ = [
@@ -177,7 +179,7 @@ class CombatReducerMixin:
         apply_temp_hp_change(snapshot, event)
 
     def _apply_hp_change(self, snapshot: dict[str, Any], event: dict[str, Any]) -> None:
-        apply_hp_change(snapshot, event)
+        apply_hp_change(snapshot, event, self.bundle)
 
     @staticmethod
     def _end_damage_conditions(

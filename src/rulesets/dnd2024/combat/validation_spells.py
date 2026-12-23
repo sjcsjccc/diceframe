@@ -11,12 +11,23 @@ from ..features.models import ClassFeatureError
 from ..features.resources import OVERCHANNEL_FEATURE_ID, OVERCHANNEL_OWNER, OVERCHANNEL_SPELL_CLASS, feature_usage_count
 from ..spells.metamagic import MetamagicError
 from ..character.primitives import ability_modifier
-from .primitives import slot_available, CombatIntentError
+from ..items.activation_spells import spell_reach
+from ..items.charges import charges_of
+from .primitives import designated_unaffected, slot_available, CombatIntentError
 from .check_modes import owned_mark, vision_codes
+from .environment import wall_cover_row
+from .spell_origin import resolve_spell_origin
+from .obscurement import actor_light_tier
 from .area_settlement import anchored_on_target
 from .effect_items import area_settles_at_cast, settlement_damage
-from .triggered_spells import free_cast_resource, hit_spell_decision
+from .action_adapter import spell_caster_level, spell_target_limit
+from .spell_shapes import Resolution, Side, Window, ZoneKind, shape_of
+from ..spells.casting import free_cast_resource
+from .invocation_effects import cast_route_refusal
 from . import apex, spatial
+from .teleport import has_teleport_passengers, validate_teleport_cast
+from .polymorph import carries_form_ref, validate_form_target
+from .summoning import has_summon_cast_input, validate_summon_cast
 
 
 class CombatValidationSpellsMixin:
@@ -39,6 +50,159 @@ class CombatValidationSpellsMixin:
         _distance: Any
         _potent_spellcasting_owner: Any
 
+    @staticmethod
+    def _downed_target_refusal(effect: Any, target: Any) -> str | None:
+        """Refusal for a 0-HP target, or ``None`` when the mode still helps.
+
+        Two rules share the predicate: stabilize requires a dying ally, and a
+        downed target accepts only the modes that still act on it.  Field
+        validation calls the same method, so out-of-combat casting cannot drift
+        from the combat verdict.
+        """
+
+        mode = str(effect.get("mode") or "")
+        conditions = target.get("conditions") or {}
+        if mode == "stabilize" and (
+            target.get("kind") != "player"
+            or int(target.get("hp", 0) or 0) > 0
+            or "stable" in conditions
+        ):
+            return "this spell requires a dying ally at 0 HP"
+        if int(target.get("hp", 0) or 0) <= 0 and mode not in {
+            "healing", "buff", "stabilize", "dispel", "revive",
+        }:
+            # 这不是第三份 `Side` 副本：`temp_hp` 与 `teleport` 都是友方
+            # （`Side.ALLY`）却对倒下的目标无意义，而 `dispel` 是 `ANY`。
+            # 这一格问的是"目标已倒地时这一族还起不起作用"，四格没有这一格。
+            return "spell target is not active"
+        return None
+
+    def _validate_item_charges(
+        self, maximum: int | None, charge_cost: int | None,
+        canonical: dict[str, Any], instance_id: str,
+    ) -> None:
+        """充能这一轴的三种失败：没声明价、没初始化、不够扣。
+
+        列表形状的 ``charge_cost`` 是**每条法术的**（0 = 不耗充能），所以
+        "有充能池但这一条免费"必须直接放行，而不是当成"没声明价格"。
+        """
+
+        if maximum is None:
+            if charge_cost:
+                raise CombatIntentError("item has no charges")
+            return
+        if charge_cost is None:
+            raise CombatIntentError("charged item activation requires charge_cost")
+        current = charges_of(canonical, instance_id)
+        if current is None:
+            raise CombatIntentError("item charges are not initialized")
+        if current < int(charge_cost):
+            raise CombatIntentError("not enough charges")
+
+    def _validate_item_spell_target(
+        self, instance: Any, combat: dict[str, Any], actor: dict[str, Any],
+        target_id: str, entry: dict[str, Any], intent: dict[str, Any] | None = None,
+    ) -> None:
+        """An item casting a spell reaches as far as the spell, not as a hand.
+
+        射程来自**这一条法术**的目录条目，而不是物品：同一根法杖上
+        ``dispel_magic`` 够 120 尺、``light`` 只够触碰到的人，物品写一个数就会
+        让其中一条撒谎。没有整数 ``range`` 的法术不能远程瞄准——fail closed，
+        而不是替数据编一个射程。目标规则与 ``_validate_spell`` 共用同一行校验：
+        物品施法不是绕过阵营、掩体或倒地判据的第二条通道。
+        """
+
+        automation = self.catalog.spell_effects.get(str(entry["spell"]))
+        if not isinstance(automation, dict):
+            raise CombatIntentError("spell is not deterministically automated yet")
+        maximum = spell_reach(automation)
+        if maximum is None:
+            raise CombatIntentError("this spell declares no range")
+        self._validate_spell_target_row(
+            instance, combat, actor, target_id, automation, shape_of(automation),
+            maximum=maximum, intent=intent,
+        )
+
+    def _validate_spell_target_row(
+        self, instance: Any, combat: dict[str, Any], actor: dict[str, Any],
+        target_id: str, effect: dict[str, Any], shape: Any, *,
+        maximum: int | None, space_id: str = "",
+        observer: dict[str, Any] | None = None,
+        intent: dict[str, Any] | None = None,
+    ) -> None:
+        """Every per-target rule of a spell, shared by ``cast_spell`` and items.
+
+        ``maximum`` is the effective range in feet, or ``None`` for windows
+        that never check range (``ON_HIT``).  Moving the loop body here keeps
+        one copy of the wall / side / scope / downed / range judgements.
+        ``space_id`` is the casting space (Gaze of Two Minds); a self-scoped
+        spell still targets and measures from the caster.
+        """
+
+        caster_id = str(actor["actor_id"])
+        anchor_id = caster_id if effect.get("target_scope") == "self" else (space_id or caster_id)
+        target = self._actor_view(instance, combat, target_id)
+        actor_side = str(actor.get("side") or "")
+        target_side = str(target.get("side") or "")
+        if wall_cover_row(combat, anchor_id, target_id) is not None:
+            # 墙对攻击与法术是同一条判据：Total Cover 的原文就是"不能被
+            # 直接指定为目标"，而绝大多数法术要求"你能看见的一个生物"。
+            # 区域法术不在这里——它选的是源点，能不能铺过去属于 E3。
+            raise CombatIntentError("a wall blocks the line to that target")
+        if shape.side is Side.ALLY:
+            if target_side != actor_side:
+                raise CombatIntentError("healing and beneficial spells require an allied target")
+            if effect["mode"] == "revive":
+                if target["kind"] != "player":
+                    raise CombatIntentError("revive spells target players only")
+                if "dead" not in target.get("conditions", {}):
+                    raise CombatIntentError("revive spells require a dead target")
+            elif "dead" in target.get("conditions", {}):
+                raise CombatIntentError("dead targets require a resurrection effect")
+        elif target_side == actor_side and not (
+            # 旧集合是 `{dispel, obscuring_zone}`：前者谁都不挑（`Side.ANY`），
+            # 后者不区分敌我（区域只借目标坐标定圆心）。其余分辨率一律要求
+            # 敌对目标。
+            shape.side is Side.ANY or shape.zone is ZoneKind.OBSCURING
+        ):
+            # 区域法术只借用目标所在的坐标来定圆心，不区分敌我：
+            # 一团雾盖住自己也盖住敌人。
+            raise CombatIntentError("offensive spells require a hostile target")
+        if effect.get("target_scope") == "self" and target_id != str(actor["actor_id"]):
+            # 声明式 Self 约束：内容声明什么，这里就只校验什么，
+            # 不再为具体法术 mode 复制特判。
+            raise CombatIntentError("this spell can only target the caster")
+        if effect["mode"] == "dispel" and "dead" in target.get("conditions", {}):
+            # 解除魔法可对任意阵营，但死亡目标不在"生物"范围内。
+            raise CombatIntentError("dead targets cannot be dispelled")
+        downed_refusal = self._downed_target_refusal(effect, target)
+        if downed_refusal is not None:
+            raise CombatIntentError(downed_refusal)
+        allowed_types = effect.get("target_creature_types")
+        if allowed_types and str(target.get("creature_type") or "") not in allowed_types:
+            raise CombatIntentError("the spell target's creature type is not eligible")
+        if maximum is not None:
+            self._require_range(combat, anchor_id, target_id, maximum)
+        if effect.get("marks_target") and not self._spell_target_visible(
+            instance, combat, actor, target, observer=observer,
+        ):
+            # 只有"你能看见的一个生物"才能被标记；不可见目标在 30 尺内
+            # 被 Blindsight 覆盖时算看得见，这正是 Feral Senses 的作用点。
+            raise CombatIntentError("you cannot see the creature you are marking")
+        if shape.form_target:
+            validate_form_target(
+                self, instance, combat, actor, target_id, effect, intent or {},
+            )
+        if shape.summon_target:
+            validate_summon_cast(
+                self, instance, combat, actor, effect, intent or {},
+                range_ft=int(effect.get("range") or 0),
+            )
+        if "temp_hp" in effect and target.get("kind") in {"summon"}:
+            raise CombatIntentError(
+                "a summoned creature cannot gain temporary hit points"
+            )
+
     def _validate_metamagic(
         self, intent: dict[str, Any], actor: dict[str, Any],
         spell: dict[str, Any], effect: dict[str, Any], combat: dict[str, Any],
@@ -52,7 +216,9 @@ class CombatValidationSpellsMixin:
 
         if not (intent.get("metamagic") or []):
             return
-        if effect.get("mode") == "triggered_damage":
+        # 只有"命中触发"这一格会被拒：反应防御走的是挨打窗口，不在本方法的
+        # 管辖里，写成 `window is not CAST` 会顺手把它也拒掉——那是另一个改动。
+        if shape_of(effect).window is Window.ON_HIT:
             # 触发型法术（至圣斩等）走另一条结算路径，不经过 _spell_events 的
             # 效果处理；接受超魔只会"扣了点、什么也没改"，所以直接拒绝。
             raise CombatIntentError("metamagic cannot modify a triggered spell")
@@ -66,7 +232,7 @@ class CombatValidationSpellsMixin:
             )
         except MetamagicError as exc:
             raise CombatIntentError(str(exc)) from None
-        if effect.get("mode") == "area":
+        if shape_of(effect).zone is ZoneKind.SETTLED:
             # 瞬时区域在施放里就地结算：`cast_area_events` 把这次施放的 intent
             # 与超魔计划一起交给结算，所以 Empowered / Overchannel 真的会发生
             # （结算用同一棵伤害树、同一个掷骰函数，而且只掷一次）。
@@ -219,13 +385,158 @@ class CombatValidationSpellsMixin:
             raise CombatIntentError("no invocation can push with a spell here")
         if not self.features.owns_binding(character, carrier.id, spell_ref):
             raise CombatIntentError("that invocation is not bound to this cantrip")
-        if str(effect.get("mode") or "") != "spell_attack":
+        if shape_of(effect).resolution is not Resolution.ATTACK:
             raise CombatIntentError("this invocation needs a cantrip with an attack roll")
         cap = int(carrier.parameters.get("invocation_push_distance_ft", 0) or 0)
         if raw > cap:
             raise CombatIntentError(
                 f"this invocation can push at most {cap} feet"
             )
+
+    def _validate_spell_unaffected(
+        self, instance: Any, combat: dict[str, Any], effect: dict[str, Any],
+        target_ids: list[str], unaffected: list[str],
+    ) -> None:
+        if unaffected and not effect.get("designates_unaffected"):
+            raise CombatIntentError(
+                "this spell does not designate unaffected creatures"
+            )
+        if effect.get("designates_unaffected") and target_ids:
+            raise CombatIntentError(
+                "designate unaffected creatures with unaffected_ids, not target_ids"
+            )
+        for unaffected_id in unaffected:
+            self._actor_view(instance, combat, unaffected_id)
+
+    def _validate_spell_targets(
+        self, instance: Any, combat: dict[str, Any], actor: dict[str, Any],
+        intent: dict[str, Any], *, spell_ref: str, spell: dict[str, Any],
+        effect: dict[str, Any], shape: Any, slot_level: int,
+        target_ids: list[str], origin: Any,
+        character_level: int = 1, plan: Any = None,
+    ) -> None:
+        # 目标数只有一份公式：戏法按角色等级多束，其余按升环与 Twinned
+        # 加目标；校验与投影（面板/探索/野外）共用 `spell_target_limit`。
+        required_count = spell_target_limit(
+            effect, spell, slot_level,
+            character_level=character_level,
+            twinned=bool(plan is not None and plan.has("twinned_spell")),
+        )
+        has_duplicates = len(set(target_ids)) != len(target_ids)
+        # 几何字段只属于"由几何决定覆盖"的法术。别的模式收到它们会被**静默
+        # 忽略**（遮蔽区那条路根本不把 intent 交给几何），而"接受了却没生效"
+        # 正是这个仓库反复要消灭的形态——所以宁可拒绝，并说清还没接。
+        has_point, has_direction = spatial.has_placement_input(intent)
+        if has_point or has_direction:
+            # 收落点的只有 `SETTLED` 那一格：`OBSCURING` 还没接（说清"以后
+            # 再接"，不假装收下），其余分辨率连几何都不该收到。
+            if shape.zone is ZoneKind.OBSCURING:
+                raise CombatIntentError(
+                    "point placement is not wired for obscuring zones yet:"
+                    " accept it later, or send no area_origin"
+                )
+            if shape.zone is not ZoneKind.SETTLED:
+                raise CombatIntentError(
+                    f"only area spells take a placement ({effect['mode']} does not)"
+                )
+        if shape.zone is ZoneKind.SETTLED:
+            for rule in effect.get("settlements") or ():
+                cap = rule.get("max_targets") if isinstance(rule, dict) else None
+                if (
+                    isinstance(cap, int) and not isinstance(cap, bool) and cap > 0
+                    and str(rule.get("subject") or "") == "chosen"
+                    and len(target_ids) > cap
+                ):
+                    raise CombatIntentError(
+                        f"this spell affects at most {cap} chosen targets"
+                    )
+            # 区域法术的受影响者由几何决定，所以不再要求 1..N 个目标；但
+            # `target_ids` 仍保留：`subject: chosen`（sleep 的 "of your choice"）
+            # 要的就是"区域内、且被选中"的那几个人。
+            if str(effect.get("origin_mode") or "center") == "face" and target_ids:
+                # 贴面立方的源点就在施法者身上（"originating from you"）。报几个
+                # 目标进来，`area_from_intent` 会拿第一个当锚点，把立方挪到别人
+                # 脚下——同一个法术在两种写法下覆盖不同的人。所以在意图层就拒绝，
+                # 而不是在几何层悄悄改回施法者。
+                raise CombatIntentError(
+                    "a cube that originates from you takes no targets:"
+                    " it is anchored on the caster"
+                )
+            # 放置与朝向都问 `spatial`：几何问题只有一个答案，而且"意图里哪些
+            # 字段是几何、它们的合法域是什么"也该由它回答。这里只负责把它的
+            # 拒绝翻译成意图错误（进 CombatIntentError 才会在扣槽之前报）。
+            #
+            # 源点固定在施法者身上、**没有顶点可选**的形状先判：贴面立方的源点
+            # **就是**施法者贴面那条边，自身居中的球/柱源点是格心。给落点等于
+            # 悄悄把它挪走。这条要排在射程/边界之前，否则一个越界的落点会得到
+            # "超出射程"这种让人以为"改近一点就行"的理由。
+            #
+            # 锥与线是这条例外的**唯一**一族：它们的顶点本来就落在 footprint 的
+            # 边中点或角上，客户端指定具体是哪一个不算挪走源点——
+            # `require_turned_apex` 会把落点锁死到那 8 个顶点，并拒绝张得开到自己
+            # 格子的配对（S0-GEO6 D1）。
+            if (
+                has_point
+                and not anchored_on_target(effect)
+                and not apex.needs_point_apex(effect)
+            ):
+                raise CombatIntentError(
+                    "an area that originates from you cannot be placed elsewhere"
+                )
+            try:
+                _point, direction = spatial.require_area_placement(
+                    combat, origin.space_id, intent,
+                    int(effect.get("range") or 0),
+                )
+                # 转向形状的落点还要过"它是不是施法者 footprint 的顶点、会不会
+                # 张开到自己格子"这两关。放在这里而不是 `spatial` 里，是因为
+                # `apex` 复用 `spatial` 的几何基元——反向导入会成环，而架构审计
+                # 把函数内导入也算进依赖图（S0-GEO6 §4）。
+                apex.require_turned_apex(
+                    combat, origin.space_id, effect, _point, direction,
+                )
+                # 「哪一侧」是墙自己的自由度，与落点、朝向并列，也在这里拒绝：
+                # 一个非墙法术收到侧、或墙收到一个不是 left/right 的值，都要在
+                # 扣槽之前说清，而不是留到结算时按缺省把伤害打到另一面。
+                spatial.require_area_side(intent, effect)
+            except spatial.SpatialError as exc:
+                raise CombatIntentError(str(exc)) from None
+            # 需要朝向的是"会转的东西"：贴面立方从一条边展开，锥与线从源点张开。
+            # 居中的球/立方/圆柱不转，给了方向也没意义，所以不要求。这张表只有
+            # `apex.needs_direction` 一份——面板的 `area_aim` 也读它。
+            if apex.needs_direction(effect) and direction is None and spatial.is_grid(combat):
+                # 棋盘上不知道朝哪边，区域就覆盖不了任何一格。几何层会抛
+                # MISSING_AREA_DIRECTION，但那是施放之后的内部错误；在这里拒绝
+                # 才能在扣槽之前说清"缺什么"。
+                raise CombatIntentError(
+                    "an area that turns needs direction_deg on a board"
+                )
+        elif not target_ids or len(target_ids) > required_count or (
+            has_duplicates and not effect.get("repeat_targets")
+        ):
+            raise CombatIntentError(f"spell requires 1 to {required_count} unique targets")
+        self._validate_repelling_blast(actor, intent, spell_ref, effect)
+        maximum = (
+            None if shape.window is Window.ON_HIT
+            # 射程是特性可能改写过的值（德鲁伊 15 的元素之怒），不是目录原文。
+            else self._spell_effective_range(actor, spell, effect, plan)
+        )
+        for target_id in target_ids:
+            self._validate_spell_target_row(
+                instance, combat, actor, target_id, effect, shape,
+                maximum=maximum, space_id=origin.space_id,
+                observer=origin.observer, intent=intent,
+            )
+        self._validate_cantrip_temp_hp_target(instance, combat, intent, actor, spell, effect)
+        damage_choices = effect.get("damage_type_choice")
+        if damage_choices and intent.get("damage_type") not in damage_choices:
+            raise CombatIntentError("spell damage_type choice is required")
+        resist_choices = effect.get("resist_choice")
+        if resist_choices:
+            if intent.get("resist_type") not in resist_choices:
+                raise CombatIntentError("spell resist_type choice is required")
+        elif intent.get("resist_type") is not None:
+            raise CombatIntentError("this spell does not take a resist_type")
 
     def _validate_spell(
         self, instance: Any, combat: dict[str, Any], intent: dict[str, Any],
@@ -237,6 +548,7 @@ class CombatValidationSpellsMixin:
             raise CombatIntentError("you cannot cast spells while raging")
         if bool((actor.get("armor_training") or {}).get("untrained_armor_worn")):
             raise CombatIntentError("armor you are not trained in blocks spellcasting")
+        origin = resolve_spell_origin(self, instance, combat, actor, intent)
         spell_ref = str(intent.get("spell_ref") or "")
         spell = self.spells.get(spell_ref)
         effect = self.catalog.spell_effects.get(spell_ref.removeprefix("spell:"))
@@ -244,26 +556,30 @@ class CombatValidationSpellsMixin:
             raise CombatIntentError("spell is not deterministically automated yet")
         if spell_ref not in actor["spell_refs"]:
             raise CombatIntentError("spell is not prepared or known by the actor")
+        # 后面每一条判断都问形状，不再比 mode 字面量：分辨率、窗口、区域种类
+        # 各是 `spell_shapes` 的一格，抄错在这里是 AttributeError 而不是
+        # 静默落到下一个分支。
+        shape = shape_of(effect)
         self._validate_metamagic(intent, actor, spell, effect, combat)
-        if effect["mode"] == "reaction_defense":
+        if shape.window is Window.ON_BEING_HIT:
             raise CombatIntentError("this spell is cast as a reaction when you are hit")
         error = validate_uses(
             self.features, self._feature_character(actor), intent, "cast_spell",
-            attack_roll=effect["mode"] == "spell_attack",
+            attack_roll=shape.resolution is Resolution.ATTACK,
         )
         if error:
             raise CombatIntentError(error)
-        trigger = hit_spell_decision(combat, actor["actor_id"])
-        if effect["mode"] == "triggered_damage" and trigger is None:
-            raise CombatIntentError("this spell requires a pending melee hit")
-        if trigger is not None and effect["mode"] != "triggered_damage":
-            raise CombatIntentError("resolve the melee hit spell decision first")
+        if shape.window is Window.ON_HIT:
+            # 命中触发法术只在命中触发窗口里选择，不能经 cast_spell 直施。
+            raise CombatIntentError(
+                "triggered spells are chosen in the hit trigger window"
+            )
         if intent.get("retarget_mark"):
             # 转移标记是一次独立的声明：它复用同一个法术实例，因此不走
             # 施法成本、目标数量与免费次数那一整套。
             self._validate_mark_retarget(instance, combat, intent, actor, economy, effect)
             return
-        if intent.get("spend_luck") and effect["mode"] != "spell_attack":
+        if intent.get("spend_luck") and shape.resolution is not Resolution.ATTACK:
             raise CombatIntentError("spend_luck requires a spell attack roll")
         self._validate_lucky_spend(instance, intent, actor)
         plan = self._metamagic_plan(
@@ -308,162 +624,29 @@ class CombatValidationSpellsMixin:
         target_ids: list[str] = [
             str(item or "") for item in target_values if str(item or "")
         ]
-        required_count = int(effect.get("target_count", 1) or 1)
-        upcast_targets = int(effect.get("upcast_target_count", 0) or 0)
-        if not upcast_targets and bool(effect.get("upcast_target_bonus")):
-            # 数据里"可升环多选一个目标"有两种写法：布尔标记只说明"每升一环
-            # 多一个目标"，等价于 count=1。
-            upcast_targets = 1
-        if upcast_targets:
-            required_count += upcast_targets * max(0, slot_level - int(spell["level"]))
-        if plan is not None and plan.has("twinned_spell") and upcast_targets:
-            # Twinned Spell 把法术的**有效环阶** +1：多出来的一个目标不花更高
-            # 的槽，槽位仍按原环阶结算。
-            required_count += upcast_targets
-        has_duplicates = len(set(target_ids)) != len(target_ids)
-        # 几何字段只属于"由几何决定覆盖"的法术。别的模式收到它们会被**静默
-        # 忽略**（遮蔽区那条路根本不把 intent 交给几何），而"接受了却没生效"
-        # 正是这个仓库反复要消灭的形态——所以宁可拒绝，并说清还没接。
-        has_point, has_direction = spatial.has_placement_input(intent)
-        if has_point or has_direction:
-            placement_mode = str(effect.get("mode") or "")
-            if placement_mode == "obscuring_zone":
-                raise CombatIntentError(
-                    "point placement is not wired for obscuring zones yet:"
-                    " accept it later, or send no area_origin"
-                )
-            if placement_mode != "area":
-                raise CombatIntentError(
-                    f"only area spells take a placement ({placement_mode} does not)"
-                )
-        if effect.get("mode") == "area":
-            # 区域法术的受影响者由几何决定，所以不再要求 1..N 个目标；但
-            # `target_ids` 仍保留：`subject: chosen`（sleep 的 "of your choice"）
-            # 要的就是"区域内、且被选中"的那几个人。
-            if str(effect.get("origin_mode") or "center") == "face" and target_ids:
-                # 贴面立方的源点就在施法者身上（"originating from you"）。报几个
-                # 目标进来，`area_from_intent` 会拿第一个当锚点，把立方挪到别人
-                # 脚下——同一个法术在两种写法下覆盖不同的人。所以在意图层就拒绝，
-                # 而不是在几何层悄悄改回施法者。
-                raise CombatIntentError(
-                    "a cube that originates from you takes no targets:"
-                    " it is anchored on the caster"
-                )
-            # 放置与朝向都问 `spatial`：几何问题只有一个答案，而且"意图里哪些
-            # 字段是几何、它们的合法域是什么"也该由它回答。这里只负责把它的
-            # 拒绝翻译成意图错误（进 CombatIntentError 才会在扣槽之前报）。
-            #
-            # 源点固定在施法者身上、**没有顶点可选**的形状先判：贴面立方的源点
-            # **就是**施法者贴面那条边，自身居中的球/柱源点是格心。给落点等于
-            # 悄悄把它挪走。这条要排在射程/边界之前，否则一个越界的落点会得到
-            # "超出射程"这种让人以为"改近一点就行"的理由。
-            #
-            # 锥与线是这条例外的**唯一**一族：它们的顶点本来就落在 footprint 的
-            # 边中点或角上，客户端指定具体是哪一个不算挪走源点——
-            # `require_turned_apex` 会把落点锁死到那 8 个顶点，并拒绝张得开到自己
-            # 格子的配对（S0-GEO6 D1）。
-            if (
-                has_point
-                and not anchored_on_target(effect)
-                and not apex.needs_point_apex(effect)
-            ):
-                raise CombatIntentError(
-                    "an area that originates from you cannot be placed elsewhere"
-                )
-            try:
-                _point, direction = spatial.require_area_placement(
-                    combat, str(actor["actor_id"]), intent,
-                    int(effect.get("range") or 0),
-                )
-                # 转向形状的落点还要过"它是不是施法者 footprint 的顶点、会不会
-                # 张开到自己格子"这两关。放在这里而不是 `spatial` 里，是因为
-                # `apex` 复用 `spatial` 的几何基元——反向导入会成环，而架构审计
-                # 把函数内导入也算进依赖图（S0-GEO6 §4）。
-                apex.require_turned_apex(
-                    combat, str(actor["actor_id"]), effect, _point, direction,
-                )
-            except spatial.SpatialError as exc:
-                raise CombatIntentError(str(exc)) from None
-            # 需要朝向的是"会转的东西"：贴面立方从一条边展开，锥与线从源点张开。
-            # 居中的球/立方/圆柱不转，给了方向也没意义，所以不要求。这张表只有
-            # `apex.needs_direction` 一份——面板的 `area_aim` 也读它。
-            if apex.needs_direction(effect) and direction is None and spatial.is_grid(combat):
-                # 棋盘上不知道朝哪边，区域就覆盖不了任何一格。几何层会抛
-                # MISSING_AREA_DIRECTION，但那是施放之后的内部错误；在这里拒绝
-                # 才能在扣槽之前说清"缺什么"。
-                raise CombatIntentError(
-                    "an area that turns needs direction_deg on a board"
-                )
-        elif not target_ids or len(target_ids) > required_count or (
-            has_duplicates and not effect.get("repeat_targets")
-        ):
-            raise CombatIntentError(f"spell requires 1 to {required_count} unique targets")
-        if effect["mode"] == "triggered_damage" and target_ids != [trigger["target_id"]]:
-            raise CombatIntentError("this spell must target the creature hit by the melee attack")
-        self._validate_repelling_blast(actor, intent, spell_ref, effect)
-        for target_id in target_ids:
-            target = self._actor_view(instance, combat, target_id)
-            actor_side = str(actor.get("side") or "")
-            target_side = str(target.get("side") or "")
-            if effect["mode"] in {
-                "healing", "buff", "stabilize", "temp_hp", "teleport", "revive",
-            }:
-                if target_side != actor_side:
-                    raise CombatIntentError("healing and beneficial spells require an allied target")
-                if effect["mode"] == "revive":
-                    if target["kind"] != "player":
-                        raise CombatIntentError("revive spells target players only")
-                    if "dead" not in target.get("conditions", {}):
-                        raise CombatIntentError("revive spells require a dead target")
-                elif "dead" in target.get("conditions", {}):
-                    raise CombatIntentError("dead targets require a resurrection effect")
-            elif target_side == actor_side and effect["mode"] not in {
-                "dispel", "obscuring_zone",
-            }:
-                # 区域法术只借用目标所在的坐标来定圆心，不区分敌我：
-                # 一团雾盖住自己也盖住敌人。
-                raise CombatIntentError("offensive spells require a hostile target")
-            if effect.get("target_scope") == "self" and target_id != str(actor["actor_id"]):
-                # 声明式 Self 约束：内容声明什么，这里就只校验什么，
-                # 不再为具体法术 mode 复制特判。
-                raise CombatIntentError("this spell can only target the caster")
-            if effect["mode"] == "dispel" and "dead" in target.get("conditions", {}):
-                # 解除魔法可对任意阵营，但死亡目标不在"生物"范围内。
-                raise CombatIntentError("dead targets cannot be dispelled")
-            if effect["mode"] == "stabilize" and (
-                target["kind"] != "player" or target["hp"] > 0
-                or "stable" in target.get("conditions", {})
-            ):
-                raise CombatIntentError("this spell requires a dying ally at 0 HP")
-            if target["hp"] <= 0 and effect["mode"] not in {
-                "healing", "buff", "stabilize", "dispel", "revive",
-            }:
-                raise CombatIntentError("spell target is not active")
-            allowed_types = effect.get("target_creature_types")
-            if allowed_types and str(target.get("creature_type") or "") not in allowed_types:
-                raise CombatIntentError("the spell target's creature type is not eligible")
-            if effect["mode"] != "triggered_damage":
-                # 射程是特性可能改写过的值（德鲁伊 15 的元素之怒），不是目录原文。
-                self._require_range(
-                    combat, actor["actor_id"], target_id,
-                    self._spell_effective_range(actor, spell, effect, plan),
-                )
-            if effect.get("marks_target") and not self._spell_target_visible(
-                instance, combat, actor, target,
-            ):
-                # 只有"你能看见的一个生物"才能被标记；不可见目标在 30 尺内
-                # 被 Blindsight 覆盖时算看得见，这正是 Feral Senses 的作用点。
-                raise CombatIntentError("you cannot see the creature you are marking")
-        self._validate_cantrip_temp_hp_target(instance, combat, intent, actor, spell, effect)
-        damage_choices = effect.get("damage_type_choice")
-        if damage_choices and intent.get("damage_type") not in damage_choices:
-            raise CombatIntentError("spell damage_type choice is required")
-        resist_choices = effect.get("resist_choice")
-        if resist_choices:
-            if intent.get("resist_type") not in resist_choices:
-                raise CombatIntentError("spell resist_type choice is required")
-        elif intent.get("resist_type") is not None:
-            raise CombatIntentError("this spell does not take a resist_type")
+        # 施放时指定"不受影响"的生物（Spirit Guardians）走自己的一列，不与
+        # `target_ids` 混用：后者是"打谁/选谁"，而这里选的是"放过谁"。只有
+        # 数据显式声明 `designates_unaffected` 的区域法术才收这个键。
+        unaffected = designated_unaffected(intent)
+        self._validate_spell_unaffected(instance, combat, effect, target_ids, unaffected)
+        # 免槽行让法术"可以施放"，不等于学会了它（Armor of Shadows 的 Mage
+        # Armor 只能免费放，且自限挂在**支付这次施法的**免槽行上，不挂在共用
+        # 的法术效果上）。
+        refusal = cast_route_refusal(
+            self.features, self._feature_character(actor), actor, slot_level,
+            spell_ref, free_cast_resource(actor, spell_ref, int(spell["level"])),
+            target_ids, str(actor["actor_id"]),
+            light_tier=actor_light_tier(combat, str(actor["actor_id"])),
+        )
+        if refusal:
+            raise CombatIntentError(refusal)
+        self._validate_spell_targets(
+            instance, combat, actor, intent, spell_ref=spell_ref, spell=spell,
+            effect=effect, shape=shape, slot_level=slot_level,
+            target_ids=target_ids, origin=origin,
+            character_level=spell_caster_level(actor),
+            plan=plan,
+        )
         maximise = intent.get("overchannel")
         if maximise is not None and not isinstance(maximise, bool):
             raise CombatIntentError("overchannel must be a boolean")
@@ -476,11 +659,15 @@ class CombatValidationSpellsMixin:
             # 列表归属来自官方目录的 `class_refs`；学派不是门槛。
             if OVERCHANNEL_SPELL_CLASS not in spell["class_refs"]:
                 raise CombatIntentError("overchannel only applies to Wizard spells")
+            # 这一格仍按 mode 名判：它问的不是"怎么定结果"，而是"取满"这条
+            # 专有规则允许哪几族（`triggered_damage` 也有 damage 键，但"取满"
+            # 是那一次施放买的东西，触发窗口里没有这一次施放）。改成
+            # resolution 会把触发型放进来。
             if effect["mode"] not in {
                 "spell_attack", "saving_throw", "automatic_damage", "area",
             } or not (effect.get("damage") or settlement_damage(effect)):
                 raise CombatIntentError("this spell does not deal damage")
-            if effect["mode"] == "area" and not area_settles_at_cast(effect):
+            if shape.zone is ZoneKind.SETTLED and not area_settles_at_cast(effect):
                 # 区域只在施放当下掷一次伤害；之后每一次触发掷的是同一个法术
                 # 实例的新一次伤害，而"取满"是那一次施放买的东西。
                 raise CombatIntentError(
@@ -501,29 +688,31 @@ class CombatValidationSpellsMixin:
                 )
             except ClassFeatureError as exc:
                 raise CombatIntentError(str(exc)) from exc
+        if carries_form_ref(intent) and not (shape.form_target or shape.summon_target):
+            raise CombatIntentError("this spell does not change shape")
         if effect["mode"] == "teleport":
-            if spatial.is_grid(combat):
-                # Grid teleport names its destination cell; theatre keeps the
-                # signed one-dimensional distance it has always used.
-                try:
-                    spatial.teleport_target_cell(
-                        combat, str(actor["actor_id"]), intent,
-                        range_ft=int(effect["range"]),
-                    )
-                except spatial.SpatialError as exc:
-                    raise CombatIntentError(str(exc)) from exc
-            else:
-                distance = intent.get("teleport_distance")
-                if isinstance(distance, bool) or not isinstance(distance, int) or distance == 0:
-                    raise CombatIntentError("teleport distance must be a non-zero integer")
-                if abs(distance) > int(effect["range"]):
-                    raise CombatIntentError("teleport distance exceeds the spell range")
+            # One plan answers validation and settlement: destination/range,
+            # companions and the blocked-landing rule cannot drift apart.
+            try:
+                validate_teleport_cast(
+                    combat, actor, effect, intent,
+                    range_ft=int(effect["range"]),
+                    origin_space_id=origin.space_id,
+                    view_of=lambda target: self._actor_view(instance, combat, target),
+                )
+            except spatial.SpatialError as exc:
+                raise CombatIntentError(str(exc)) from exc
         elif intent.get("teleport_distance") is not None:
             raise CombatIntentError("teleport distance is not valid for this spell")
+        elif has_teleport_passengers(intent):
+            raise CombatIntentError("teleport passengers is not valid for this spell")
+        if has_summon_cast_input(intent) and not shape.summon_target:
+            raise CombatIntentError("this spell does not summon")
 
     def _spell_target_visible(
         self, instance: Any, combat: dict[str, Any],
         actor: dict[str, Any], target: dict[str, Any],
+        *, observer: dict[str, Any] | None = None,
     ) -> bool:
         """Whether the caster can see this creature right now.
 
@@ -531,7 +720,8 @@ class CombatValidationSpellsMixin:
         hide it from *me*".  The registry owns the second half -- the negations
         that cancel ``invisible`` -- so this method asks the same list the
         attack matrix asks, at this distance, instead of inventing a second
-        rule for spell targeting.
+        rule for spell targeting.  ``observer`` is who perceives right now
+        (the linked creature under Gaze of Two Minds).
         """
 
         target_conditions = target.get("conditions") or {}
@@ -542,10 +732,11 @@ class CombatValidationSpellsMixin:
             (self.catalog.conditions.get("invisible") or {}).get("attack_modes") or []
         ):
             negations.update(str(code) for code in declaration.get("negated_by") or [])
+        viewer = observer or actor
         distance = self._distance(
-            combat, str(actor["actor_id"]), str(target["actor_id"]),
+            combat, str(viewer["actor_id"]), str(target["actor_id"]),
         )
-        return bool(negations & vision_codes(self, actor, distance=distance))
+        return bool(negations & vision_codes(self, viewer, distance=distance))
 
     def _validate_mark_retarget(
         self, instance: Any, combat: dict[str, Any], intent: dict[str, Any],

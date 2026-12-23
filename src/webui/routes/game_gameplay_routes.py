@@ -15,7 +15,6 @@ from src.webui.services._common import is_game_gm
 from src.webui.viewer import viewer_for
 
 logger = logging.getLogger("trpg")
-from src.webui.services._common import is_game_gm
 from src.webui.routes.game_route_common import (
     _broadcast_combat_change,
     _broadcast_ruleset_change,
@@ -299,7 +298,10 @@ def _ruleset_gameplay_status(result: dict) -> int:
         return 409
     if code in {
         "SESSION_ZERO_REQUIRED", "COMBAT_ACTION_REQUIRED", "ROUND_PROCESSING",
-        "REWRITE_IN_PROGRESS", "STALE_RUN",
+        "REWRITE_IN_PROGRESS", "STALE_RUN", "RULESET_STATE_UNWRITABLE",
+        # 旅行申请是"当前这一程"，与上面几条同性质：状态已经不是客户端以为的
+        # 那一个，重试要基于新状态，不是同一条请求。
+        "TRAVEL_REQUEST_PENDING", "NO_TRAVEL_REQUEST", "STALE_TRAVEL_REQUEST",
     }:
         return 409
     if code == "LLM_NOT_CONFIGURED":
@@ -373,6 +375,134 @@ async def api_ruleset_submit_intent(request: web.Request) -> web.Response:
     )
     await _broadcast_ruleset_change(request, game_key, result)
     return web.json_response(result, status=_ruleset_gameplay_status(result))
+
+
+async def api_ruleset_travel_options(request: web.Request) -> web.Response:
+    """Read-only: where this seat could walk, how far, how long."""
+
+    api = _get_api(request)
+    game_key = request.match_info["game_key"]
+    inst = api.get_game_instance(game_key)
+    if not inst:
+        return web.json_response(
+            error_payload(f"{_NS}.game_not_found", code="GAME_NOT_FOUND"), status=404,
+        )
+    result = await api.ruleset_travel_options(
+        game_key,
+        str(request.get("user_id", "") or ""),
+        _ruleset_requester_is_gm(request, inst),
+        transport=str(request.query.get("transport") or "foot"),
+        pace=str(request.query.get("pace") or "normal"),
+    )
+    return web.json_response(result, status=_ruleset_gameplay_status(result))
+
+
+async def api_ruleset_travel_request(request: web.Request) -> web.Response:
+    """A seat asks to walk.  The GM's ask is the verdict, so it executes."""
+
+    api = _get_api(request)
+    game_key = request.match_info["game_key"]
+    inst = api.get_game_instance(game_key)
+    if not inst:
+        return web.json_response(
+            error_payload(f"{_NS}.game_not_found", code="GAME_NOT_FOUND"), status=404,
+        )
+    if request.get("player_preview", False) and not request.get("player_delegate", False):
+        return web.json_response(
+            {
+                **error_payload(f"{_NS}.preview_mode_forbidden", code="PREVIEW_MODE_FORBIDDEN"),
+                "code": "PREVIEW_MODE_FORBIDDEN",
+            },
+            status=403,
+        )
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, ValueError):
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    result = await api.ruleset_travel_request(
+        game_key,
+        str(request.get("user_id", "") or ""),
+        _ruleset_requester_is_gm(request, inst),
+        body,
+    )
+    await _broadcast_ruleset_change(request, game_key, result)
+    return web.json_response(result, status=_ruleset_gameplay_status(result))
+
+
+async def api_ruleset_travel_decide(request: web.Request) -> web.Response:
+    """GM verdict.  Approval is the only place a journey moves the clock."""
+
+    api = _get_api(request)
+    game_key = request.match_info["game_key"]
+    _inst, denied = _gm_only_inst(request, game_key)
+    if denied is not None:
+        return denied
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, ValueError):
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    result = await api.ruleset_travel_decide(
+        game_key, str(request.get("user_id", "") or ""), body,
+    )
+    await _broadcast_ruleset_change(request, game_key, result)
+    return web.json_response(result, status=_ruleset_gameplay_status(result))
+
+
+async def api_ruleset_travel_resume(request: web.Request) -> web.Response:
+    """GM explicit resume: close the open scene, settle its cost, walk on."""
+
+    api = _get_api(request)
+    game_key = request.match_info["game_key"]
+    _inst, denied = _gm_only_inst(request, game_key)
+    if denied is not None:
+        return denied
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, ValueError):
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    result = await api.ruleset_travel_resume(
+        game_key, str(request.get("user_id", "") or ""), body,
+    )
+    await _broadcast_ruleset_change(request, game_key, result)
+    return web.json_response(result, status=_ruleset_gameplay_status(result))
+
+
+async def _scene_revision(request: web.Request, action: str) -> web.Response:
+    api = _get_api(request)
+    game_key = request.match_info["game_key"]
+    _inst, denied = _gm_only_inst(request, game_key)
+    if denied is not None:
+        return denied
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, ValueError):
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    handler = api.ruleset_scene_revoke if action == "revoke" else api.ruleset_scene_replace
+    result = await handler(
+        game_key, str(request.get("user_id", "") or ""), body,
+    )
+    await _broadcast_ruleset_change(request, game_key, result)
+    return web.json_response(result, status=_ruleset_gameplay_status(result))
+
+
+async def api_ruleset_scene_revoke(request: web.Request) -> web.Response:
+    """Human GM revoke of an open random scene; world facts are never rolled back."""
+
+    return await _scene_revision(request, "revoke")
+
+
+async def api_ruleset_scene_replace(request: web.Request) -> web.Response:
+    """Human GM replace of an open random scene; re-rolls a different row."""
+
+    return await _scene_revision(request, "replace")
 
 
 async def api_ruleset_resolve_decision(request: web.Request) -> web.Response:
@@ -564,13 +694,24 @@ async def api_payment_create(request: web.Request) -> web.Response:
 async def api_swipe(request: web.Request) -> web.Response:
     game_key = request.match_info["game_key"]
     round_num = int(request.match_info["round"])
-    body = await request.json() if request.method == "POST" else {}
+    try:
+        raw_body = await request.json()
+        body = raw_body if isinstance(raw_body, dict) else {}
+    except Exception:
+        body = {}
     api = _get_api(request)
     inst, denied = _gm_only_inst(request, game_key)
     if denied is not None:
         return denied
     if request.method == "PUT":
-        nar = await api.generate_game_swipe(inst, round_num)
+        guidance = str(body.get("guidance") or "").strip()[:240]
+        try:
+            temp_offset = float(body.get("temp_offset") or 0.0)
+        except (TypeError, ValueError):
+            temp_offset = 0.0
+        nar = await api.generate_game_swipe(
+            inst, round_num, guidance=guidance, temp_offset=temp_offset,
+        )
         external_effects_committed = await api.drain_economy_outbox(game_key)
         return web.json_response({
             "ok": True,
@@ -639,3 +780,81 @@ async def api_combat_scheduler_advance(request: web.Request) -> web.Response:
         "REWRITE_IN_PROGRESS", "STALE_RUN",
     } else 400
     return web.json_response(result, status=status)
+
+
+async def api_say(request: web.Request) -> web.Response:
+    """Record one spoken line without resolving, advancing, or consuming anything.
+
+    Speech is not a question: ``kp-question`` reads a snapshot and refuses to
+    start while a round runs (``GAME_PROCESSING``), whereas a line spoken *during*
+    a round is the whole point of this channel. The service therefore never waits
+    on ``_process_lock`` to record the line -- it takes the write gate, appends,
+    and lets the round's own commit publish it. It only queues behind the lock to
+    save a line said when no round is running.
+    """
+
+    api = _get_api(request)
+    game_key = request.match_info["game_key"]
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, ValueError):
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    # A read-only Bot observes; it does not speak at the table. The access-control
+    # middleware already rejects this POST (``say`` is not in its read-only
+    # allow-list), so in practice a real bot never reaches these lines; the guard
+    # stays so widening that allow-list cannot silently let one speak.
+    if request.get("bot_surface") == "read_only":
+        return web.json_response(
+            error_payload(f"{_NS}.speech_bot_read_only", code="BOT_READ_ONLY"),
+            status=403,
+        )
+    if request.get("player_preview", False) and not request.get(
+        "player_delegate", False
+    ):
+        return web.json_response(
+            error_payload(f"{_NS}.preview_mode_forbidden", code="preview_mode_forbidden"),
+            status=403,
+        )
+    actor_uid = str(request.get("user_id", "") or "")
+    if bool(request.get("owner_authenticated", False)):
+        inst = api.get_game_instance(game_key)
+        players = getattr(inst, "players", None) if inst is not None else None
+        if isinstance(players, dict) and actor_uid not in players:
+            requested_uid = str(body.get("user_id", "") or "").strip()
+            if requested_uid in players:
+                actor_uid = requested_uid
+    result = await api.say_at_table(
+        game_key,
+        actor_uid,
+        str(body.get("text", "") or ""),
+        str(body.get("mode", "") or "in_character"),
+        str(body.get("audience", "") or "table"),
+    )
+    if result["status"] == 200 and result["payload"].get("ok"):
+        pool = request.app.get("connection_pool")
+        if pool is not None:
+            await pool.broadcast(game_key, {"type": "table_speech_changed"})
+    return web.json_response(result["payload"], status=result["status"])
+
+
+async def api_table_speech(request: web.Request) -> web.Response:
+    """Read the spoken lines this viewer may see, oldest first.
+
+    ``?since=<cursor>`` asks for an increment only; the cursor comes from a
+    previous response. Whether a given value is a usable cursor is the service's
+    call, not the handler's — the handler passes the raw token through.
+    """
+
+    api = _get_api(request)
+    game_key = request.match_info["game_key"]
+    inst = api.get_game_instance(game_key)
+    viewer_uid = str(request.get("user_id", "") or "")
+    is_gm = is_game_gm(
+        inst, viewer_uid, bool(request.get("owner_authenticated", False)),
+    )
+    result = await api.read_table_speech(
+        game_key, viewer_uid, is_gm=is_gm, since=request.query.get("since"),
+    )
+    return web.json_response(result["payload"], status=result["status"])

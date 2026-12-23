@@ -2,18 +2,50 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import logging
+import re
+from collections.abc import Iterable, Mapping
 from typing import Any
+
+from .errors import ItemActivationError
+
+logger = logging.getLogger(__name__)
 
 POTION_ITEM_TYPE = "potion"
 ACTIVATION_COSTS = frozenset({"action", "bonus_action"})
+#: 单效果物品的目标轴：``self`` 只对自己，``ally`` 只能给队友。**没有
+#: ``creature``**——"可以指向任何生物"是法术自己的性质（射程与作用轴写在
+#: 法术目录里），由 ``activation.spells`` 的表达承载；物品再声明一遍就是把
+#: 法术目录抄成第二份，必然漂。
 ACTIVATION_TARGETS = frozenset({"self", "ally"})
-_ACTIVATION_KEYS = frozenset({"cost", "target", "effect", "charge_cost"})
-_EFFECT_KEYS = frozenset({"mode", "healing"})
-
-
-class ItemActivationError(ValueError):
-    """Raised when an item activation declaration cannot be used."""
+_ACTIVATION_KEYS = frozenset({
+    "cost", "target", "effect", "charge_cost", "spells", "cast_fixed",
+})
+#: 物品自带的固定施法数值：键闭集，至少给一个轴。这些数来自物品数据而不是
+#: 角色卡，所以它只允许住在带 ``spells`` 的激活里，并由结算层替代施法者的
+#: 法术 DC / 法术攻击加值（见 ``combat/item_cast.py`` 的来源标记）。
+CAST_FIXED_KEYS = frozenset({"save_dc", "attack_bonus"})
+CAST_FIXED_BOUNDS: dict[str, tuple[int, int]] = {
+    "save_dc": (1, 30),
+    "attack_bonus": (0, 15),
+}
+#: ``activation.effect`` 的轴：``healing`` 恢复 HP，``temp_hp`` 授予临时生命值，
+#: ``resistance`` 抗一种伤害一段时间。**"替代角色施放法术"不在这张表里**：法术
+#: 不是一种效果，是一条可以选清单，形状也不同（``activation.spells``，每条一个
+#: 充能价）。同一件物品**不许** ``effect`` 与 ``spells`` 同给——两个来源都会写
+#: 一条 ``resource.changed`` 或一条 ``spell.cast``，读的一侧只能挑一个。
+ACTIVATION_EFFECT_MODES = frozenset({"healing", "temp_hp", "resistance"})
+_EFFECT_KEYS = frozenset({
+    "mode", "healing", "temp_hp", "resistance", "duration_minutes",
+})
+#: 每个 mode 的**载荷键闭集**。``resistance`` 是唯一的两键 mode：抗什么与抗
+#: 多久必须一起给——只给一个，读的一方就得替数据编一个默认值，而"默认抗 1 小时"
+#: 或"默认抗火焰"都不是数据里写过的事。
+_EFFECT_PAYLOAD_KEYS: dict[str, frozenset[str]] = {
+    "healing": frozenset({"healing"}),
+    "temp_hp": frozenset({"temp_hp"}),
+    "resistance": frozenset({"resistance", "duration_minutes"}),
+}
 
 
 def validate_consumable_declaration(item: Mapping[str, Any]) -> bool:
@@ -27,6 +59,325 @@ def validate_consumable_declaration(item: Mapping[str, Any]) -> bool:
     return value
 
 
+def validate_worn_declaration(
+    item: Mapping[str, Any], *, condition_ids: Iterable[str] | None = None,
+    skill_ids: Iterable[str] | None = None,
+) -> None:
+    """Validate ``item.worn``; fail closed on anything the line cannot run.
+
+    The vocabulary lives in ``items.worn`` next to the only consumer, so the
+    loader and the runtime cannot drift about which modes exist.  The damage
+    whitelist travels with that vocabulary; the condition whitelist does **not**
+    -- it comes from the bundle's own combat catalog, because a pack that
+    declares extra states must not have its items rejected by our built-in list.
+    ``None`` means "the pack declares no states at all": nothing is rejected on
+    that axis, which is the only choice that cannot fabricate a rule.  The same
+    rule applies to ``skill:<id>`` advantage scopes against the pack's own
+    skill catalog.
+    """
+
+    from .worn import (
+        DAMAGE_TYPE_MODES, MAX_SET_ABILITY, MAX_WORN_BONUS, MIN_SET_ABILITY,
+        MIN_WORN_BONUS, SPELL_BONUS_AXES, VALUE_MODES, WEAPON_ONLY_MODES,
+        WORN_ABILITIES, WORN_APPLIES_TO, WORN_DAMAGE_TYPES, WORN_MODE_KEYS,
+        WORN_MODES, advantage_skill_id, is_advantage_scope,
+    )
+
+    if not isinstance(item, Mapping):
+        raise ItemActivationError("item must be an object")
+    if "worn" not in item:
+        return
+    rows = item["worn"]
+    if not isinstance(rows, list):
+        raise ItemActivationError("worn must be an array")
+    item_type = str(item.get("item_type") or "")
+    known_conditions = frozenset(condition_ids) if condition_ids is not None else None
+    known_skills = frozenset(skill_ids) if skill_ids is not None else None
+    # 重复判定按 ``(mode, 判别键)``：一件"免疫火与冰"的物品合法，一件写了两遍
+    # 火焰抗性的物品是数据错误。
+    seen: set[tuple[str, str]] = set()
+    resistant_types: set[str] = set()
+    immune_types: set[str] = set()
+    for index, row in enumerate(rows):
+        if not isinstance(row, Mapping):
+            raise ItemActivationError(f"worn[{index}] must be an object")
+        mode = row.get("mode")
+        if mode not in WORN_MODES:
+            raise ItemActivationError(f"unknown worn mode: {mode!r}")
+        unknown = sorted(set(row) - WORN_MODE_KEYS[mode])
+        if unknown:
+            raise ItemActivationError(f"unknown worn field: {unknown[0]}")
+        if mode in VALUE_MODES:
+            value = row.get("value")
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not MIN_WORN_BONUS <= value <= MAX_WORN_BONUS
+            ):
+                raise ItemActivationError("worn.value must be an integer between 1 and 3")
+        if mode in WEAPON_ONLY_MODES:
+            if row.get("applies_to") not in WORN_APPLIES_TO:
+                raise ItemActivationError("worn.applies_to must be this_weapon")
+            if item_type != "weapon":
+                raise ItemActivationError(f"worn mode {mode} is only allowed on a weapon")
+        if mode in DAMAGE_TYPE_MODES:
+            kind = row.get("damage_type")
+            if not isinstance(kind, str) or kind not in WORN_DAMAGE_TYPES:
+                raise ItemActivationError(f"unknown damage type: {kind!r}")
+            (immune_types if mode == "immunity" else resistant_types).add(kind)
+            key = (str(mode), kind)
+        elif mode == "condition_immunity":
+            declared = row.get("conditions")
+            if not isinstance(declared, list) or not declared:
+                raise ItemActivationError("worn.conditions must be a non-empty array")
+            for code in declared:
+                if not isinstance(code, str) or not code:
+                    raise ItemActivationError("worn.conditions must contain strings")
+                if known_conditions is not None and code not in known_conditions:
+                    raise ItemActivationError(f"unknown condition: {code!r}")
+                key = (str(mode), code)
+                if key in seen:
+                    raise ItemActivationError(f"duplicate worn mode: {mode} {code}")
+                seen.add(key)
+            continue
+        elif mode == "set_ability":
+            # ``score`` 是属性**值**，不是加值：1..30 而不是 1..3。写成 0 或
+            # 31 是数据错误，不是"取消效果"的写法。
+            ability = row.get("ability")
+            if not isinstance(ability, str) or ability not in WORN_ABILITIES:
+                raise ItemActivationError(f"unknown ability: {ability!r}")
+            score = row.get("score")
+            if (
+                isinstance(score, bool)
+                or not isinstance(score, int)
+                or not MIN_SET_ABILITY <= score <= MAX_SET_ABILITY
+            ):
+                raise ItemActivationError(
+                    "worn.score must be an integer between 1 and 30"
+                )
+            # 一件物品对同一属性设定两次是数据错误；不同属性（力 19 + 敏 19）
+            # 是合法的，所以判别键必须带属性名。
+            key = (str(mode), ability)
+        elif mode == "spell_bonus":
+            # 两轴都是加值域 0..3：0 表示"这根轴不加"，不是缺省写法。
+            amounts = {}
+            for axis in SPELL_BONUS_AXES:
+                amount = row.get(axis)
+                if (
+                    isinstance(amount, bool)
+                    or not isinstance(amount, int)
+                    or not 0 <= amount <= MAX_WORN_BONUS
+                ):
+                    raise ItemActivationError(
+                        f"worn.{axis} must be an integer between 0 and 3"
+                    )
+                amounts[axis] = amount
+            if not any(amounts.values()):
+                # 两轴都 0 = 写了等于没写。加载期拒绝，比"能加载、永远不生效"好查。
+                raise ItemActivationError("worn.spell_bonus declares no bonus")
+            # 两轴必须写在同一行里，所以一件物品只能有一条：判别键不带轴。
+            key = (str(mode), "")
+        elif mode == "advantage":
+            scope = row.get("scope")
+            if not isinstance(scope, str) or not is_advantage_scope(scope):
+                raise ItemActivationError(
+                    "worn.scope must be initiative, spell_save, skill:<skill_id> "
+                    "or skill:<skill_id>:<qualifier>"
+                )
+            skill_id = advantage_skill_id(scope)
+            if (
+                skill_id
+                and known_skills is not None
+                and skill_id not in known_skills
+            ):
+                raise ItemActivationError(f"unknown skill: {skill_id!r}")
+            # 同一作用域只写一次；不同作用域（技能 + 先攻）可同时声明。
+            key = (str(mode), scope)
+        else:
+            key = (str(mode), "")
+        if key in seen:
+            raise ItemActivationError(f"duplicate worn mode: {mode} {key[1]}".strip())
+        seen.add(key)
+    # 同一类型既抗性又免疫是数据错误：免疫已经覆盖抗性，多写的一条会被静默
+    # 忽略（判定顺序让免疫先赢），静默比红着拒绝更糟。
+    both = sorted(resistant_types & immune_types)
+    if both:
+        raise ItemActivationError(f"worn declares resistance and immunity for {both[0]}")
+
+
+def validate_enchantment_layer_declaration(item: Mapping[str, Any]) -> None:
+    """A generic enchantment layer names its base kind and no base-item fields.
+
+    Shape errors fail for every bundle: a layer whose ``item_type`` disagrees
+    with ``base_kind`` could never resolve, and a layer that restates base
+    stats would silently fight the merge in ``items.composition.resolve_item``.
+    """
+
+    if "base_kind" not in item:
+        return
+    from .composition import BASE_KINDS, BASE_OWNED_FIELDS
+
+    kind = item["base_kind"]
+    if not isinstance(kind, str) or kind not in BASE_KINDS:
+        raise ItemActivationError("base_kind must be armor or weapon")
+    if str(item.get("item_type") or "") != kind:
+        raise ItemActivationError("enchantment layer item_type must match base_kind")
+    forbidden = sorted(set(item) & BASE_OWNED_FIELDS)
+    if forbidden:
+        raise ItemActivationError(
+            f"enchantment layer must not declare base item field: {forbidden[0]}"
+        )
+
+
+def validate_ac_bonus_declaration(item: Mapping[str, Any]) -> None:
+    """``item.ac_bonus`` 只对"本身有 AC 概念"的物品类型合法。
+
+    这条校验 IT-1 未决 5 就记下了：``ac_bonus`` 走 ``derive_armor_class``，
+    那里按 ``item_type`` 决定要不要取值，所以一件武器写了 ``ac_bonus`` 会被
+    静默忽略——数据合法、加载通过、永远不生效。加载期拒绝才是能查的那种失败。
+
+    ``ring`` / ``wondrous`` 在本片之前也是"写了不生效"的一类（派生里没有
+    分支），IT-2 补上了累加，因此它们进了允许集合。
+    """
+
+    from .worn import ARMOR_BONUS_ITEM_TYPES
+
+    if "ac_bonus" not in item:
+        return
+    value = item["ac_bonus"]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ItemActivationError("ac_bonus must be a non-negative integer")
+    item_type = str(item.get("item_type") or "")
+    if item_type not in ARMOR_BONUS_ITEM_TYPES:
+        raise ItemActivationError(f"ac_bonus is not allowed on item_type {item_type!r}")
+
+
+#: ``srd_scope`` 的引用格式：``srd-5.2.1:p<页码>:<slug>[:<slug>...]``，
+#: 与仓库既有 ``source_ref`` 的 ``srd-5.2.1:p91:equipment`` 同构，魔法物品用
+#: ``srd-5.2.1:p210:magic-item:9``。它只声明"这条内容在 SRD 5.2.1 的哪一页"，
+#: 真实来源书仍由 ``source_ref`` 表达（例如 ``dmg-2024:treasure:...``）。
+SRD_SCOPE_RE = re.compile(
+    r"^srd-5\.2\.1:p[1-9]\d{0,3}:[a-z0-9][a-z0-9-]*(?::[a-z0-9][a-z0-9-]*)*$"
+)
+#: 引用 SRD 范围之外的真实来源书前缀：这些内容若放进 SRD 内容包，必须用
+#: ``srd_scope`` 说明它在 SRD 5.2.1 的出处（双语义：来源书 + SRD 范围）。
+_BOOK_SOURCE_PREFIXES = ("dmg-2024:", "phb-2024:")
+PRIMARY_SRD_CONTENT_PACK = "srd-5.2.1"
+
+
+def validate_srd_scope_declaration(item: Mapping[str, Any]) -> None:
+    """Validate ``item.srd_scope`` **if it is present**.
+
+    Shape errors fail for every bundle; "is it required" is a completeness
+    policy and lives in :func:`validate_item_completeness`.  The key must not
+    end in ``_ref``: the bundle loader treats every other ``*_ref`` as an
+    internal entity reference, which would make an SRD citation unloadable.
+    """
+
+    if "srd_scope" not in item:
+        return
+    value = item["srd_scope"]
+    if not isinstance(value, str) or SRD_SCOPE_RE.fullmatch(value) is None:
+        raise ItemActivationError(
+            "srd_scope must be an SRD 5.2.1 citation like srd-5.2.1:p210:magic-item:9"
+        )
+
+
+def validate_rarity_declaration(item: Mapping[str, Any]) -> None:
+    """Validate ``item.rarity`` **if it is present**.
+
+    A typo in a declaration that *is* written fails here rather than in a UI
+    filter three layers away.  Whether an item must *have* one is the bundle's
+    policy and lives in :func:`validate_item_completeness`, which is the only
+    place that sees the bundle identity.
+    """
+
+    from .worn import ITEM_RARITIES
+
+    if "rarity" not in item:
+        return
+    rarity = item["rarity"]
+    if not isinstance(rarity, str) or rarity not in ITEM_RARITIES:
+        raise ItemActivationError(f"unknown item rarity: {rarity!r}")
+
+
+#: 第一方内容包（``core:dnd2024-srd`` 等）的 ``bundle_id`` 前缀。内置包必须
+#: 写全声明，外部包允许省略、按 warning 处理（§5.4）。
+_INTERNAL_BUNDLE_PREFIX = "core:"
+
+
+def _is_internal_bundle(bundle: Any) -> bool:
+    """Whether the bundle is a first-party pack (strict completeness policy)."""
+
+    manifest = getattr(bundle, "manifest", None)
+    bundle_id = str(getattr(manifest, "bundle_id", "") or "")
+    return bundle_id.startswith(_INTERNAL_BUNDLE_PREFIX)
+
+
+def validate_item_completeness(item: Mapping[str, Any], *, strict: bool) -> None:
+    """Enforce the §5.4 completeness policy for one item.
+
+    A first-party bundle must declare ``rarity`` on every item, and every magic
+    item (``rarity != "none"``) must also declare how it works: a non-empty
+    ``worn`` list, an ``activation`` block, the legacy top-level ``ac_bonus``
+    channel, a ``permanent_effect`` block (the study-gated manuals/tomes), or
+    ``automation_level: "reference"``.  ``guided`` items must say
+    who handles the remainder in ``guided_choice``; the field is refused on any
+    other tier because a stale note lies about what the engine does.
+
+    Shape errors always raise, whoever shipped the bundle.  A missing
+    declaration on an external bundle is logged as a warning instead, so a
+    third-party pack that predates this policy stays loadable.
+    """
+
+    item_id = str(item.get("id") or "<unknown>")
+    validate_rarity_declaration(item)
+    problems: list[str] = []
+    if "rarity" not in item:
+        problems.append("missing rarity")
+    source_ref = str(item.get("source_ref") or "")
+    if (
+        str(item.get("content_pack") or "") == PRIMARY_SRD_CONTENT_PACK
+        and source_ref.startswith(_BOOK_SOURCE_PREFIXES)
+        and "srd_scope" not in item
+    ):
+        # 真实来源是 DMG/PHB 的条目放进 SRD 内容包，却没说它在 SRD 5.2.1 的
+        # 哪一页：两种语义缺一种，玩家无法核对"这条到底在不在 SRD 范围内"。
+        problems.append("missing srd_scope for SRD-scoped content")
+    automation = str(item.get("automation_level") or "")
+    rarity = item.get("rarity")
+    if isinstance(rarity, str) and rarity != "none":
+        has_channel = (
+            bool(item.get("worn"))
+            or item.get("activation") is not None
+            or "ac_bonus" in item
+            or item.get("permanent_effect") is not None
+            or automation == "reference"
+        )
+        if not has_channel:
+            problems.append(
+                "magic item declares no worn, activation, ac_bonus, "
+                "permanent_effect, or reference"
+            )
+    if automation == "guided":
+        if "guided_choice" not in item:
+            problems.append("guided item is missing guided_choice")
+        elif not isinstance(item["guided_choice"], str) or not item["guided_choice"].strip():
+            raise ItemActivationError(
+                f"item {item_id} guided_choice must be a non-empty string"
+            )
+    elif "guided_choice" in item:
+        raise ItemActivationError(
+            f"item {item_id} declares guided_choice without automation_level guided"
+        )
+    if not problems:
+        return
+    message = f"item {item_id} " + "; ".join(problems)
+    if strict:
+        raise ItemActivationError(message)
+    logger.warning("D&D2024 item completeness warning: %s", message)
+
+
 def validate_item_declarations(bundle: Any) -> None:
     """Validate every bundled item's activation-related declarations.
 
@@ -35,27 +386,124 @@ def validate_item_declarations(bundle: Any) -> None:
     fail here instead of surfacing on first activation or rest.
     """
 
-    from .charges import ChargesError, validate_charges_declaration
+    from .charges import ChargesError, recharge_upper_bound, validate_charges_declaration
     from .charges import validate_destroy_declaration, validate_recharge_declaration
+    from .permanent import validate_permanent_effect_declaration
+    from ..character.attunement import validate_item_declaration as _validate_attunement_declaration
 
-    for item in bundle.list("item"):
+    # 条件白名单来自内容包自己的战斗目录：包声明了哪些状态，就以哪些为准。
+    # 读不到（没写 conditions 段、或替身 bundle 不实现该 kind）就是 ``None``，
+    # 那一轴不校验——不能用"我们内置表里没有"去否决别人的物品。
+    condition_ids: list[str] | None = None
+    # 法术**名**来自内容包自己的法术目录（``spell_catalog``）：写错一个 id 是
+    # 加载期就该拒绝的声明。这里**故意不查** ``spell_effects``——战斗目录允许是
+    # 部分表（大量用例用 ``catalog_bundle`` 只塞一条效应），拿部分表去判"这个
+    # 法术有没有机制"会把合法物品判死；"有没有机制"留给真正的结算入口判（战斗
+    # 校验与动作坞都带完整表，拒绝时给的是可读消息，不是下标 KeyError）。
+    spell_ids: set[str] | None = None
+    spell_levels: dict[str, int] | None = None
+    try:
+        catalog = bundle.get("combat_catalog", "srd_combat_core")
+        spell_catalog = bundle.get("spell_catalog", "srd_spells")
+    except Exception:  # pragma: no cover - 只有残缺的 bundle 替身会走到
+        catalog = spell_catalog = None
+    if isinstance(catalog, Mapping):
+        declared = catalog.get("conditions")
+        if isinstance(declared, Mapping):
+            condition_ids = [str(code) for code in declared]
+    rows = spell_catalog.get("spells") if isinstance(spell_catalog, Mapping) else None
+    if isinstance(rows, list):
+        spell_ids = {
+            str(row["id"]) for row in rows
+            if isinstance(row, Mapping) and isinstance(row.get("id"), str)
+        }
+        spell_levels = {
+            str(row["id"]): int(row.get("level") or 0) for row in rows
+            if isinstance(row, Mapping) and isinstance(row.get("id"), str)
+        }
+
+    strict = _is_internal_bundle(bundle)
+    items = bundle.list("item")
+    item_ids = {
+        str(row["id"]) for row in items
+        if isinstance(row, Mapping) and isinstance(row.get("id"), str)
+    } or None
+    class_ids = {
+        str(row["id"]) for row in bundle.list("class")
+        if isinstance(row, Mapping) and isinstance(row.get("id"), str)
+    } or None
+    species_ids = {
+        str(row["id"]) for row in bundle.list("species")
+        if isinstance(row, Mapping) and isinstance(row.get("id"), str)
+    } or None
+    skill_ids = {
+        str(row["id"]) for row in bundle.list("skill")
+        if isinstance(row, Mapping) and isinstance(row.get("id"), str)
+    } or None
+    for item in items:
         if not isinstance(item, Mapping):
             raise ItemActivationError("item must be an object")
         item_id = str(item.get("id") or "<unknown>")
-        activation = validate_activation_declaration(item)
+        activation = validate_activation_declaration(
+            item, spell_ids=spell_ids, spell_levels=spell_levels,
+        )
+        _validate_attunement_declaration(
+            item, class_ids=class_ids, species_ids=species_ids, item_ids=item_ids,
+        )
         validate_consumable_declaration(item)
+        # 穿戴效果是纯投影：形状写错必须在这里失败，不能等到第一次攻击。
+        validate_worn_declaration(
+            item, condition_ids=condition_ids, skill_ids=skill_ids,
+        )
+        # IT-1 未决 5：``ac_bonus`` 走派生，写错类型会被静默忽略。
+        validate_ac_bonus_declaration(item)
+        validate_enchantment_layer_declaration(item)
+        validate_permanent_effect_declaration(item)
+        validate_srd_scope_declaration(item)
+        validate_item_completeness(item, strict=strict)
         maximum = validate_charges_declaration(item)
         recharge = validate_recharge_declaration(item)
         if recharge is not None and recharge["on"] != "none" and maximum is None:
             raise ChargesError(f"item {item_id} declares recharge without charges")
+        if recharge is not None and maximum is not None:
+            # 恢复量的上界不得超过池子：`1d6+4` 写在 4 充能的物品上不是"慷慨"，
+            # 是一条在桌上不可能发生的声明。运行期会 `min(maximum, ...)` 把越界
+            # 部分悄悄吃掉，于是数据错到"每次长休都满"也永远不报。
+            upper = recharge_upper_bound(recharge)
+            if upper is not None and upper > maximum:
+                raise ChargesError(
+                    f"item {item_id} recharges more charges than it can hold"
+                )
         # 销毁判定只在「激活恰好耗尽充能」时触发：没有充能的声明永远不会生效，
         # 写错的声明也必须在加载时拒绝，而不是等到激活时才抛出。
         if validate_destroy_declaration(item) is not None and maximum is None:
             raise ChargesError(f"item {item_id} declares destroy_on_empty without charges")
-        if activation is not None and maximum is None and activation["charge_cost"] is not None:
-            raise ChargesError(f"item {item_id} declares activation charge_cost without charges")
-        if activation is not None and maximum is not None and activation["charge_cost"] is None:
-            raise ChargesError(f"item {item_id} declares charges without activation charge_cost")
+        if activation is not None:
+            costs = _declared_charge_costs(activation)
+            if any(costs) and maximum is None:
+                raise ChargesError(
+                    f"item {item_id} declares activation charge_cost without charges"
+                )
+            if maximum is not None and not any(costs):
+                raise ChargesError(
+                    f"item {item_id} declares charges without activation charge_cost"
+                )
+            if maximum is not None and costs and max(costs) > maximum:
+                # 一条永远付不起的条目：数据合法、运行时永远"充能不足"，比红着
+                # 拒绝更难查。
+                raise ChargesError(
+                    f"item {item_id} declares a spell costing more charges than it holds"
+                )
+
+
+def _declared_charge_costs(activation: Mapping[str, Any]) -> list[int]:
+    """Every charge price this activation can ask for (0 = at will)."""
+
+    spells = activation.get("spells")
+    if isinstance(spells, list):
+        return [int(row.get("charge_cost") or 0) for row in spells]
+    declared = activation.get("charge_cost")
+    return [] if declared is None else [int(declared)]
 
 
 def build_item_healing_event(
@@ -93,11 +541,90 @@ def build_item_healing_event(
     return event
 
 
-def validate_activation_declaration(item: Mapping[str, Any]) -> dict[str, Any] | None:
+def build_item_temp_hp_event(
+    *, item_ref: str, target_id: str, amount: int, source_actor_id: str,
+) -> dict[str, Any]:
+    """Build the shared item temporary-HP event for combat and exploration.
+
+    ``delta`` and ``amount`` carry the same number, the way the spell and
+    feature versions already do (``spell_resolution`` / ``hit_resolution``):
+    two reducers read different keys, and equal values mean either one gets the
+    right number regardless of order.  Nothing is rolled here, so ``rolls`` is
+    an empty list rather than an absent key -- a reader should not have to
+    branch on ``in``.
+    """
+
+    return {
+        "type": "resource.changed",
+        "resource": "temp_hp",
+        "target_id": target_id,
+        "delta": amount,
+        "amount": amount,
+        "rolls": [],
+        "source_actor_id": source_actor_id,
+        "item_ref": item_ref,
+    }
+
+
+def build_item_resistance_event(
+    *,
+    item_ref: str,
+    target_id: str,
+    damage_type: str,
+    minutes: int,
+    now_minute: int,
+    source_actor_id: str,
+) -> dict[str, Any]:
+    """Build the shared item timed-resistance event for combat and exploration.
+
+    这条事件落在**条件**通道上，不是因为抗性是状态，而是因为
+    ``hit_resolution._resist_damage`` 已经读条件 meta 的 ``resist_damage_types``：
+    加第六个抗性来源会打破"只减半一次"的单点判定，而写 meta 不需要改消费方
+    任何一行。
+
+    四个被写进 meta 的事实，各有原因：
+
+    * ``condition`` 带类型（``resistance_fire``）：条件表按码键控，火抗与冰抗
+      必须能共存；同一码再施加一次就是刷新时长，这正好是"再喝一瓶不叠加"。
+    * ``resist_damage_types`` 是**列表**：消费者 ``set(...)`` 读它，多类型抗性
+      （"除力场外全部"）走的就是同一个键。
+    * ``expires_at_minute`` 是**绝对分钟**（世界时钟）：写成相对时长的话，
+      "从哪一刻开始算"会变成第二个问题，而到期清扫只想要一个数。
+    * 不写 ``turns_remaining``：那是回合计数器，1 小时不该有回合数
+      （``stamp_persistent_effect`` 只对 ≤1 分钟写它）。
+    """
+
+    return {
+        "type": "condition.applied",
+        "target_id": target_id,
+        "condition": f"resistance_{damage_type}",
+        "duration_minutes": minutes,
+        "expires_at_minute": now_minute + minutes,
+        "resist_damage_types": [damage_type],
+        "source_actor_id": source_actor_id,
+        "item_ref": item_ref,
+    }
+
+
+def validate_activation_declaration(
+    item: Mapping[str, Any], *, spell_ids: Iterable[str] | None = None,
+    spell_levels: Mapping[str, int] | None = None,
+) -> dict[str, Any] | None:
     """Validate ``item.activation`` and return a normalised copy.
 
     Items without an activation declaration return ``None``; every declared
     key is whitelisted so content errors fail closed instead of being ignored.
+    Exactly one shape comes back: ``effect`` (one of healing / temp_hp /
+    resistance) or ``spells`` (a list of castable spells), never both.
+
+    ``spell_ids`` is the bundle's spell catalog: an item naming a spell id the
+    catalog does not list is a typo and fails at load.  ``spell_levels`` is the
+    same catalog's level map, used only to reject a ``slot_level`` below the
+    spell's own level.
+
+    "这条法术现在有没有机制 / 能不能被物品放置"**不在这里判**：战斗目录允许是
+    部分表（大量用例只塞一条效应），拿部分表判机制会把合法物品判死。那一轴由
+    运行期入口（动作坞与战斗校验）拿完整表判，拒绝时给的是可读消息。
     """
 
     if not isinstance(item, Mapping):
@@ -113,22 +640,75 @@ def validate_activation_declaration(item: Mapping[str, Any]) -> dict[str, Any] |
     cost = declaration.get("cost")
     if cost not in ACTIVATION_COSTS:
         raise ItemActivationError("activation.cost must be action or bonus_action")
+    effect = declaration.get("effect")
+    spells = declaration.get("spells")
+    if effect is not None and spells is not None:
+        # 两个来源都会写事件（一条 resource.changed 或一条 spell.cast），读的一
+        # 侧只能挑一个，另一个静默失效。
+        raise ItemActivationError("activation declares effect and spells")
+    if spells is not None:
+        return _normalise_spell_activation(
+            declaration, cost, spells, spell_ids=spell_ids, spell_levels=spell_levels,
+        )
+    if "cast_fixed" in declaration:
+        # 单效果物品没有 DC / 攻击加值，写了就是"读的一方要猜它管什么"。
+        raise ItemActivationError("activation.cast_fixed requires spells")
     target = declaration.get("target")
     if target not in ACTIVATION_TARGETS:
         raise ItemActivationError("activation.target must be self or ally")
-    effect = declaration.get("effect")
     if not isinstance(effect, Mapping):
         raise ItemActivationError("activation.effect must be an object")
     unknown = sorted(set(effect) - _EFFECT_KEYS)
     if unknown:
         raise ItemActivationError(f"unknown activation.effect field: {unknown[0]}")
-    if effect.get("mode") != "healing":
-        raise ItemActivationError("activation.effect.mode must be healing")
-    healing = effect.get("healing")
-    from ..combat.catalog import DICE_RE
+    mode = effect.get("mode")
+    if not isinstance(mode, str) or mode not in ACTIVATION_EFFECT_MODES:
+        raise ItemActivationError(
+            "activation.effect.mode must be healing, temp_hp or resistance"
+        )
+    payload_keys = frozenset(set(effect) - {"mode"})
+    if payload_keys != _EFFECT_PAYLOAD_KEYS[mode]:
+        # 两轴同给、或 mode 与载荷对不上：两种都是"读的一方必须猜"的写法。
+        raise ItemActivationError(
+            "activation.effect must declare exactly the payload of its mode "
+            f"{mode}: {sorted(_EFFECT_PAYLOAD_KEYS[mode])}"
+        )
+    if mode == "healing":
+        healing = effect.get("healing")
+        from ..combat.catalog import DICE_RE
 
-    if not isinstance(healing, str) or DICE_RE.fullmatch(healing) is None:
-        raise ItemActivationError("activation.effect.healing must be a dice formula")
+        if not isinstance(healing, str) or DICE_RE.fullmatch(healing) is None:
+            raise ItemActivationError("activation.effect.healing must be a dice formula")
+        normalised: dict[str, Any] = {"mode": "healing", "healing": healing}
+    elif mode == "resistance":
+        from ..combat.catalog import DAMAGE_TYPES
+
+        damage_type = effect.get("resistance")
+        if not isinstance(damage_type, str) or damage_type not in DAMAGE_TYPES:
+            raise ItemActivationError(
+                "activation.effect.resistance must be a damage type"
+            )
+        minutes = effect.get("duration_minutes")
+        if isinstance(minutes, bool) or not isinstance(minutes, int) or minutes < 1:
+            raise ItemActivationError(
+                "activation.effect.duration_minutes must be a positive integer"
+            )
+        normalised = {
+            "mode": "resistance",
+            "resistance": damage_type,
+            "duration_minutes": minutes,
+        }
+    else:
+        # 剩下的就是 temp_hp：mode 已在闭集里、载荷键也已按 mode 核对过，
+        # 所以这里只做数值检查，不再问一次「是不是 temp_hp」——那句
+        # ``mode == "temp_hp"`` 会被 mode 名棘轮记成表分派之外的又一处分派。
+        # 临时生命值不是治疗：0 或负数不是"取消效果"的写法，是数据错误。
+        grant = effect.get("temp_hp")
+        if isinstance(grant, bool) or not isinstance(grant, int) or grant < 1:
+            raise ItemActivationError(
+                "activation.effect.temp_hp must be a positive integer"
+            )
+        normalised = {"mode": "temp_hp", "temp_hp": grant}
     charge_cost = declaration.get("charge_cost")
     if charge_cost is not None and (
         isinstance(charge_cost, bool)
@@ -139,6 +719,67 @@ def validate_activation_declaration(item: Mapping[str, Any]) -> dict[str, Any] |
     return {
         "cost": cost,
         "target": target,
-        "effect": {"mode": "healing", "healing": healing},
+        "effect": normalised,
         "charge_cost": charge_cost,
     }
+
+
+def normalise_cast_fixed(raw: Any) -> dict[str, int]:
+    """Validate ``activation.cast_fixed`` (item-owned DC / attack bonus)."""
+
+    if not isinstance(raw, Mapping):
+        raise ItemActivationError("activation.cast_fixed must be an object")
+    unknown = sorted(set(raw) - CAST_FIXED_KEYS)
+    if unknown:
+        raise ItemActivationError(f"unknown activation.cast_fixed field: {unknown[0]}")
+    if not raw:
+        raise ItemActivationError(
+            "activation.cast_fixed must declare save_dc or attack_bonus"
+        )
+    normalised: dict[str, int] = {}
+    for key, (low, high) in CAST_FIXED_BOUNDS.items():
+        if key not in raw:
+            continue
+        value = raw[key]
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise ItemActivationError(
+                f"activation.cast_fixed.{key} must be an integer from {low} to {high}"
+            )
+        normalised[key] = value
+    return normalised
+
+
+def _normalise_spell_activation(
+    declaration: Mapping[str, Any], cost: str, spells: Any, *,
+    spell_ids: Iterable[str] | None, spell_levels: Mapping[str, int] | None,
+) -> dict[str, Any]:
+    """The list shape: one price per spell, the reach comes from the spell.
+
+    返回的 ``target`` 是 ``creature``，但它是**推导值不是声明值**——法杖上的
+    ``dispel_magic`` 要敌人、``light`` 要触碰的人，一条 ``target`` 表达不了，
+    所以物品数据里禁止写它（写了就拒绝），这里给一个"恒需选目标"的标记，让前端
+    复用既有"要不要选目标"的判定。真正的射程校验由战斗校验按选中法术取。
+    """
+
+    from .activation_spells import normalise_spell_entries
+
+    if "target" in declaration:
+        raise ItemActivationError(
+            "activation.target is decided by each spell, not by the item"
+        )
+    if "charge_cost" in declaration:
+        raise ItemActivationError(
+            "activation.charge_cost belongs to each spell entry"
+        )
+    entries = normalise_spell_entries(
+        spells, spell_ids=spell_ids, spell_levels=spell_levels,
+    )
+    normalised: dict[str, Any] = {
+        "cost": cost,
+        "target": "creature",
+        "spells": entries,
+        "charge_cost": None,
+    }
+    if "cast_fixed" in declaration:
+        normalised["cast_fixed"] = normalise_cast_fixed(declaration["cast_fixed"])
+    return normalised

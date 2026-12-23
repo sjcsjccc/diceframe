@@ -38,6 +38,35 @@ class EffectOperations(Protocol):
         self, actor: dict[str, Any], feature_id: str, rng: Any,
     ) -> list[dict[str, Any]]: ...
 
+    def _species_temp_hp_events(
+        self, actor: dict[str, Any], capability: FeatureCapability, rng: Any,
+    ) -> list[dict[str, Any]]: ...
+
+    def _species_flight_events(
+        self, instance: Any, combat: dict[str, Any], actor_id: str,
+        actor: dict[str, Any], capability: FeatureCapability,
+    ) -> list[dict[str, Any]]: ...
+
+    def _species_large_form_events(
+        self, instance: Any, combat: dict[str, Any], actor_id: str,
+        actor: dict[str, Any], capability: FeatureCapability,
+    ) -> list[dict[str, Any]]: ...
+
+    def _validate_species_large_form(
+        self, instance: Any, combat: dict[str, Any], actor: dict[str, Any],
+        capability: FeatureCapability,
+    ) -> str: ...
+
+    def _species_teleport_events(
+        self, instance: Any, combat: dict[str, Any], actor_id: str,
+        actor: dict[str, Any], capability: FeatureCapability, intent: dict[str, Any],
+    ) -> list[dict[str, Any]]: ...
+
+    def _validate_species_teleport(
+        self, instance: Any, combat: dict[str, Any], actor: dict[str, Any],
+        capability: FeatureCapability, intent: dict[str, Any],
+    ) -> str: ...
+
     def _steady_aim_events(
         self, actor: dict[str, Any],
     ) -> list[dict[str, Any]]: ...
@@ -73,6 +102,25 @@ class EffectOperations(Protocol):
         actor: dict[str, Any], capability: FeatureCapability, intent: dict[str, Any], rng: Any,
     ) -> list[dict[str, Any]]: ...
 
+    def _validate_pact_weapon_bind(
+        self, payload_field: str, instance: Any, actor: dict[str, Any],
+        intent: dict[str, Any],
+    ) -> str: ...
+
+    def _pact_weapon_bind_events(
+        self, payload_field: str, actor: dict[str, Any], intent: dict[str, Any],
+        instance: Any = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def _validate_pact_weapon_conjure(
+        self, payload_field: str, instance: Any, actor: dict[str, Any],
+        intent: dict[str, Any],
+    ) -> str: ...
+
+    def _pact_weapon_conjure_events(
+        self, payload_field: str, actor: dict[str, Any], intent: dict[str, Any],
+    ) -> list[dict[str, Any]]: ...
+
 
 def basic_action(
     capability: FeatureCapability, action: CapabilityAction, context: KindContext, rng: Any,
@@ -85,13 +133,92 @@ def basic_action(
 def temp_hp(
     capability: FeatureCapability, action: CapabilityAction, context: KindContext, rng: Any,
 ) -> list[dict[str, Any]]:
+    if capability.effect_source == "species":
+        return context.operations._species_temp_hp_events(context.actor, capability, rng)
     return context.operations._temp_hp_grant_events(context.actor, capability.feature_id, rng)
+
+
+def grant_flight(
+    capability: FeatureCapability, action: CapabilityAction, context: KindContext, rng: Any,
+) -> list[dict[str, Any]]:
+    return context.operations._species_flight_events(
+        context.instance, context.combat, context.actor_id, context.actor, capability,
+    )
+
+
+def validate_large_form(
+    capability: FeatureCapability, action: CapabilityAction, context: KindContext,
+) -> str:
+    return context.operations._validate_species_large_form(
+        context.instance, context.combat, context.actor, capability,
+    )
+
+
+def large_form(
+    capability: FeatureCapability, action: CapabilityAction, context: KindContext, rng: Any,
+) -> list[dict[str, Any]]:
+    return context.operations._species_large_form_events(
+        context.instance, context.combat, context.actor_id, context.actor, capability,
+    )
+
+
+def teleport(
+    capability: FeatureCapability, action: CapabilityAction, context: KindContext, rng: Any,
+) -> list[dict[str, Any]]:
+    return context.operations._species_teleport_events(
+        context.instance, context.combat, context.actor_id, context.actor,
+        capability, context.intent,
+    )
+
+
+def validate_teleport(
+    capability: FeatureCapability, action: CapabilityAction, context: KindContext,
+) -> str:
+    return context.operations._validate_species_teleport(
+        context.instance, context.combat, context.actor, capability, context.intent,
+    )
 
 
 def invisible(
     capability: FeatureCapability, action: CapabilityAction, context: KindContext, rng: Any,
 ) -> list[dict[str, Any]]:
     return context.operations._self_invisible_events(context.actor, capability.feature_id)
+
+
+def validate_pact_weapon_bind(
+    capability: FeatureCapability, action: CapabilityAction, context: KindContext,
+) -> str:
+    """The weapon itself decides; the declaration only says "bond one"."""
+
+    return context.operations._validate_pact_weapon_bind(
+        capability.payload_field, context.instance, context.actor, context.intent,
+    )
+
+
+def bind_pact_weapon(
+    capability: FeatureCapability, action: CapabilityAction, context: KindContext, rng: Any,
+) -> list[dict[str, Any]]:
+    return context.operations._pact_weapon_bind_events(
+        capability.payload_field, context.actor, context.intent, context.instance,
+    )
+
+
+def validate_pact_weapon_conjure(
+    capability: FeatureCapability, action: CapabilityAction, context: KindContext,
+) -> str:
+    """A conjured pact weapon must be a Simple or Martial Melee weapon type."""
+
+    return context.operations._validate_pact_weapon_conjure(
+        capability.payload_field, context.instance, context.actor, context.intent,
+    )
+
+
+def conjure_pact_weapon(
+    capability: FeatureCapability, action: CapabilityAction, context: KindContext, rng: Any,
+) -> list[dict[str, Any]]:
+    return context.operations._pact_weapon_conjure_events(
+        capability.payload_field, context.actor, context.intent,
+    )
 
 
 def resistance_all(

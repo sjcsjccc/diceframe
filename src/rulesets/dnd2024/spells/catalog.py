@@ -1,4 +1,9 @@
-"""Validated compact spell metadata sourced from SRD 5.2.1."""
+"""Validated compact spell metadata sourced from SRD 5.2.1.
+
+The catalog holds exactly the 339 SRD spells.  S0-HT1 removed the synthesized
+"feature spell" table: Eldritch Smite is a declarative hit trigger, not a
+spell, so it has no spell row at all.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +12,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from src.rulesets.bundle import LoadedRulesetBundle
+
+from .descriptions import spell_descriptions
 
 
 SCHOOLS = frozenset({
@@ -26,12 +33,32 @@ def _spell_id(spell_ref: str) -> str:
     return value[len(prefix):] if value.startswith(prefix) else ""
 
 
+def known_spell_refs(bundle: LoadedRulesetBundle) -> frozenset[str]:
+    """Every spell ref the catalog declares, memoised on the content snapshot.
+
+    A reader that only asks "does this ref name a spell?" must not have to build
+    the whole validated catalog (or import a projection that would close an
+    import cycle), so the ref set is its own derived value.
+    """
+
+    def build() -> frozenset[str]:
+        raw = bundle.get("spell_catalog", "srd_spells") or {}
+        return frozenset(
+            f"spell:{row['id']}"
+            for row in raw.get("spells") or ()
+            if isinstance(row, dict) and row.get("id")
+        )
+
+    return bundle.derived("dnd2024.spell_catalog.known_refs", build)
+
+
 @dataclass(frozen=True, slots=True)
 class Dnd2024SpellCatalog:
     content_version: str
     source_ref: str
     labels: dict[str, str]
     spells: dict[str, dict[str, Any]]
+    descriptions: dict[str, str]
 
     @classmethod
     def from_bundle(cls, bundle: LoadedRulesetBundle) -> Dnd2024SpellCatalog:
@@ -80,11 +107,17 @@ class Dnd2024SpellCatalog:
             spells[spell_id] = deepcopy(row)
         if set(labels) != set(spells):
             raise SpellCatalogError("spell locale labels must cover the catalog exactly")
+        descriptions = dict(spell_descriptions(bundle))
+        if set(descriptions) != set(spells):
+            raise SpellCatalogError(
+                "spell description catalog must cover the spell catalog exactly"
+            )
         return cls(
             content_version=bundle.manifest.content_version,
             source_ref=str(raw["source_ref"]),
             labels={str(key): str(value) for key, value in labels.items()},
             spells=spells,
+            descriptions=descriptions,
         )
 
     def get(self, spell_ref: str) -> dict[str, Any] | None:
@@ -92,7 +125,11 @@ class Dnd2024SpellCatalog:
         spell = self.spells.get(spell_id)
         if spell is None:
             return None
-        return {**deepcopy(spell), "ref": f"spell:{spell_id}", "name": self.labels[spell_id]}
+        return {
+            **deepcopy(spell), "ref": f"spell:{spell_id}",
+            "name": self.labels.get(spell_id),
+            "description": self.descriptions.get(spell_id),
+        }
 
     def list_for_class(
         self, class_ref: str, *, maximum_level: int | None = None,
@@ -109,6 +146,7 @@ class Dnd2024SpellCatalog:
                 **deepcopy(spell),
                 "ref": f"spell:{spell_id}",
                 "name": self.labels[spell_id],
+                "description": self.descriptions.get(spell_id),
             })
         return sorted(result, key=lambda item: (item["level"], item["name"], item["id"]))
 

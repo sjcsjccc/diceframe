@@ -43,7 +43,7 @@ from src.rulesets.dnd2024.combat.check_modes import (
     observer_senses,
     vision_codes,
 )
-from src.rulesets.dnd2024.combat.triggered_spells import free_cast_resource
+from src.rulesets.dnd2024.spells.casting import free_cast_resource
 from src.rulesets.dnd2024.features import Dnd2024ClassFeatureResolver
 from src.rulesets.dnd2024.resting import Dnd2024RestEngine
 from src.rulesets.dnd2024.runtime import Dnd2024Runtime
@@ -726,7 +726,7 @@ def test_matrix_10_a_new_concentration_spell_takes_the_mark_with_it() -> None:
 
     engine, instance = _combat(
         {"gm": ranger(17, second_concentration=True)}, {"gm": 20},
-        enemies=[goblin(position=5, hp=300)],
+        enemies=[goblin(position=30, hp=300)],
     )
     _cast_mark(engine, instance)
     events = _attack(engine, instance, rolls=[13, 11, 5, 4])

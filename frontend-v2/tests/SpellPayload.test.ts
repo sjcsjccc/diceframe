@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { buildCastPayload, fallbackAnchorName } from '../src/features/rulesets/dnd2024/combat/hud/spellPayload'
+import { buildCastPayload, castRangeScope, fallbackAnchorName } from '../src/features/rulesets/dnd2024/combat/hud/spellPayload'
 
 /**
  * One builder for both the staged intent and the dry-run (S0-GEO4 step 3).
@@ -103,6 +103,56 @@ describe('cast payload', () => {
     })
     expect(payload!.target_id).toBeUndefined()
   })
+
+  // ---- S0-F42: casting from a borrowed origin ------------------------------
+
+  it('sends origin_actor_id only when a borrowed origin was picked', () => {
+    const borrowed = buildCastPayload(base({
+      spell: MAGIC_MISSILE, targets: ['enemy:goblin-1'], originActorId: 'player:ally',
+    }))
+    expect(borrowed).toMatchObject({
+      type: 'cast_spell', actor_id: 'player:gm', origin_actor_id: 'player:ally',
+    })
+
+    // 自己施法不发这个键：服务端把它当"借位置施法"的门禁，历史载荷形状不变。
+    const own = buildCastPayload(base({
+      spell: MAGIC_MISSILE, targets: ['enemy:goblin-1'], originActorId: '',
+    }))
+    expect(Object.hasOwn(own!, 'origin_actor_id')).toBe(false)
+    const absent = buildCastPayload(base({
+      spell: MAGIC_MISSILE, targets: ['enemy:goblin-1'],
+    }))
+    expect(Object.hasOwn(absent!, 'origin_actor_id')).toBe(false)
+  })
+})
+
+describe('the range scope of a borrowed origin (S0-F42)', () => {
+  const OWN = { kind: 'cells' as const, cells: ['0,0'], reach_ft: 120, long_reach_ft: 0 }
+  const BORROWED = { kind: 'cells' as const, cells: ['8,8', '9,9'], reach_ft: 120, long_reach_ft: 0 }
+  const SCALED = {
+    ...MAGIC_MISSILE,
+    range_scope: OWN,
+    origin_range_scopes: { 'player:ally': BORROWED },
+  }
+
+  it('uses the borrowed origin scope the server projected for that origin', () => {
+    expect(castRangeScope(SCALED, 'player:ally')).toEqual(BORROWED)
+  })
+
+  it('keeps the caster scope when no origin was picked', () => {
+    expect(castRangeScope(SCALED, '')).toEqual(OWN)
+  })
+
+  it('falls back to the caster scope when the server projected none for it', () => {
+    // 服务端只投影存在的 origin；用户态里残留一个没有投影的 id 不能变成"全板可点"
+    // （null 会关掉 rangeGates），而是照旧用自身范围兜底。
+    expect(castRangeScope(SCALED, 'player:other')).toEqual(OWN)
+  })
+
+  it('returns null when nothing can be placed', () => {
+    expect(castRangeScope(null, 'player:ally')).toBeNull()
+    expect(castRangeScope({ spell_ref: 'spell:x' }, 'player:ally')).toBeNull()
+  })
 })
 
 /**
@@ -140,5 +190,126 @@ describe('the creature a point-less cast centers on', () => {
   it('says nothing when no creature was named', () => {
     const spell = { ...FIREBALL, area_anchor: 'target' }
     expect(fallbackAnchorName(spell, [''], null, true, nameOf)).toBe('')
+  })
+})
+
+/**
+ * S0-MV S3-FE: a teleport cast carries either a grid cell or a signed distance,
+ * never both, and `teleport_passengers` exists only when someone rides along.
+ */
+describe('teleport payloads', () => {
+  const ALLY = 'player:ally'
+  const BARD = 'player:bard'
+  const DOOR = {
+    spell_ref: 'spell:dimension_door', mode: 'teleport',
+    companions: { max: 1, within_ft: 5, arrival_ft: 5 },
+    teleport_companions: [ALLY],
+  }
+  const STEP = { spell_ref: 'spell:misty_step', mode: 'teleport' }
+
+  it('sends target_cell and passenger cells on a grid and never teleport_distance', () => {
+    const payload = buildCastPayload(base({
+      spell: DOOR, targets: ['player:gm'], grid: true,
+      teleportCell: { x: 6, y: 5 },
+      teleportPassengers: [{ actorId: ALLY, cell: { x: 7, y: 5 } }],
+    }))
+
+    expect(payload).toMatchObject({
+      type: 'cast_spell',
+      target_cell: { x: 6, y: 5 },
+      teleport_passengers: [{ actor_id: ALLY, target_cell: { x: 7, y: 5 } }],
+    })
+    expect(Object.hasOwn(payload!, 'teleport_distance')).toBe(false)
+  })
+
+  it('omits teleport_passengers entirely for a grid teleport with no companions', () => {
+    const payload = buildCastPayload(base({
+      spell: STEP, targets: ['player:gm'], grid: true, teleportCell: { x: 2, y: 3 },
+    }))
+
+    expect(payload).toMatchObject({ target_cell: { x: 2, y: 3 } })
+    // 空数组也会被服务端当"声明了同行者"拒绝，键本身就不该出现。
+    expect(Object.hasOwn(payload!, 'teleport_passengers')).toBe(false)
+    expect(Object.hasOwn(payload!, 'teleport_distance')).toBe(false)
+  })
+
+  it('refuses a grid teleport without a destination cell or a companion cell', () => {
+    expect(buildCastPayload(base({
+      spell: STEP, targets: ['player:gm'], grid: true, teleportCell: null,
+    }))).toBeNull()
+    expect(buildCastPayload(base({
+      spell: DOOR, targets: ['player:gm'], grid: true,
+      teleportCell: { x: 6, y: 5 },
+      teleportPassengers: [{ actorId: ALLY, cell: null }],
+    }))).toBeNull()
+  })
+
+  it('keeps the signed distance and bare passenger ids in theater', () => {
+    const payload = buildCastPayload(base({
+      spell: DOOR, targets: ['player:gm'], teleportDistance: -30,
+      teleportPassengers: [{ actorId: ALLY, cell: null }],
+    }))
+
+    expect(payload).toMatchObject({
+      teleport_distance: -30,
+      teleport_passengers: [{ actor_id: ALLY }],
+    })
+    expect(Object.hasOwn(payload!, 'target_cell')).toBe(false)
+    const entry = (payload!.teleport_passengers as Array<Record<string, unknown>>)[0]!
+    expect(Object.hasOwn(entry, 'target_cell')).toBe(false)
+  })
+
+  it('omits teleport_passengers in theater when nobody rides along', () => {
+    const payload = buildCastPayload(base({
+      spell: STEP, targets: ['player:gm'], teleportDistance: 25,
+    }))
+
+    expect(payload).toMatchObject({ teleport_distance: 25 })
+    expect(Object.hasOwn(payload!, 'teleport_passengers')).toBe(false)
+  })
+
+  it('refuses companions the server did not project, duplicates and overflow', () => {
+    // 名单外的 id
+    expect(buildCastPayload(base({
+      spell: DOOR, targets: ['player:gm'],
+      teleportPassengers: [{ actorId: 'enemy:goblin-1', cell: null }],
+    }))).toBeNull()
+    // 重复条目
+    expect(buildCastPayload(base({
+      spell: { ...DOOR, companions: { max: 2, within_ft: 5, arrival_ft: 5 }, teleport_companions: [ALLY] },
+      targets: ['player:gm'],
+      teleportPassengers: [{ actorId: ALLY, cell: null }, { actorId: ALLY, cell: null }],
+    }))).toBeNull()
+    // 超出 companions.max
+    expect(buildCastPayload(base({
+      spell: { ...DOOR, teleport_companions: [ALLY, BARD] },
+      targets: ['player:gm'],
+      teleportPassengers: [{ actorId: ALLY, cell: null }, { actorId: BARD, cell: null }],
+    }))).toBeNull()
+    // 法术没有声明同行者（即使给了空名单/单一条目）
+    expect(buildCastPayload(base({
+      spell: STEP, targets: ['player:gm'],
+      teleportPassengers: [{ actorId: ALLY, cell: null }],
+    }))).toBeNull()
+    expect(buildCastPayload(base({
+      spell: { ...DOOR, companions: undefined, teleport_companions: [] },
+      targets: ['player:gm'], teleportPassengers: [{ actorId: ALLY, cell: null }],
+    }))).toBeNull()
+  })
+
+  it('keeps the order the player added companions (max 2) and the bare id', () => {
+    const payload = buildCastPayload(base({
+      spell: { ...DOOR, companions: { max: 2, within_ft: 5, arrival_ft: 5 }, teleport_companions: [ALLY, BARD] },
+      targets: ['player:gm'], grid: true, teleportCell: { x: 4, y: 4 },
+      teleportPassengers: [
+        { actorId: BARD, cell: { x: 5, y: 4 } },
+        { actorId: ALLY, cell: { x: 3, y: 4 } },
+      ],
+    }))
+
+    expect(payload!.teleport_passengers).toEqual([
+      { actor_id: BARD, target_cell: { x: 5, y: 4 } },
+      { actor_id: ALLY, target_cell: { x: 3, y: 4 } },
+    ])
   })
 })

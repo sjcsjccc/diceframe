@@ -449,9 +449,9 @@ def test_the_five_declarations_are_granted_where_the_srd_puts_them(
     assert english.catalog.label("reckless_attack") == "Reckless Attack"
     assert english.catalog.label("staggering_blow") == "Staggering Blow"
     assert chinese.catalog.label("reckless_attack") == "鲁莽攻击"
-    assert chinese.catalog.label("frenzy") == "狂暴"
-    assert chinese.catalog.label("brutal_strike") == "残暴打击"
-    assert chinese.catalog.label("improved_brutal_strike") == "精通残暴打击"
+    assert chinese.catalog.label("frenzy") == "狂怒"
+    assert chinese.catalog.label("brutal_strike") == "凶蛮打击"
+    assert chinese.catalog.label("improved_brutal_strike") == "强化凶蛮打击"
     assert chinese.catalog.label("studied_attacks") == "研习攻击"
     assert chinese.catalog.label("forceful_blow") == "强猛一击"
     assert chinese.catalog.label("hamstring_blow") == "断筋一击"
@@ -530,9 +530,13 @@ def test_reckless_grants_advantage_to_strength_rolls_and_against_itself(
     assert check["rolls"] == [12, 7] and check["natural"] == 12
 
     # The declaration is not limited to Strength attacks; the *Advantage* is.
+    # The shortbow is ranged: step the target out of 5 feet so the roll reads
+    # Reckless alone instead of close-combat ranged Disadvantage.
+    _combat_state(instance)["positions"]["enemy:goblin-1"] = 30
     dex = _check(_attack(engine, instance, weapon_ref="item:shortbow", rolls=[13, 3]))
     assert dex["advantage_mode"] == ""
     assert "reckless" not in {row["code"] for row in dex["advantage_sources"]}
+    _combat_state(instance)["positions"]["enemy:goblin-1"] = 5
 
     # Attacks against the reckless creature have Advantage too: the condition
     # names the side it applies to, so the enemy's roll reads the same data.
@@ -632,6 +636,7 @@ def test_frenzy_needs_rage_a_strength_attack_and_the_declaration(
         runtime,
         {"gm": with_equipment(_RUNTIME, barbarian(17), "item:greataxe", "item:shortbow")},
         initiative={"gm": 20},
+        enemies=[goblin(position=30, hp=200)],
     )
     _enter_rage(engine, instance)
     dex = _attack(engine, instance, weapon_ref="item:shortbow",

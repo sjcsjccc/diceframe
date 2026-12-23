@@ -12,8 +12,8 @@ Two conventions matter when reading the dice sequences:
   roll happens before any combat intent.  With two players the roll order is by
   actor id, so ``player:ally`` is asked before ``player:gm``.
 * An attack that hits a creature the attacker could smite against opens a
-  ``melee_hit_spell`` decision, and that decision blocks every other intent
-  until it is resolved.  ``_attack`` declines it unless a test wants it.
+  ``hit_trigger`` window, and that decision blocks every other intent
+  until it is resolved.  ``_attack`` finishes it with ``done`` unless a test wants it.
 """
 
 from __future__ import annotations
@@ -30,12 +30,17 @@ from src.rulesets.dnd2024.features import Dnd2024ClassFeatureResolver
 from src.rulesets.dnd2024.runtime import Dnd2024Runtime
 from src.rulesets.dnd2024.spells.selection import Dnd2024SpellSelection
 
-from dnd2024_monk_common import SequenceRng, advancement_choices, monk_draft
+from dnd2024_monk_common import (
+    SequenceRng,
+    addressed_weapon_ref,
+    advancement_choices,
+    monk_draft,
+)
 from test_dnd2024_survivor import _instance
 
 # 15/14/13/12/10/8 各用一次：标准数组的唯一合法排列由 builder 校验。
 PALADIN_ABILITIES = {"str": 13, "dex": 10, "con": 14, "int": 8, "wis": 12, "cha": 15}
-# 魅力为负的圣武士：神圣武器的最低 +1 与斥退敌人的"至少一个目标"都靠它验证。
+# 魅力为负的圣武士：圣洁武器的最低 +1 与斥退敌人的"至少一个目标"都靠它验证。
 PALADIN_LOW_CHA = {"str": 15, "dex": 14, "con": 13, "int": 10, "wis": 12, "cha": 8}
 CLERIC_ABILITIES = {"str": 8, "dex": 12, "con": 14, "int": 10, "wis": 15, "cha": 13}
 # 感知为负的牧师：灼烧亡灵固定一颗 d8。
@@ -246,29 +251,29 @@ def _attack(
 
     resolved = engine.resolve_intent(instance, _intent(
         instance, actor_id=actor_id, type="attack", target_id=target_id,
-        weapon_ref=weapon_ref, **extra,
+        weapon_ref=addressed_weapon_ref(instance, actor_id, weapon_ref), **extra,
     ), SequenceRng(list(dice or [15, 3, 3, 3, 3])))
     events = _apply(engine, instance, resolved)
     declined: list[dict] = []
     if decline:
-        declined = _decline_hit_spell(engine, instance, actor_id)
+        declined = _decline_hit_trigger(engine, instance, actor_id)
     return events, declined
 
 
-def _decline_hit_spell(
+def _decline_hit_trigger(
     engine, instance, actor_id: str = "player:gm",
 ) -> list[dict]:
     events: list[dict] = []
     for decision in list(
         ruleset_runtime.state(instance)["combat"].get("pending_decisions") or []
     ):
-        if decision.get("kind") != "melee_hit_spell":
+        if decision.get("kind") != "hit_trigger":
             continue
         if str(decision.get("actor_id") or actor_id) != actor_id:
             continue
         resolved = engine.resolve_intent(instance, _intent(
             instance, actor_id=actor_id, type="decision.resolve",
-            decision_id=decision["decision_id"], option="decline",
+            decision_id=decision["decision_id"], option="done",
         ), SequenceRng([]))
         events.extend(_apply(engine, instance, resolved))
     return events
@@ -463,7 +468,7 @@ def test_abjure_foes_is_the_only_new_capability(sheets, features) -> None:
         )
     }
     assert "abjure_foes" in paladin
-    # 神圣武器与守护至圣斩都不是独立能力：一个挂在攻击意图上，一个挂在施法上。
+    # 圣洁武器与守护至圣斩都不是独立能力：一个挂在攻击意图上，一个挂在施法上。
     assert "sacred_weapon" not in paladin
     assert "smite_of_protection" not in paladin
 
@@ -498,7 +503,9 @@ def test_sacred_weapon_is_activated_by_the_attack_that_uses_it(sheets, selection
         if row["condition"] == "sacred_weapon"
     ]
     assert len(applied) == 1
-    assert applied[0]["weapon_ref"] == MELEE
+    assert applied[0]["weapon_ref"] == addressed_weapon_ref(
+        instance, "player:gm", MELEE,
+    )
     assert applied[0]["feature_id"] == "sacred_weapon"
     # 激活与首个攻击是同一个动作：这一掷已经吃到加值。
     check = _of_type(events, "check.resolved")[0]
@@ -562,7 +569,7 @@ def test_only_a_melee_weapon_can_be_imbued(sheets, weapon_ref) -> None:
     assert "Melee weapon" in resolved["error"]
 
 
-def _without_shield(sheet: dict) -> dict:
+def _without_shield(sheet: dict, bundle=None) -> dict:
     """The same character with the shield taken off.
 
     长弓是 Two-Handed：盾牌绑在手臂上时它根本握不住，握持校验会先拒绝，
@@ -576,14 +583,19 @@ def _without_shield(sheet: dict) -> dict:
     ]
     live["equipment"] = [
         row for row in live.get("equipment") or []
-        if "item_ref" not in row or row.get("item_ref") != "item:shield"
+        if row.get("item_ref") != "item:shield"
+        and str(row.get("item_key") or "") != "shield"
     ]
+    if bundle is not None:
+        Dnd2024CharacterStateReconciler(bundle, locale_bundles=(bundle,)).reconcile(live)
     return live
 
 
 def test_a_ranged_weapon_cannot_be_imbued(sheets, bundle) -> None:
     # 标枪是带 Thrown 的近战武器，可以绑定；真正的远程武器不行。
-    sheet = _without_shield(_with_ammo(_with_item(sheets["paladin3"], bundle, "Longbow")))
+    sheet = _without_shield(
+        _with_ammo(_with_item(sheets["paladin3"], bundle, "Longbow")), bundle,
+    )
     refs = sheet["ruleset_character"]["equipment"]["item_refs"]
     assert "item:longbow" in refs
     engine, instance = _setup(sheet)
@@ -611,7 +623,9 @@ def test_a_thrown_melee_weapon_is_still_a_melee_weapon(sheets) -> None:
     engine, instance = _setup(sheets["paladin3"])
     _start(engine, instance)
     _attack(engine, instance, RANGED, activate_sacred_weapon=True)
-    assert _conditions(instance)["sacred_weapon"]["weapon_ref"] == RANGED
+    assert _conditions(instance)["sacred_weapon"]["weapon_ref"] == addressed_weapon_ref(
+        instance, "player:gm", RANGED,
+    )
 
 
 def test_the_bonus_follows_the_ref_not_the_weapon_name(sheets) -> None:
@@ -628,9 +642,9 @@ def test_the_bonus_follows_the_ref_not_the_weapon_name(sheets) -> None:
         target_id="enemy:goblin-1", weapon_ref=MELEE,
     ), SequenceRng([15, 3, 3, 3, 3]))
     events = _apply(engine, instance, resolved)
-    _decline_hit_spell(engine, instance, "player:ally")
+    _decline_hit_trigger(engine, instance, "player:ally")
     check = _of_type(events, "check.resolved")[0]
-    # 力量 13 → +1，熟练 +2；没有任何神圣武器加值。
+    # 力量 13 → +1，熟练 +2；没有任何圣洁武器加值。
     assert check["modifier"] == 3
     assert "sacred_weapon_bonus" not in check
 
@@ -643,7 +657,7 @@ def test_a_negative_charisma_still_grants_plus_one(sheets) -> None:
     check = _of_type(events, "check.resolved")[0]
     assert check["sacred_weapon_bonus"] == 1
 
-    # 同一角色、同一掷，不激活时少 1：加值确实是神圣武器给的。
+    # 同一角色、同一掷，不激活时少 1：加值确实是圣洁武器给的。
     plain_engine, plain = _setup(sheet)
     _start(plain_engine, plain)
     baseline, _ = _attack(plain_engine, plain, MELEE)
@@ -656,7 +670,9 @@ def test_a_miss_keeps_the_bond(sheets) -> None:
     events, _ = _attack(engine, instance, MELEE, [2, 3, 3], activate_sacred_weapon=True)
     check = _of_type(events, "check.resolved")[0]
     assert check["success"] is False
-    assert _conditions(instance)["sacred_weapon"]["weapon_ref"] == MELEE
+    assert _conditions(instance)["sacred_weapon"]["weapon_ref"] == (
+        addressed_weapon_ref(instance, "player:gm", MELEE)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -734,7 +750,8 @@ def test_dropping_the_weapon_ends_the_bond_and_picking_it_up_does_not(sheets, bu
     _start(engine, instance)
     _attack(engine, instance, MELEE, activate_sacred_weapon=True)
     live = deepcopy(instance.get_character_sheet("gm"))
-    assert live["ruleset_character"]["conditions"]["sacred_weapon"]["weapon_ref"] == MELEE
+    bound_target = addressed_weapon_ref(instance, "player:gm", MELEE)
+    assert live["ruleset_character"]["conditions"]["sacred_weapon"]["weapon_ref"] == bound_target
 
     reconciler = Dnd2024CharacterStateReconciler(bundle, locale_bundles=(bundle,))
     reconciler.reconcile(live)  # 先把 live 行标注出规则身份
@@ -745,7 +762,7 @@ def test_dropping_the_weapon_ends_the_bond_and_picking_it_up_does_not(sheets, bu
     live["equipment"] = dropped
     result = reconciler.reconcile(live)
     assert result is not None
-    assert result["ended_weapon_bindings"] == [MELEE]
+    assert result["ended_weapon_bindings"] == [bound_target]
     assert "sacred_weapon" not in live["ruleset_character"]["conditions"]
 
     # 重新装备同一把武器不会把祝福还回来。
@@ -808,9 +825,14 @@ def test_the_light_fields_are_recorded_as_guided_only(sheets) -> None:
 def _cast_smite(
     engine, instance, slot_level: int = 1, target_id: str = "enemy:goblin-1",
 ) -> list[dict]:
+    decision = next(
+        row for row in _combat(instance).get("pending_decisions") or []
+        if row.get("kind") == "hit_trigger" and row.get("target_id") == target_id
+    )
     resolved = engine.resolve_intent(instance, _intent(
-        instance, type="cast_spell", spell_ref="spell:divine_smite",
-        target_id=target_id, slot_level=slot_level,
+        instance, type="decision.resolve", decision_id=decision["decision_id"],
+        option="choice",
+        trigger={"trigger_id": "spell:divine_smite", "slot_level": slot_level},
     ), SequenceRng([3, 4, 5, 6, 1, 2]))
     return _apply(engine, instance, resolved)
 
@@ -854,7 +876,7 @@ def test_declining_the_smite_does_not_open_half_cover(sheets) -> None:
     _start(engine, instance)
     events, declined = _attack(engine, instance, MELEE, decline=False)
     assert _of_type(events, "dnd2024.decision.pending")
-    declined = _decline_hit_spell(engine, instance)
+    declined = _decline_hit_trigger(engine, instance)
     assert declined
     assert "smite_of_protection" not in _conditions(instance)
 
@@ -1438,7 +1460,9 @@ def test_the_bond_and_the_cover_survive_a_save_and_load(sheets, bundle) -> None:
     fresh_engine, fresh = _instance(reloaded, sheet)
     ruleset_runtime.replace_state(fresh, state)
     conditions = _conditions(fresh)
-    assert conditions["sacred_weapon"]["weapon_ref"] == MELEE
+    assert conditions["sacred_weapon"]["weapon_ref"] == addressed_weapon_ref(
+        fresh, "player:gm", MELEE,
+    )
     assert conditions["smite_of_protection"]["duration"] == "actor_turn_start"
     # 投影是只读的：连续两次读取不会改任何状态。
     before = deepcopy(conditions)

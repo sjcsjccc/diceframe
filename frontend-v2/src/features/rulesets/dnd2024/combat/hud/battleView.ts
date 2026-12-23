@@ -1,4 +1,6 @@
-import type { CharacterPortrait, RulesetCombatTarget, RulesetGridBoard } from '@/api/types'
+import type {
+  CharacterPortrait, RulesetCombatTarget, RulesetGridBoard, RulesetGridWall,
+} from '@/api/types'
 
 /**
  * Presentation model for the combat HUD.
@@ -21,6 +23,12 @@ export interface BattleToken {
   hp: number
   maxHp: number
   hpRatio: number
+  /**
+   * Temporary HP in front of `hp` (S0-IT4b). Deliberately not folded into `hp`
+   * and not part of `hpRatio`: the buffer is spent before real damage, and
+   * stretching the bar for it would misreport how close to 0 a character is.
+   */
+  tempHp: number
   armorClass?: number
   conditions: string[]
   coord: BattleCoord
@@ -85,6 +93,7 @@ export function buildBattleTokens(
       hp,
       maxHp: Number(actor.max_hp) || 0,
       hpRatio: Math.max(0, Math.min(1, hp / maxHp)),
+      tempHp: Number(actor.temp_hp) || 0,
       armorClass: actor.armor_class,
       conditions: Object.keys(actor.conditions || {}),
       coord,
@@ -103,12 +112,65 @@ export function buildBattleTokens(
  * Distance in feet between two coordinates; the single place that knows the
  * metric. Grid coords (both carry `y`) use the D&D 2024 Chebyshev rule — every
  * step, diagonals included, costs one cell — while theater stays single-axis.
+ *
+ * This is the **ruler**, and it stays the ruler even when the table prices a
+ * diagonal differently: range, areas, cover and reach are all measured, not
+ * walked. What a move costs is `movePriceFt` below.
  */
 export function battleDistance(from: BattleCoord, to: BattleCoord, cellSize = 5): number {
   if (from.y !== undefined && to.y !== undefined) {
     return Math.max(Math.abs(from.x - to.x), Math.abs(from.y - to.y)) * cellSize
   }
   return Math.abs(from.x - to.x)
+}
+
+/**
+ * The diagonal rule the table plays, as the server projects it on the move
+ * action (`diagonal_mode` / `diagonal_steps`). Both travel with the budget so
+ * the hint can never price a move the server will refuse.
+ */
+export interface DiagonalRule {
+  mode?: string
+  steps?: number
+}
+
+/**
+ * Extra cells `steps` diagonals owe, mirroring `combat/diagonal.py`.
+ *
+ * `steps` is how many diagonals the turn has already crossed, so the first step
+ * of a turn is cheap under `alternating`. The server remains authoritative: this
+ * only decides what to paint as reachable.
+ */
+export function diagonalExtraCells(mode: string | undefined, steps: number, taken = 0): number {
+  if (steps <= 0) return 0
+  if (mode === 'steep') return steps
+  if (mode !== 'alternating') return 0
+  let extra = 0
+  for (let index = 0; index < steps; index += 1) {
+    if ((taken + index) % 2) extra += 1
+  }
+  return extra
+}
+
+/**
+ * What one grid move costs: the ruler's distance plus the diagonal surcharge.
+ *
+ * Deliberately not folded into `battleDistance`: a diagonally measured 10 ft gap
+ * and a 15 ft walk to the cell ten feet away are both true, and the dock has to
+ * say the second while the range labels say the first.
+ */
+export function movePriceFt(
+  from: BattleCoord,
+  to: BattleCoord,
+  cellSize = 5,
+  rule: DiagonalRule = {},
+): number {
+  if (from.y === undefined || to.y === undefined) return Math.abs(to.x - from.x)
+  const dx = Math.abs(to.x - from.x)
+  const dy = Math.abs(to.y - from.y)
+  const diagonals = Math.min(dx, dy)
+  const extra = diagonalExtraCells(rule.mode, diagonals, Math.max(0, Number(rule.steps) || 0))
+  return (Math.max(dx, dy) + extra) * cellSize
 }
 
 // ── single-axis layout ──────────────────────────────────────────────────────
@@ -182,6 +244,23 @@ export function gridCellKey(x: number, y: number): string {
   return `${x},${y}`
 }
 
+/**
+ * The cells the map itself marks difficult (S0-TERRAIN2).
+ *
+ * Absent means none: every board written before the layer, and every theater
+ * board, has no terrain block at all.
+ */
+export function difficultCellKeys(board: RulesetGridBoard): Set<string> {
+  const marked = board.terrain?.difficult || []
+  return new Set(marked.map(([x, y]) => gridCellKey(x, y)))
+}
+
+/** The cells the map marks as deep water, keyed for the reachability hint. */
+export function deepWaterCellKeys(board: RulesetGridBoard): Set<string> {
+  const marked = board.terrain?.deep_water || []
+  return new Set(marked.map(([x, y]) => gridCellKey(x, y)))
+}
+
 interface GridPlacement {
   x: number
   y: number
@@ -235,6 +314,21 @@ function segmentsCross(
   return false
 }
 
+/**
+ * Whether this wall stops a walking token.
+ *
+ * The server already decided it: `blocks_movement` is false for a hedge or a
+ * curtain, and `door_state` is `open` while the GM holds a door open. Reading
+ * only the coordinates here would draw a board that disagrees with the engine --
+ * a player could not click through a door the server would happily let them
+ * walk through, and the hint would refuse a move the rules allow.
+ */
+function blocksMovement(wall: RulesetGridWall): boolean {
+  if (wall.blocks_movement === false) return false
+  if (wall.door === false) return true
+  return wall.door_state !== 'open'
+}
+
 /** Whether the straight anchor-to-anchor segment crosses any blocking wall. */
 export function gridWallBlocks(
   walls: RulesetGridBoard['walls'],
@@ -246,37 +340,63 @@ export function gridWallBlocks(
   const h = footprint?.h ?? 1
   const [ax, ay] = anchorOf({ x: start.x, y: start.y, w, h })
   const [bx, by] = anchorOf({ x: end.x, y: end.y, w, h })
-  return (walls || []).some(wall => segmentsCross(ax, ay, bx, by, wall.x0, wall.y0, wall.x1, wall.y1))
+  return (walls || []).some(wall => (
+    blocksMovement(wall)
+    && segmentsCross(ax, ay, bx, by, wall.x0, wall.y0, wall.x1, wall.y1)
+  ))
 }
 
 /**
  * Cells the acting token may move to within its remaining budget, avoiding
  * occupied footprints and walls. Hint only — the server stays authoritative.
+ *
+ * The budget is spent at `movePriceFt`'s price, not at one cell per step: with
+ * a diagonal variant on, "six cells away" can cost 45 feet, and a radius test
+ * would paint cells the gate then refuses.
  */
 export function gridReachableCells(
   board: RulesetGridBoard,
   tokens: BattleToken[],
   actorId: string,
   movementRemaining: number,
+  diagonal: DiagonalRule = {},
 ): Set<string> {
   const reachable = new Set<string>()
   const mover = tokens.find(token => token.id === actorId)
   if (!mover || mover.coord.y === undefined) return reachable
   const start = placementOf(mover)
   const cellSize = Math.max(1, Number(board.cell_size) || 5)
-  const budgetCells = Math.floor(Math.max(0, movementRemaining) / cellSize)
-  if (budgetCells <= 0) return reachable
+  const budget = Math.max(0, movementRemaining)
+  if (budget < cellSize) return reachable
   const occupied = new Set<string>()
   for (const token of tokens) {
     if (token.id === actorId || token.coord.y === undefined) continue
     for (const [cx, cy] of footprintCells(placementOf(token))) occupied.add(gridCellKey(cx, cy))
   }
   const walls = board.walls || []
+  // The fallback is a straight-line estimate, so the bog price is charged once
+  // per target rather than once per crossed cell: a lower bound, which shows
+  // fewer cells than the server allows. Fewer is safe -- the player cannot
+  // click a cell that the real price would have refused.
+  const bogged = difficultCellKeys(board)
+  const soaked = deepWaterCellKeys(board)
   for (let x = 0; x + start.w <= board.width; x += 1) {
     for (let y = 0; y + start.h <= board.height; y += 1) {
       if (x === start.x && y === start.y) continue
-      if (Math.max(Math.abs(x - start.x), Math.abs(y - start.y)) > budgetCells) continue
       const target: GridPlacement = { x, y, w: start.w, h: start.h }
+      const overBog = footprintCells(target).some(([cx, cy]) => bogged.has(gridCellKey(cx, cy)))
+      // Deep water is charged the same way and for the same reason: one price
+      // per target, which is a lower bound on the real per-cell price. A
+      // swimmer is charged here too, so the hint can hide a cell they could
+      // actually use -- fewer is safe, and the server's own set is what gates
+      // the click whenever it exists.
+      const overWater = footprintCells(target).some(
+        ([cx, cy]) => soaked.has(gridCellKey(cx, cy)),
+      )
+      const price = movePriceFt(start, { x, y }, cellSize, diagonal)
+        + (overBog ? cellSize : 0)
+        + (overWater ? cellSize : 0)
+      if (price > budget) continue
       if (footprintCells(target).some(([cx, cy]) => occupied.has(gridCellKey(cx, cy)))) continue
       if (gridWallBlocks(walls, start, target, { w: start.w, h: start.h })) continue
       reachable.add(gridCellKey(x, y))

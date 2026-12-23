@@ -1,0 +1,12 @@
+{
+  "locale_schema_version": 1,
+  "locale": "en",
+  "target": {
+    "kind": "item",
+    "id": "cloak_of_protection"
+  },
+  "fields": {
+    "name": "Cloak of Protection",
+    "description": "Cloak of Protection: grants a +1 bonus to Armor Class and saving throws; requires attunement."
+  }
+}

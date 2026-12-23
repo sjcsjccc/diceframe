@@ -69,6 +69,16 @@ class RulesetCapabilities:
     # Remote adapters must opt in before sending the optional automatic-intent
     # RPC; authoritative intents or deterministic combat alone do not imply it.
     automatic_intents: bool = False
+    # Remote adapters must opt in before the optional world-clock expiry RPC
+    # is sent.  The host asks the runtime for due field-effect event batches
+    # and applies them through the normal event-batch bridge; undeclared
+    # runtimes have no field expiry to sweep.
+    world_clock_expiry: bool = False
+
+    # Character workbench protocol (plan/evaluate/commit/sheet).  Only runtimes
+    # that declare this bit receive those calls; undeclared runtimes keep the
+    # legacy builder surface.
+    character_workbench: bool = False
 
     def __post_init__(self) -> None:
         if self.combat_scheduler and self.combat_scheduler not in SCHEDULER_KINDS:
@@ -449,6 +459,21 @@ class PublicTimelineProjectionRuntime(Protocol):
     ) -> dict[str, str]: ...
 
 
+@runtime_checkable
+class CombatNarrativeRuntime(Protocol):
+    """Optional ruleset-owned, deterministic narration facts for battle batches.
+
+    Returned dicts may carry generic optional keys consumed by the core
+    projector: ``transcript_reset``, ``transcript_lines``, ``transcript_clear``
+    (the in-combat narrative transcript) and ``beat`` (one bounded, localized
+    key-beat fact block for post-commit GM narration).
+    """
+
+    def combat_narrative_projection(
+        self, instance: Any, batch: dict[str, Any], locale: str,
+    ) -> dict[str, Any] | None: ...
+
+
 # 只描述"哪一类角色事实动过"，不描述动成了什么。Ruleset 收到提示后自行重读
 # 当前权威角色状态，因此 live state 始终是唯一 authority，projection 不会退化
 # 成第二份业务事实。第一版只有 equipment / inventory 会被实际发出。
@@ -479,6 +504,35 @@ class CharacterStateReconciliationRuntime(Protocol):
         user_id: str,
         changed_domains: frozenset[str],
     ) -> dict[str, Any] | None: ...
+
+
+@runtime_checkable
+class CharacterWorkbenchRuntime(Protocol):
+    """Optional character workbench protocol declared by a ruleset runtime.
+
+    The host only calls these methods when ``RulesetCapabilities`` declares
+    ``character_workbench``.  Requests and results are plain JSON-compatible
+    dicts so the generic web layer never imports ruleset models.
+    """
+
+    def workbench_plan(
+        self, rule: Any, request: dict[str, Any], *,
+        target_character: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def workbench_evaluate(
+        self, rule: Any, request: dict[str, Any], *,
+        target_character: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def workbench_sheet(self, rule: Any, request: dict[str, Any]) -> dict[str, Any]: ...
+
+    def workbench_roll(self, rule: Any, request: dict[str, Any]) -> dict[str, Any]: ...
+
+    def workbench_commit(
+        self, rule: Any, request: dict[str, Any], *,
+        target_character: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
 
 
 @runtime_checkable

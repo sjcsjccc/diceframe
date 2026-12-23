@@ -91,6 +91,7 @@ All of these can appear to work in the short term, but they create a second auth
 | D&D Campaign / Session 0 | `src/rulesets/dnd2024/campaign/` | EventBatch / reducer | D&D Ruleset State |
 | D&D characters | `src/rulesets/dnd2024/character/` | ruleset character lifecycle | `ruleset_character` |
 | D&D rest | `src/webui/services/ruleset_rest.py` | D&D resting domain | D&D Runtime |
+| Journey (travel / road events) | `src/webui/services/ruleset_travel.py` | `src/rulesets/dnd2024/exploration/` (`travel` / `travel_options` / `event_tables`) | D&D Ruleset State (`state["journey"]`) + WorldState clock |
 | Recovery / rest, treatment, story rewards, intermission Luck | `src/webui/services/resource_recovery.py` | `src/engine/modules/resource_recovery.py`, `src/rulesets/resource_recovery.py`, `src/webui/services/recovery_projection.py` | Character resources, WorldState clock and one-use recovery ledger |
 | D&D advancement | `src/webui/services/ruleset_advancement.py` | progression / character reconciliation | D&D Runtime |
 | Ruleset capability | `src/rulesets/contracts.py` | `registry.py` | Runtime capability contract |
@@ -107,13 +108,16 @@ All of these can appear to work in the short term, but they create a second auth
 | Adventure Bundle | `src/adventures/` | ruleset adventure binding | Adventure package |
 | Plugins | `src/plugin_host/host.py` | descriptors / capabilities | PluginHost |
 | Bot | `src/bots/bridge_core/` | DiceFrame HTTP API | Server API |
-| Web login / Access | `src/webui/access_control.py` | middleware / session | Web Access |
+| Web login / Access / First-run setup | `src/webui/access_control.py` / `src/webui/first_run_setup.py` | middleware / session / loopback setup | Web Access |
 | Mobile QR sign-in | `src/webui/pairing.py` | routes / device token | Access Control |
-| WebUI startup | `web_server.py` | composition / application / bootstrap | Composition Root |
+| WebUI startup / ready banner / browser launch | `web_server.py` / `src/webui/startup_presentation.py` | composition / application / bootstrap | Composition Root |
+| Frontend UI Bundle hot update | `src/webui/ui_bundles.py` | `static-v3/` / `data/ui-bundles/` | UI Bundle service |
 | Runtime config reload | `src/webui/config_controller.py` | RuntimeConfig / composition | ConfigStore |
-| Frontend room creation | `frontend-v2/src/features/create/CreateView.vue` | API / server validation | Server |
-| Frontend main play view | `frontend-v2/src/features/play/PlayView.vue` | play components / ruleset UI | Projection only |
-| D&D combat frontend | `frontend-v2/src/features/rulesets/dnd2024/combat/` | gameplay projection | Server projection |
+| Stage-1 structured state mutation legality | `src/engine/state_mutation_legality.py` | `RoundProcessor` / `NPC_ADMISSION` / `PlotTracker` | Server + WorldState |
+| D&D 2024 advantage/passive checks & surprise | `src/rulesets/dnd2024/checks.py` / `surprise.py` | `runtime.py` / `combat/` | D&D Runtime |
+| Frontend room creation (V3 default) | `frontend-v3/src/pages/create/CreatePage.vue` | API / server validation | Server |
+| Frontend main play view (V3 default) | `frontend-v3/src/pages/play/PlayPage.vue` | play / dossier / workbench / tactical-scene | Projection only |
+| D&D builder & combat frontend (V3 default) | `frontend-v3/src/features/rulesets/` | gameplay projection / builder API | Server projection |
 | Image generation | `src/imagegen/` | generated image service / assets | Image service |
 | TTS / ASR | `src/tts/` / `src/asr/` | webui services | Media service |
 | Updater | updater service | launcher / docker launcher | Deployment boundary |
@@ -639,33 +643,28 @@ The architecture intent is: **routes own HTTP shape, services own use cases, Web
 
 ## 3.3 Frontend Structure
 
-The current frontend lives under `frontend-v2/` and follows a feature-oriented Vue/TypeScript structure:
+The default frontend lives under `frontend-v3/` (built to `static-v3/`, served at `/`, and supporting signed frontend hot-update bundles via `src/webui/ui_bundles.py` and [ADR-0018](adr/0018-frontend-bundle-hot-update.md)). The legacy `frontend-v2/` codebase (`static-v2/`) is retained as a frozen compatibility snapshot at `/legacy/` and receives no new features.
+
+`frontend-v3/` uses Vue 3 + TypeScript + Tailwind CSS + `reka-ui` primitives with independent five-locale catalogs (no `@v2-i18n` coupling):
 
 ```text
-frontend-v2/src/
-├─ api/                 backend API client
-├─ components/          shared UI
-├─ composables/         reusable state / behavior
-├─ features/
-│  ├─ admin/
-│  ├─ auth/
-│  ├─ create/
-│  ├─ legal/
-│  ├─ lorebook/
-│  ├─ overview/
-│  ├─ peer/
-│  ├─ play/
-│  ├─ player/
-│  ├─ plugins/
-│  ├─ rulesets/
-│  └─ worlds/
-├─ i18n/
-├─ navigation/
-├─ peer/
-├─ router/
+frontend-v3/src/
+├─ api/                 backend API client & shared types (with nullable P2P hook)
+├─ components/          reka-ui based primitives (DfModal/DfSwitch/DfPopover/DfTabs, etc.)
+├─ composables/         lifecycle-safe side effects & cross-page reactive logic
+├─ features/            cross-page domain modules (create / rulesets / tactical-scene / creator / df-agent, etc.)
+├─ i18n/locales/        independent five-locale JSON catalogs (zh-CN / en / ja / de / ru)
+├─ layout/              AppShell (3-group left sidebar + top bar tools)
+├─ pages/               route pages (overview / create / play / join / characters / lorebook / library / modules / rules / creator / memory / logs / plugins / settings / town / peer)
+├─ peer/                experimental WebRTC player direct-connect protocol & host bridge
+├─ stores/              Pinia stores
+├─ styles/              design tokens & base styles
+├─ router/              navigation guards & unsaved-changes protection
 ├─ App.vue
 └─ main.ts
 ```
+
+See [frontend-v3/README.md](../frontend-v3/README.md) and [FRONTEND_V3_COLLABORATION_SPEC.md](FRONTEND_V3_COLLABORATION_SPEC.md).
 
 Frontend rules:
 
@@ -674,6 +673,8 @@ Frontend rules:
 - Use backend `ruleset capabilities / available_intents` for professional-rules capabilities;
 - Do not treat whether a button is visible as authorization;
 - UI capability gating is an experience layer only; the server must validate again.
+
+> **Frozen legacy note (`frontend-v2/` at `/legacy/`)**: The `frontend-v2/` internal paths noted immediately below (`useRulesetGameplay.ts`, `useGame.ts`, `FriendJoinPanel.vue`, `styles/index.css`) document the frozen `/legacy/` snapshot; all new UI work and fixes land in `frontend-v3/` and must pass `cd frontend-v3 && npm run check`.
 
 Ruleset gameplay projections are owned by `features/play/useRulesetGameplay.ts`, sharing one available-actions response for declarative panels and the action catalogue. Fetching requires only the backend's `authoritative_intents` capability, not `deterministic_combat` or sequential/composite actions; combat tools retain their separate capability gate. A game, viewer, GM-role or runtime switch immediately clears the projection and invalidates old requests. Rounds, ruleset-state signals and visible-page polling refresh it.
 
@@ -3564,7 +3565,7 @@ Equipment prerequisites are handled by:
 src/rulesets/dnd2024/features/equipment.py
 ```
 
-which reads canonical `equipment.item_refs` and weapon profiles from the combat catalog, such as:
+which reads canonical `equipment.items` (the per-instance projection, de-duplicated by base ref; `equipment.item_refs` is kept as a compatibility view for older readers) and weapon profiles from the combat catalog, such as:
 
 ```text
 weapon category
@@ -3684,12 +3685,16 @@ validate → resolve → events → reducer
 
 not “the AI said the monster dealt 8 damage, so subtract 8.”
 
-`combat/triggered_spells.py` owns spells added after a melee hit. `divine_smite`
-uses a `melee_hit_spell` decision in the existing `pending_decisions` state:
-the attack and base damage are rolled once; the server owns the target, critical,
-and damage context. Casting or declining commits the damage and applicable
+`combat/hit_triggers.py` owns the unified post-hit trigger window (the
+`hit_trigger` decision; `combat/hit_trigger_candidates.py` builds its candidates
+from declarative feature triggers and from `Window.ON_HIT` spells such as
+`divine_smite`): a hit may pick several triggers in sequence, recomputing the
+remaining rows and effective costs after each pick, and only `done` commits the
+hit atomically. The attack and base damage are rolled once; the server owns the
+target, critical, and damage context. The commit lands the damage and applicable
 bonus action, spell slot or class use in one EventBatch, with one concentration
-check for the attack's combined damage. Automation never answers a human's decision.
+check for the attack's combined damage. `combat/triggered_spells.py` keeps the
+spell-trigger cost and settlement fragment. Automation never answers a human's decision.
 Feature/rest catalogs declare the level-two `paladins_smite` grant, one free use,
 and Long Rest recovery. Lorebooks and LLMs cannot grant it. Combat spell projections
 report unavailable reasons rather than hiding prepared spells with no legal cast.
@@ -3758,9 +3763,9 @@ Attack add-ons register in `features/attack_declarations.py`. New intents select
 `stunning_strike`, `quivering_palm`, or `hurl_through_hell`. The registry validates IDs
 and intent surfaces without changing rule timing: Sacred Weapon affects the current roll,
 while Stunning Strike spends Focus after a hit. Legacy flags remain accepted as compatibility
-inputs, but cannot be mixed with the ID array. Hit-spell decisions still read declarations from
-`attack_hit_triggers` on held damage. This field is absent from committed damage events
-and non-GM decision projections.
+inputs, but cannot be mixed with the ID array. The hit-trigger window's commit and hit settlement
+still read declarations from `attack_hit_triggers` on held damage. This field is absent from
+committed damage events and non-GM decision projections.
 
 ---
 
@@ -6674,7 +6679,7 @@ The launcher is a liquid-glass d20 familiar (`AssistantAvatar`): purely presenta
 
 Independent authoring, gameplay, world, settings, library and plugin adapters delegate to their owners. Lorebook visibility follows the actual audience policy: visibility-only writes submit actual-row `visible_to` patches, while ordinary `write_lorebook_entries` prepared payloads contain the entry bodies to be written and perform normal content writes. The single-entry setter and ordinary writer share the same policy, so splitting a change cannot bypass approval. `set_lorebooks_visibility(book_ids, audience, ...)` first resolves an explicit 1..128 canonical book ID list from the live catalog, bounded to 1000 entries per book. Scope binds the owner-resolved book target; `game_key` only validates live characters and does not authorize a book. Low-risk GM narrowing may run under a task covering the canonical targets; expansion to public or new characters uses one sealed multi-book approval. The signed plan binds immutable payload, assessment, version and contract digest; the 4 MiB limit applies only to `prepared.payload`. It reports success, failure, unconfirmed and not-executed books with `unconfirmed_count`, supports cancellation between books, and writes each book in its own transaction: hidden `visibility_plan_book` records idempotently coordinate the parent receipt, while the revocable child records remain `kind=write_entries` with the `visibility_only` marker, without a cross-book transaction. `POST /api/assistant/agent/resume` is the owner's explicit confirmation of the sealed plan's remaining targets; it rechecks plan/contract/TTL and every incomplete target, and automatic execution rechecks the live task grant per book rather than relying on a revoked grant, then skips committed receipts. Repeated confirmation returns the stored response and never retries partial writes. Only registered resumable executors reconcile owner receipts; unknown mutations remain `recovery_required`. Visibility-only prepared payloads contain no authorization body; private-marker scanning is validation only, and recovery ignores derived revision/time fields only for visibility-only records. The current-page scope still requires an explicit All selection when no ID is available. World facts use World Runtime operations. Rest, recovery, story, adventure and rules actions retain domain revisions, identities and server dice. New registered actions become discoverable; unregistered features still need adapters. See [ADR-0011](adr/0011-application-actions-and-agent-delegation.md).
 
-Ruleset-owned tools (D&D 2024's `set_cover`, a cover ruling, and `set_condition`, a condition ruling) are registered by `assistant_ruleset_tools.py` under one `ruleset-<runtime>` domain. Their visibility depends on the game the session is currently viewing: `_visible_ruleset_domains()` requires the owner to be that game's GM or a player and resolves the game's runtime, otherwise only global capabilities remain. A missing `game_key`, an unknown game or a failed resolution yields the empty set, never "everything visible". The initial catalog, `search_capabilities`, `describe_capability`, the HTTP capabilities endpoint and the domain list of the initial payload are filtered by the same scope (before counts and paging), and the call layer checks again; an invisible tool and a missing one return the same error. A ruleset domain must be granted explicitly like any other, and "an empty list means every domain" keeps its meaning. The ruleset adapter only turns arguments into a structured intent and submits it through `submit_ruleset_intent`, the same authoritative path the table uses, so GM identity and mechanics are still decided by the ruleset. Runtimes, and which tools each runtime offers, are currently listed explicitly at the composition root (`_agent_ruleset_runtime_ids()` / `_ruleset_tool_builders()`), and action names are globally unique. See [ADR-0011](adr/0011-application-actions-and-agent-delegation.md).
+Ruleset-owned tools (D&D 2024's `set_cover`, a cover ruling, `set_condition`, a condition ruling, and `set_door`, a door ruling) are registered by `assistant_ruleset_tools.py` under one `ruleset-<runtime>` domain. Their visibility depends on the game the session is currently viewing: `_visible_ruleset_domains()` requires the owner to be that game's GM or a player and resolves the game's runtime, otherwise only global capabilities remain. A missing `game_key`, an unknown game or a failed resolution yields the empty set, never "everything visible". The initial catalog, `search_capabilities`, `describe_capability`, the HTTP capabilities endpoint and the domain list of the initial payload are filtered by the same scope (before counts and paging), and the call layer checks again; an invisible tool and a missing one return the same error. A ruleset domain must be granted explicitly like any other, and "an empty list means every domain" keeps its meaning. The ruleset adapter only turns arguments into a structured intent and submits it through `submit_ruleset_intent`, the same authoritative path the table uses, so GM identity and mechanics are still decided by the ruleset. Runtimes, and which tools each runtime offers, are currently listed explicitly at the composition root (`_agent_ruleset_runtime_ids()` / `_ruleset_tool_builders()`), and action names are globally unique. See [ADR-0011](adr/0011-application-actions-and-agent-delegation.md).
 
 Creator Studio Agent uses `creator_project_inspect` for a paginated file index without source text. The old `creator_project_read` tool is a first-page index alias, not a full snapshot. `creator_project_read_file` returns exact Unicode code-point ranges for an owned project, revision and path. Pagination is pinned to the revision; edits require a fresh locator, not a stale cache. History retains a range intact or explicitly omits its body while preserving a re-fetchable reference. Three consecutive redundant reads without a new page, range or revision pause the task. A range is not a replacement file; the Agent rejects whole-file replacements when the run read only part of that source. The manual editor API, approval boundary, `expected_revision` and receipts are unchanged.
 

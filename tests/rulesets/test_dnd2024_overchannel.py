@@ -73,6 +73,18 @@ def usage_events(result: dict) -> list[dict]:
     ]
 
 
+def damages_to(result: dict, target_id: str = "enemy:goblin-1") -> list[dict]:
+    """Every damage event against a target; multi-dart spells emit one per dart."""
+
+    return [
+        event for event in events_of(result)
+        if event["type"] == "resource.changed"
+        and event.get("resource") == "hp"
+        and event.get("target_id") == target_id
+        and not event.get("healing")
+    ]
+
+
 def event_index(result: dict, predicate) -> int:
     return next(index for index, event in enumerate(events_of(result)) if predicate(event))
 
@@ -123,9 +135,12 @@ def test_declaring_overchannel_is_strictly_optional(wizard14, runtime: Dnd2024Ru
     engine, instance = new_combat(runtime, wizard14, enemies=[big_enemy()])
     grant(instance, "spell:magic_missile")
 
-    # Omitted: baseline dice, no usage event, no counter movement.
-    baseline = cast(engine, instance, "spell:magic_missile", 1, ["enemy:goblin-1"], rolls=[1, 1, 2])
-    assert damage_to(baseline, "enemy:goblin-1")["rolls"] == [1, 1, 2]
+    # Omitted: each dart rolls its own d4, no usage event, no counter movement.
+    baseline = cast(
+        engine, instance, "spell:magic_missile", 1, ["enemy:goblin-1"] * 3,
+        rolls=[1, 1, 2],
+    )
+    assert [event["rolls"] for event in damages_to(baseline)] == [[1], [1], [2]]
     assert usage_events(baseline) == []
     assert usage_count(instance) == 0
 
@@ -133,10 +148,10 @@ def test_declaring_overchannel_is_strictly_optional(wizard14, runtime: Dnd2024Ru
     engine, instance = new_combat(runtime, wizard14, enemies=[big_enemy()])
     grant(instance, "spell:magic_missile")
     explicit = cast(
-        engine, instance, "spell:magic_missile", 1, ["enemy:goblin-1"],
+        engine, instance, "spell:magic_missile", 1, ["enemy:goblin-1"] * 3,
         rolls=[1, 1, 2], overchannel=False,
     )
-    assert damage_to(explicit, "enemy:goblin-1")["rolls"] == [1, 1, 2]
+    assert [event["rolls"] for event in damages_to(explicit)] == [[1], [1], [2]]
     assert usage_events(explicit) == []
     assert usage_count(instance) == 0
 
@@ -208,13 +223,13 @@ def test_first_use_maximizes_and_is_free(wizard14, runtime: Dnd2024Runtime) -> N
     grant(instance, "spell:magic_missile")
 
     result = cast(
-        engine, instance, "spell:magic_missile", 1, ["enemy:goblin-1"],
+        engine, instance, "spell:magic_missile", 1, ["enemy:goblin-1"] * 3,
         rolls=[1, 1, 1], overchannel=True,
     )
-    damage = damage_to(result, "enemy:goblin-1")
-    assert damage["amount"] == 15, "3d4 + 3 maximized keeps the flat +3"
-    assert damage["rolls"] == []
-    assert damage["overchannel"] is True
+    damages = damages_to(result)
+    assert [damage["amount"] for damage in damages] == [5, 5, 5]
+    assert all(damage["rolls"] == [] for damage in damages)
+    assert all(damage["overchannel"] is True for damage in damages)
     assert not any(event.get("overchannel_cost") for event in events_of(result))
     usage = usage_events(result)
     assert len(usage) == 1
@@ -225,19 +240,19 @@ def test_first_use_maximizes_and_is_free(wizard14, runtime: Dnd2024Runtime) -> N
     assert usage_count(instance) == 1
 
 
-def test_upcast_dice_are_maximized(wizard14, runtime: Dnd2024Runtime) -> None:
+def test_upcast_darts_are_maximized(wizard14, runtime: Dnd2024Runtime) -> None:
     engine, instance = new_combat(runtime, wizard14, enemies=[big_enemy()])
     grant(instance, "spell:magic_missile")
 
     result = cast(
-        engine, instance, "spell:magic_missile", 2, ["enemy:goblin-1"],
+        engine, instance, "spell:magic_missile", 2, ["enemy:goblin-1"] * 4,
         rolls=[1, 1, 1, 1], overchannel=True,
     )
-    damage = damage_to(result, "enemy:goblin-1")
-    # 3d4 + 3 base plus one upcast die of 1d4 + 1, every die maximized.
-    assert damage["amount"] == 4 * 4 + 4
-    assert damage["rolls"] == []
-    assert damage["overchannel"] is True
+    damages = damages_to(result)
+    # A 2nd-level slot creates one extra dart; every dart is 1d4+1 maximized.
+    assert [damage["amount"] for damage in damages] == [5, 5, 5, 5]
+    assert all(damage["rolls"] == [] for damage in damages)
+    assert all(damage["overchannel"] is True for damage in damages)
 
 
 def test_saving_throw_maximizes_before_halving(wizard14, runtime: Dnd2024Runtime) -> None:
@@ -260,7 +275,7 @@ def test_saving_throw_maximizes_before_halving(wizard14, runtime: Dnd2024Runtime
 
 
 def test_every_ray_is_maximized_and_charged_once(wizard14, runtime: Dnd2024Runtime) -> None:
-    target = enemy("goblin-1", hp=300)
+    target = enemy("goblin-1", position=30, hp=300)
     engine, instance = new_combat(runtime, wizard14, enemies=[target])
     grant(instance, "spell:scorching_ray")
 
@@ -284,7 +299,10 @@ def test_every_ray_is_maximized_and_charged_once(wizard14, runtime: Dnd2024Runti
 def test_spell_attack_still_rolls_and_a_miss_still_counts(
     wizard14, runtime: Dnd2024Runtime,
 ) -> None:
-    engine, instance = new_combat(runtime, wizard14, enemies=[big_enemy()])
+    # 远程法术攻击：目标放到 5 尺外，只测命中/失手与超限导能计数。
+    engine, instance = new_combat(
+        runtime, wizard14, enemies=[enemy("goblin-1", position=30, hp=300)],
+    )
     grant(instance, "spell:chromatic_orb")
     prime(instance, 1)
 
@@ -295,7 +313,9 @@ def test_spell_attack_still_rolls_and_a_miss_still_counts(
     assert damage_to(hit, "enemy:goblin-1")["amount"] == 24  # 3d8 maximized
     assert overchannel_cost(hit)["amount"] == 24  # 2d12, one slot level
 
-    engine, instance = new_combat(runtime, wizard14, enemies=[big_enemy()])
+    engine, instance = new_combat(
+        runtime, wizard14, enemies=[enemy("goblin-1", position=30, hp=300)],
+    )
     grant(instance, "spell:chromatic_orb")
     miss = cast(
         engine, instance, "spell:chromatic_orb", 1, ["enemy:goblin-1"],
@@ -401,6 +421,7 @@ def test_self_damage_targets_the_caster_before_victory(
     events = events_of(result)
     cost = overchannel_cost(result)
     assert cost["target_id"] == "player:gm"
+    assert cost["source_actor_id"] == "player:gm"
     assert cost["damage_type"] == "necrotic"
     assert cost["ignore_resistance"] is True
     assert cost["ignore_immunity"] is True
@@ -589,7 +610,7 @@ def test_a_failed_counter_keeps_the_declaration(wizard14, runtime: Dnd2024Runtim
     prime(instance, 1)
 
     opened = cast(
-        engine, instance, "spell:magic_missile", 1, ["enemy:goblin-1"],
+        engine, instance, "spell:magic_missile", 1, ["enemy:goblin-1"] * 3,
         overchannel=True,
     )
     decision = pending_of(opened)[0]
@@ -597,8 +618,8 @@ def test_a_failed_counter_keeps_the_declaration(wizard14, runtime: Dnd2024Runtim
 
     events = events_of(resolved)
     assert "dnd2024.feature_usage.changed" in [event["type"] for event in events]
-    damage = damage_to({"event_batch": {"events": events}}, "enemy:goblin-1")
-    assert damage["amount"] == 15
+    damages = damages_to({"event_batch": {"events": events}})
+    assert [damage["amount"] for damage in damages] == [5, 5, 5]
     assert overchannel_cost({"event_batch": {"events": events}})["amount"] == 2
     assert usage_count(instance) == 2
 

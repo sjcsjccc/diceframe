@@ -1,0 +1,12 @@
+{
+  "locale_schema_version": 1,
+  "locale": "en",
+  "target": {
+    "kind": "item",
+    "id": "ring_of_cold_resistance"
+  },
+  "fields": {
+    "name": "Ring of Cold Resistance",
+    "description": "Ring of Cold Resistance: while worn, grants Resistance to cold damage."
+  }
+}

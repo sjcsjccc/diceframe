@@ -13,10 +13,15 @@ from src.rulesets.dnd2024.features import (
     FeatureChoice,
 )
 from src.rulesets.dnd2024.features.feat_models import FeatDefinition, load_feat_definitions
+from src.rulesets.dnd2024.features.feature_summaries import feature_summary
 
 
 from src.rulesets.dnd2024.features import option_pool
+from .attunement import attunement_requirement_text, normalise_attunement_requirement
 from .derivation import CharacterDerivationMixin, plan_feature_choices
+from .item_descriptions import item_description
+from .permanent_modifiers import permanent_modifier_projection
+from .species_traits import species_trait_rows
 from .primitives import (
     ABILITY_IDS,
     POINT_BUY_COSTS,
@@ -85,6 +90,7 @@ class Dnd2024CharacterBuilder(CharacterValidationMixin, CharacterDerivationMixin
                         "ref": item_ref,
                         "name": item.get("name", item_id),
                         "quantity": quantity,
+                        "description": item_description(self.bundle, item_ref) or "",
                     })
                 result["items"] = details
                 coins = int(entity.get("coins_gp", 0) or 0)
@@ -179,7 +185,13 @@ class Dnd2024CharacterBuilder(CharacterValidationMixin, CharacterDerivationMixin
                 },
             ],
             "classes": [present(item, "class") for item in self.bundle.list("class")],
-            "species": [present(item, "species") for item in self.bundle.list("species")],
+            "species": [
+                {
+                    **present(item, "species"),
+                    "traits": species_trait_rows(self.bundle, f"species:{item['id']}"),
+                }
+                for item in self.bundle.list("species")
+            ],
             "backgrounds": [present(item, "background") for item in self.bundle.list("background")],
             "skills": [present(item, "skill") for item in self.bundle.list("skill")],
             # 建卡只能选 Standard：SRD p20 把罕见语言留在 DM 手里，秘密语言
@@ -194,6 +206,7 @@ class Dnd2024CharacterBuilder(CharacterValidationMixin, CharacterDerivationMixin
                 for item in self.bundle.list("feat")
                 if item.get("category") == "origin"
             ],
+            "default_background_feat_ref": str((background or {}).get("feat_ref") or ""),
             "class_skills": [
                 present(item, "skill")
                 for item in self.bundle.list("skill")
@@ -211,6 +224,9 @@ class Dnd2024CharacterBuilder(CharacterValidationMixin, CharacterDerivationMixin
                 if f"equipment_package:{item['id']}" in background_package_refs
             ],
             "background_ability_refs": list((background or {}).get("ability_refs") or []),
+            # 背景属性加值不再限定在背景列出的三项内：DMG 的“创建背景”
+            # 让玩家自选三项属性，这里给出全部六项供建卡界面分配。
+            "background_bonus_ability_refs": [f"ability:{ability}" for ability in ABILITY_IDS],
             "species_sizes": list((species or {}).get("size_options") or []),
             "species_choices": deepcopy((species or {}).get("choice_specs") or []),
             "species_skills": [
@@ -246,11 +262,12 @@ class Dnd2024CharacterBuilder(CharacterValidationMixin, CharacterDerivationMixin
         draft: dict[str, Any],
         background: dict[str, Any] | None,
     ) -> list[str]:
-        background_refs = (
-            [str(background["feat_ref"])]
-            if background is not None and background.get("feat_ref")
-            else []
+        override = draft.get("background_feat_ref")
+        background_feat_ref = (
+            override if isinstance(override, str) and override
+            else ((background or {}).get("feat_ref") if background is not None else "")
         )
+        background_refs = [str(background_feat_ref)] if background_feat_ref else []
         species_refs = [
             str(ref) for ref in (draft.get("species_feat_refs") or [])
             if isinstance(ref, str)
@@ -703,7 +720,9 @@ class Dnd2024CharacterBuilder(CharacterValidationMixin, CharacterDerivationMixin
                     "name": str(
                         features.catalog.labels.get(option_id) or _humanize_id(option_id)
                     ),
-                    "summary": option.summary,
+                    "summary": feature_summary(
+                        self.bundle, option.owner, option.id, option.summary,
+                    ),
                     "source_ref": option.source_ref,
                     "available": True,
                     "unavailable_reasons": [],
@@ -847,20 +866,49 @@ class Dnd2024CharacterBuilder(CharacterValidationMixin, CharacterDerivationMixin
             "ruleset_character": canonical,
         }
 
-    @property
-    def _creation_choice_kinds(self) -> dict[tuple[str, str], str]:
-        """``{(owner, feature id): choice kind}`` for the choices creation can answer."""
+    def _creation_choice_kinds(
+        self, *, include_pools: bool = False,
+    ) -> dict[tuple[str, str], str]:
+        """``{(owner, feature id): choice kind}`` for the choices creation can answer.
+
+        Only level-1 features belong here: creation is level 1, and any later
+        slot is replayed from the advancement history.  Moving a higher-level
+        slot (Wizard ``scholar``, Barbarian ``primal_knowledge``, ...) into the
+        level-1 rebuild makes ``plan_feature_choices`` reject it as a slot the
+        level-1 character does not have, which refuses every such sheet above
+        level 1.
+
+        ``include_pools`` adds the counted pools (``eldritch_invocations``).
+        Their record belongs to creation only at level 1, where the pick is a
+        creation answer and nothing else carries it; from level 2 on the replay
+        re-plans every pool from the advancement history, and moving the record
+        into the level-1 re-derivation would validate a later-level pick against
+        level 1 and refuse the card.
+        """
 
         kinds: dict[tuple[str, str], str] = {}
         for definition in Dnd2024ClassFeatureResolver(
             self.bundle,
         ).catalog.features_by_key.values():
-            if definition.choice is not None and not definition.choice.count_track:
-                kinds.setdefault((definition.owner, definition.id), definition.choice.kind)
+            if definition.choice is None:
+                continue
+            if definition.minimum_level > 1:
+                continue
+            if definition.choice.count_track and not include_pools:
+                continue
+            kinds.setdefault((definition.owner, definition.id), definition.choice.kind)
         return kinds
 
-    def normalize_submission(self, character: dict[str, Any]) -> dict[str, Any]:
-        """Rebuild a submitted sheet from canonical choices, never derived client values."""
+    def normalize_submission(
+        self, character: dict[str, Any], *, keep_pool_records: bool = False,
+    ) -> dict[str, Any]:
+        """Rebuild a submitted sheet from canonical choices, never derived client values.
+
+        ``keep_pool_records`` moves the counted-pool records into the rebuilt
+        draft.  The caller sets it for a level-1 sheet, where the pool pick *is*
+        a creation answer and nothing else carries it; the level-up path leaves
+        it off because the replay re-plans every pool from the history.
+        """
 
         canonical = character.get("ruleset_character")
         if not isinstance(canonical, dict):
@@ -889,6 +937,15 @@ class Dnd2024CharacterBuilder(CharacterValidationMixin, CharacterDerivationMixin
         class_level = class_levels[0]
         if not isinstance(class_level, dict):
             raise ValueError("professional character class choice is invalid")
+        # 重建只搬建卡路径能校验的槽。1 级的计数池（祈唤）也是建卡答案，
+        # 由调用方打开；升级路径不开，因为每一级的池都由历史重放重新规划。
+        allowed_creation_keys = {
+            key
+            for key, kind in self._creation_choice_kinds(
+                include_pools=keep_pool_records,
+            ).items()
+            if kind in {"skill_proficiency", "language", "feature_option"}
+        }
         draft = {
             "locale": str(canonical.get("locale") or self.bundle.locale),
             "name": str(identity.get("name") or character.get("character_name") or ""),
@@ -904,6 +961,7 @@ class Dnd2024CharacterBuilder(CharacterValidationMixin, CharacterDerivationMixin
             "species_choice_answers": deepcopy(build.get("species_choice_answers") or {}),
             "species_skill_refs": deepcopy(build.get("species_skill_refs") or []),
             "species_feat_refs": deepcopy(build.get("species_feat_refs") or []),
+            "background_feat_ref": str(build.get("background_feat_ref") or ""),
             "class_feature_feat_choices": deepcopy(
                 build.get("class_feature_feat_choices") or {}
             ),
@@ -938,12 +996,13 @@ class Dnd2024CharacterBuilder(CharacterValidationMixin, CharacterDerivationMixin
                     "feature_choices",
                 ) or []
                 if isinstance(record, dict)
-                # 只搬建卡路径能校验的三类槽（技能 / 语言 / 二选一）。
-                # `advancement_feat` 的槽由 `feat_refs` 承载，重建时从那里
-                # 重新发放；一起搬进来只会被当成"这个角色没有的槽"。
-                and self._creation_choice_kinds.get(
-                    (str(record.get("owner") or ""), str(record.get("feature_id") or "")), "",
-                ) in {"skill_proficiency", "language", "feature_option"}
+                # 只搬建卡路径能校验的槽（技能 / 语言 / 二选一，以及调用方
+                # 打开的计数池）。`advancement_feat` 的槽由 `feat_refs` 承载，
+                # 重建时从那里重新发放；一起搬进来只会被当成"这个角色没有的槽"。
+                and (
+                    str(record.get("owner") or ""),
+                    str(record.get("feature_id") or ""),
+                ) in allowed_creation_keys
             ],
         }
         return self.finalize(draft)
@@ -980,9 +1039,17 @@ class Dnd2024CharacterBuilder(CharacterValidationMixin, CharacterDerivationMixin
                 "type": item.get("item_type", "item"),
                 "qty": int(grant.get("quantity", 1) or 1),
                 "item_ref": item_ref,
+                "rarity": str(item.get("rarity") or "none"),
+                "requires_attunement": bool(item.get("requires_attunement", False)),
             }
             if item.get("damage"):
                 row["damage_dice"] = item["damage"]
+            requirement = normalise_attunement_requirement(item)
+            if requirement is not None:
+                row["attunement_requirement"] = requirement
+                row["attunement_requirement_text"] = attunement_requirement_text(
+                    self.bundle, requirement,
+                )
             if item.get("item_type") in {"weapon", "armor", "shield", "focus"}:
                 equipment.append(row)
             else:
@@ -1017,6 +1084,9 @@ class Dnd2024CharacterBuilder(CharacterValidationMixin, CharacterDerivationMixin
             # ruleset_character.resources.class 为唯一权威，这里只做展示。
             # 投影形状由 feature boundary 定义一次，live equipment reconcile 复用同一份。
             **resolver.projection_fields(character),
+            # 永久修正的来源账本（手册/宝典研读等）；数值仍在 canonical.abilities，
+            # 这里只投影给角色卡展示「这条加成从哪来」。无记录时不发这个键。
+            **permanent_modifier_projection(self.bundle, character),
         }
 
     def _validate_choice_refs(

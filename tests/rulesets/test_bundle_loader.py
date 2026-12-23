@@ -114,6 +114,43 @@ def test_loads_presets_with_the_same_validation_and_reference_rules(tmp_path: Pa
         RulesetBundleLoader(tmp_path / "bundles").load("test_bundle")
 
 
+def test_locale_overlay_localizes_a_guided_choice_without_touching_mechanics(
+    tmp_path: Path,
+) -> None:
+    """``guided_choice`` 是展示文本，可由语言层覆盖；同调与稀有度仍是机制。
+
+    IT-8：物品 JSON 保留英文 guided_choice 作为 fallback，中文文案住在
+    ``locales/zh-CN/items/<id>.json`` 的 ``fields.guided_choice``。
+    """
+
+    root = _bundle(tmp_path)
+    _write(root / "content" / "items" / "probe_item.json", {
+        "schema_version": 1,
+        "kind": "item",
+        "id": "probe_item",
+        "source_ref": "test:items/probe_item",
+        "automation_level": "guided",
+        "item_type": "wondrous",
+        "rarity": "rare",
+        "requires_attunement": True,
+        "guided_choice": "player: track the remainder by hand",
+    })
+    _write(root / "locales" / "zh-CN" / "items" / "probe_item.json", {
+        "locale_schema_version": 1,
+        "locale": "zh-CN",
+        "target": {"kind": "item", "id": "probe_item"},
+        "fields": {"name": "探针物品", "guided_choice": "玩家：手工记录余项"},
+    })
+
+    bundle = RulesetBundleLoader(tmp_path / "bundles").load("test_bundle", "zh-CN")
+    item = bundle.get("item", "probe_item")
+
+    assert item["guided_choice"] == "玩家：手工记录余项"
+    assert item["name"] == "探针物品"
+    assert item["rarity"] == "rare"
+    assert item["requires_attunement"] is True
+
+
 def test_rejects_locale_mechanics_override(tmp_path: Path) -> None:
     root = _bundle(tmp_path)
     overlay = json.loads(
@@ -209,7 +246,27 @@ def test_builtin_dnd2024_inventory_and_locale_presentation_are_complete() -> Non
         # 21 = 7 个起源专长 + 13 个拆出的成长专长 + 双持客
         "feat": 21,
         "equipment_package": 33,
-        "item": 115,
+        # 115 件凡俗物品 + 10 件魔法物品（IT-1 的 +1 护甲/盾牌/武器载体，
+        # IT-2 的防护斗篷/抗性戒指/辟毒护符，IT-3a 的食人魔力量护手，
+        # IT-3b 的战法师魔杖 +1，IT-4a 的治疗药水——第一件带 activation 的
+        # 打包物品，此前 123 件里一件都没有——以及 IT-4b 的英勇药水）
+        # + IT-4c 的火焰抗性药水（第一件限时效果）+ IT-5 的魔法飞弹魔杖
+        # （第一件带充能、且"物品代替角色施放法术"的物品）
+        # + I0-A 的 32 件 deterministic SRD 魔法物品（健康护符、智力头带、
+        # 防护戒指、六档巨人力量腰带、四档治疗药水余下三档、十种抗性药水
+        # 余下九种、十种抗性戒指余下九种、+2/+3 盾牌）
+        # + IT-9 的 16 个通用附魔层条目（护甲 +1/+2/+3、武器 +1/+2/+3、
+        # 十种抗性护甲——只声明附魔层，实例以 base_item_ref 指向基础物品）
+        # + IT-10 的 6 本手册/宝典（强身/健身/迅捷行动手册、明晰思维/统御
+        # 影响力/洞察宝典，永久属性 +2 上限 30，研读 48 小时）
+        # + I0-B 的 97 件 guided SRD 魔法物品（C 类 102 个拟定 id 中除已落的
+        # 4 个与暂缓的 dwarven_thrower 之外的全部；含 10 色龙鳞甲、3 种易伤
+        # 护甲、战法师魔杖 +2/+3）
+        # + I0-C 的 3 件 deterministic 物品（爆破头环 +5 命中、魅惑之眼 DC 13
+        # 三档升环、束缚魔杖 DC 17 两法术；首批使用 activation.cast_fixed）
+        # + IT-12 的 4 件 worn advantage 物品（精灵靴、鹰之眼、法术抗性披风、
+        # 哨兵盾牌；首批使用 worn.advantage）
+        "item": 287,
         "tool": 32,
         "quick_character_preset": 6,
     }
