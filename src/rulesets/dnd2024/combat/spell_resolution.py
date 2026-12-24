@@ -31,6 +31,7 @@ from .spell_healing import healing_spell_events
 from .action_adapter import (
     double_dice_counts,
     formula_node_from_dice_formula,
+    heal_ability_modifier_node,
     maximize_dice_nodes,
     roll_damage_node,
     spell_formula_node,
@@ -58,6 +59,11 @@ from . import spell_overchannel
 from .teleport import cast_teleport_events
 from .polymorph import form_cast_events
 from .summoning import cast_summon_events
+from .spell_constructs import (
+    construct_cast_events,
+    construct_plan,
+    strike_geometry_combat,
+)
 from .area_settlement import cast_area_events, move_entry_events, zone_created_event
 from .obscurement import zone_speed_halved
 from .spell_origin import resolve_spell_origin
@@ -102,6 +108,13 @@ class CombatSpellResolutionMixin:
 
     if TYPE_CHECKING:
         # Supplied by the combat engine and its other mixins; no runtime state.
+        def _consume_save_markers(self, target_id: str, target: dict[str, Any]) -> list[dict[str, Any]]: ...
+        def _damage_roll(self, damage_node: Any, plan: Any, rng: Any, *, allow_metamagic: bool = True) -> Any: ...
+        def _duration_for(self, effect: dict[str, Any], spell: dict[str, Any] | None, slot_level: int, plan: Any) -> Any: ...
+        def _mark_duration_hours(self, effect: dict[str, Any], slot_level: int) -> int: ...
+        _ability_rule_context: Any
+        _ability_rule_damage_events: Any
+        _ability_victory_events: Any
         def _actor_view(self, instance: Any, combat: dict[str, Any], actor_id: str) -> dict[str, Any]: ...
         def _blessed_healer_events(
             self, actor: dict[str, Any], actor_id: str, slot_level: int,
@@ -225,25 +238,6 @@ class CombatSpellResolutionMixin:
             })
         return events
 
-    def _consume_save_markers(
-        self, target_id: str, target: dict[str, Any],
-    ) -> list[dict[str, Any]]:
-        """Remove the "next saving throw" markers a save just consumed.
-
-        Called at every real saving-throw site with the actor who rolled.  The
-        two Staggering halves are independent: this only ever removes the
-        saving-throw half, so the Opportunity Attack the other half forbids
-        still lasts until the attacker's next turn.
-        """
-
-        conditions = target.get("conditions") or {}
-        if "next_save_disadvantage" not in conditions:
-            return []
-        return [{
-            "type": "condition.removed", "target_id": str(target_id),
-            "condition": "next_save_disadvantage", "reason": "save_resolved",
-        }]
-
     def _evasion_applies(self, target: dict[str, Any], ability: str) -> bool:
         """Whether Evasion rewrites this effect's damage branches.
 
@@ -318,23 +312,6 @@ class CombatSpellResolutionMixin:
             "save_ability": ability,
             "assigned_to": raw_id if human else str(getattr(instance, "gm_uid", "") or ""),
         }
-
-    def _mark_duration_hours(self, effect: dict[str, Any], slot_level: int) -> int:
-        """How long this cast's instance may last, from the slot it used.
-
-        There is no clock in the combat state, so this is the declared number
-        carried by the instance rather than an expiry that gets enforced -- the
-        same honesty the rest of the concentration model applies.
-        """
-
-        base = int(effect.get("mark_duration_hours", 1) or 1)
-        thresholds = effect.get("mark_duration_hours_by_slot") or {}
-        best = base
-        for raw_level, hours in thresholds.items():
-            level = int(raw_level)
-            if int(slot_level) >= level and int(hours) > best:
-                best = int(hours)
-        return best
 
     def _mark_retarget_events(
         self, instance: Any, combat: dict[str, Any], intent: dict[str, Any],
@@ -615,57 +592,6 @@ class CombatSpellResolutionMixin:
             ),
         )
 
-    def _duration_for(
-        self, effect: dict[str, Any], spell: dict[str, Any] | None,
-        slot_level: int, plan: Any,
-    ) -> Any:
-        """One place that answers "how long does this cast last".
-
-        Base comes from the catalogue (rounds / condition code / mark hours),
-        upcasting adds its own increments, and Extended Spell doubles the
-        result — all in `spells.duration`, so zones, conditions and marks can
-        never disagree.
-        """
-
-        from ..spells import duration
-
-        extended = bool(plan is not None and plan.has("extended_spell"))
-        return duration.effective(
-            effect, spell, slot_level=int(slot_level or 0), extended=extended,
-        )
-
-    def _damage_roll(
-        self, damage_node: Any, plan: Any, rng: Any, *, allow_metamagic: bool = True,
-    ) -> tuple[int, list[int], dict[str, Any] | None]:
-        """Roll spell damage, then let Empowered Spell reroll the lowest dice.
-
-        Re-rolling the *same node* is what keeps each die's size honest: the
-        second pass draws d6/d8/d10 exactly where the first did, and only the
-        chosen positions are adopted.  Picking the lowest dice is what a player
-        would do after seeing them, and it keeps the server the only roller --
-        the client never receives dice and sends back a "chosen" subset.
-        """
-
-        damage, rolls = roll_damage_node(damage_node, rng)
-        if not allow_metamagic or plan is None or not plan.has("empowered_spell"):
-            return damage, rolls, None
-        count = int(plan.parameter("empowered_spell") or 0)
-        if count <= 0 or not rolls:
-            return damage, rolls, None
-        chosen = sorted(range(len(rolls)), key=lambda index: rolls[index])[
-            : min(count, len(rolls))
-        ]
-        _second, second_rolls = roll_damage_node(damage_node, rng)
-        updated = list(rolls)
-        for index in chosen:
-            updated[index] = second_rolls[index]
-        empowered = {
-            "dice": chosen,
-            "before": [rolls[index] for index in chosen],
-            "after": [updated[index] for index in chosen],
-        }
-        return damage + (sum(updated) - sum(rolls)), updated, empowered
-
     def _metamagic_events(
         self, instance: Any, combat: dict[str, Any], intent: dict[str, Any],
         actor_id: str, spell: dict[str, Any], effect: dict[str, Any],
@@ -726,6 +652,7 @@ class CombatSpellResolutionMixin:
         self, instance: Any, combat: dict[str, Any], intent: dict[str, Any], rng: Any,
         *, repeat: bool = False, pay_cost: bool = True,
         cast_fixed: dict[str, Any] | None = None,
+        construct: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Settle one cast.  ``repeat`` is the second attack of a running spell:
         no slot, no earlier spell ended, no concentration instance started, and
@@ -737,6 +664,9 @@ class CombatSpellResolutionMixin:
         the cast itself must not spend a second action or a spell slot.  Only
         the cost block is skipped -- ``slot_level`` keeps its meaning (the item
         casts at the spell's own level), and every downstream rule still runs.
+
+        ``construct`` is the live construct record of a maneuver repeat: the
+        placement the strike is measured from (the copy is never re-placed).
         """
 
         actor_id = str(intent["actor_id"])
@@ -796,6 +726,23 @@ class CombatSpellResolutionMixin:
                 origin_actor_id=origin.origin_actor_id,
             ),
         ]
+        construct_record: dict[str, Any] | None = None
+        if shape.construct_target and not repeat:
+            # A construct cast places the object; the optional first strike is
+            # the ordinary attack branch below (a repeat never re-places it).
+            construct_outcome = construct_plan(
+                self, combat, actor, effect, intent,
+                spell_ref=spell_ref, slot_level=slot_level, plan=metamagic_plan,
+                round_now=int(combat.get("round", 0) or 0),
+                minute_now=int(self._logical_minutes(instance)),
+            )
+            construct_record = dict(construct_outcome["record"])
+            events.extend(construct_cast_events(
+                self, instance, combat, actor=actor, effect=effect,
+                payload=intent, spell_ref=spell_ref, slot_level=slot_level,
+                plan=metamagic_plan, outcome=construct_outcome))
+        elif shape.construct_target and construct is not None:
+            construct_record = dict(construct)
         if shape.zone is ZoneKind.SETTLED:
             events.extend(cast_area_events(
                 self, instance, combat, intent, effect, actor_id, spell, rng,
@@ -827,6 +774,7 @@ class CombatSpellResolutionMixin:
                 "resource_id": "lucky_points",
             })
         defeated_targets: set[str] = set()
+        rule_damage_events: list[dict[str, Any]] = []
         # 多道射线/多目标按目标累计本次伤害：每束都用施法前的 HP 判断会漏掉
         # 几束合计才击倒的目标，全部敌人倒下时战斗也不会结束。
         dealt: dict[str, int] = {}
@@ -840,6 +788,15 @@ class CombatSpellResolutionMixin:
         hit_declarations = held_hit_declarations(intent)
         # 一次施放只归一一次：三个伤害分支与末尾的条件/推挤读同一份 item 列表。
         _, effect_items = normalize_spell_effect(effect)
+        # A construct's strike is measured from where the construct stands,
+        # not from the caster (validation checks its reach from the same spot).
+        strike_combat = combat
+        strike_space = origin.space
+        strike_space_id = origin.space_id
+        if construct_record is not None:
+            strike_combat = strike_geometry_combat(combat, actor_id, construct_record)
+            strike_space = None
+            strike_space_id = actor_id
         for ray_index, target_id in enumerate(target_ids):
             target = self._actor_view(instance, combat, target_id)
             mode = str(effect["mode"])
@@ -847,7 +804,7 @@ class CombatSpellResolutionMixin:
             # 光环免疫拦截要把来源写回本次豁免事件；非 saving_throw 路径为 None。
             save_check_index: int | None = None
             # 前两格按分辨率分派；后面那些 `elif mode == ...` 是按载荷族分派。
-            if shape.resolution is Resolution.ATTACK:
+            if shape.resolution is Resolution.ATTACK or shape.construct_target:
                 from .check_modes import attack_mode, spell_attack_is_ranged
 
                 visible_actor = _without_consumed_conditions(actor, consumed_conditions)
@@ -865,9 +822,9 @@ class CombatSpellResolutionMixin:
                 extra_sources = tuple(extras)
                 check_mode = attack_mode(
                     self, instance, visible_actor, visible_target, False,
-                    extra_sources=extra_sources, combat=combat,
+                    extra_sources=extra_sources, combat=strike_combat,
                     ranged=spell_attack_is_ranged(effect),
-                    space=origin.space, observer=origin.observer,
+                    space=strike_space, observer=origin.observer,
                 )
                 rolls = [int(rng.randint(1, 20))]
                 if check_mode["mode"]:
@@ -888,7 +845,7 @@ class CombatSpellResolutionMixin:
                 )
                 # 法术攻击同样对着被掩蔽的 AC：掩蔽是目标的位置事实，不是武器攻击的特例。
                 cover = self._cover_record(
-                    instance, combat, target, observer_id=origin.space_id,
+                    instance, strike_combat, target, observer_id=strike_space_id,
                 )
                 total = roll + bonus + check_bonus + sundering_bonus
                 target_ac = effective_armor_class(
@@ -914,7 +871,7 @@ class CombatSpellResolutionMixin:
                 if (
                     succeeded and not critical
                     and condition_flags(self.catalog.conditions, target["conditions"])["crit_on_hit_within_5"]
-                    and self._distance(combat, origin.space_id, target_id) <= 5
+                    and self._distance(strike_combat, strike_space_id, target_id) <= 5
                 ):
                     # 法术攻击也是攻击检定：5 尺内命中麻痹/昏迷目标自动重击。
                     critical = True
@@ -957,6 +914,8 @@ class CombatSpellResolutionMixin:
                     )
                     # Potent Spellcasting 是加值不是骰：先翻倍骰数再追加，
                     # 否则重击会把这个固定加值也一起翻倍。
+                    if effect.get("add_spell_ability"):
+                        damage_node = heal_ability_modifier_node(damage_node, actor)
                     damage_node = self._add_cantrip_damage_bonus(
                         actor, spell, spell_ref, damage_node,
                     )
@@ -991,6 +950,7 @@ class CombatSpellResolutionMixin:
                     if relentless:
                         damage_event["relentless"] = relentless
                     events.append(damage_event)
+                    rule_damage_events.append(damage_event)
                     if effect.get("heal_self_fraction"):
                         # 自愈由**本次命中的实际伤害**派生：暴击翻倍与抗性都在
                         # 上面结算完了，这里只取它们的结果；Hunter's Mark 的
@@ -1031,6 +991,7 @@ class CombatSpellResolutionMixin:
                     )
                     if mark_event is not None:
                         events.append(mark_event)
+                        rule_damage_events.append(mark_event)
                     events.extend(self._concentration_events(
                         instance, combat, target, damage + mark_damage, rng,
                     ))
@@ -1071,6 +1032,7 @@ class CombatSpellResolutionMixin:
                         if relentless:
                             miss["relentless"] = relentless
                         events.append(miss)
+                        rule_damage_events.append(miss)
                         miss_damage = int(miss.get("amount", 0) or 0)
                         events.extend(self._concentration_events(
                             instance, combat, target, miss_damage, rng,
@@ -1212,6 +1174,7 @@ class CombatSpellResolutionMixin:
                         if relentless:
                             damage_event["relentless"] = relentless
                         events.append(damage_event)
+                        rule_damage_events.append(damage_event)
                         events.extend(self._concentration_events(instance, combat, target, damage, rng))
                         dealt[target_id] = dealt.get(target_id, 0) + damage
                         total_dealt = dealt[target_id]
@@ -1272,6 +1235,7 @@ class CombatSpellResolutionMixin:
                 if relentless:
                     damage_event["relentless"] = relentless
                 events.append(damage_event)
+                rule_damage_events.append(damage_event)
                 events.extend(self._concentration_events(instance, combat, target, damage, rng))
                 dealt[target_id] = dealt.get(target_id, 0) + damage
                 total_dealt = dealt[target_id]
@@ -1292,6 +1256,7 @@ class CombatSpellResolutionMixin:
                     effect=effect, effect_items=effect_items, spell=spell,
                     slot_level=slot_level, rng=rng,
                     intent_id=str(intent.get("intent_id") or ""),
+                    heroic_allowed=len(target_ids) == 1,
                 )
                 events.extend(healing_events)
                 if restored:
@@ -1525,6 +1490,10 @@ class CombatSpellResolutionMixin:
                         item, target_id=target_id, source_actor_id=origin.space_id,
                         source=spell_source, direction=direction,
                     ))
+        rule_ctx = self._ability_rule_context(None)
+        events.extend(self._ability_rule_damage_events(
+            instance, combat, rule_damage_events, rng, ctx=rule_ctx, melee=False,
+        ))
         # 使用计数与自伤都落在法术效果之后、胜利判定之前：计数是这次施法的
         # 一部分，自伤是"施法后立即"的代价，二者都不该被战斗结束顺序吞掉。
         if overchannel:
@@ -1543,13 +1512,8 @@ class CombatSpellResolutionMixin:
             events.extend(self._blessed_healer_events(
                 actor, actor_id, slot_level, spell,
             ))
-        living_enemy_ids = {
-            _enemy_actor(enemy_id)
-            for enemy_id, enemy in combat.get("enemies", {}).items()
-            if int(enemy.get("hp", 0) or 0) > 0
-        }
-        if living_enemy_ids and living_enemy_ids.issubset(defeated_targets):
-            events.append({"type": "dnd2024.combat.ended", "reason": "victory"})
+        if any(int(e.get("hp", 0) or 0) > 0 for e in combat.get("enemies", {}).values()):
+            events.extend(self._ability_victory_events(instance, combat, rule_ctx))
         return events
 
     def _innate_sorcery_events(

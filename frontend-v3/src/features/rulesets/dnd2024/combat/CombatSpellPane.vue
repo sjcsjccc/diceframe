@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Wand2 } from 'lucide-vue-next'
 import DfButton from '@/components/ui/DfButton.vue'
+import DfField from '@/components/ui/DfField.vue'
+import DfSelect from '@/components/ui/DfSelect.vue'
+import DfSwitch from '@/components/ui/DfSwitch.vue'
 import { rulesetGameplayApi, type JsonRecord } from '@/api/modules/rulesetGameplay'
 import { useAppLocale } from '@/lib/i18n'
 import CastOriginSelect from './CastOriginSelect.vue'
@@ -11,11 +14,11 @@ import TeleportControls from './TeleportControls.vue'
 import { tokenAnchor, type BattleToken } from './battleView'
 import { formatCombatError, formatSpellBlockedReason, localizeCombatTerm } from './combatSupport'
 import { aimDegrees } from './spellAim'
-import { buildCastPayload, fallbackAnchorName } from './spellPayload'
+import { buildCastPayload, fallbackAnchorName, remainsCountLimit, remainsTargetKind } from './spellPayload'
 import type { GridCombat } from './useGridCombat'
 import { useSpellPreview } from './useSpellPreview'
 import { useTeleportCast, type TeleportCast } from './useTeleportCast'
-import type { RulesetCombatAction, RulesetCombatActor, RulesetCombatSpell } from './types'
+import type { RulesetCombatAction, RulesetCombatActor, RulesetCombatSpell } from '@/features/rulesets/contracts/playContract'
 
 const props = defineProps<{
   gameKey: string
@@ -61,8 +64,29 @@ const ownTeleport = useTeleportCast({
 })
 const tp = computed<TeleportCast>(() => props.teleport ?? ownTeleport)
 
+const isRemainsSpell = computed(() => (
+  selectedSpell.value?.mode === 'summon' && selectedSpell.value?.summon_kind === 'remains'
+))
+
+// S0-SUMMON S4: a remains cast names either defeated enemies (animate) or the
+// caster's own undead (reassert), never a mix of the two.
+const remainsKind = computed<'' | 'animate' | 'reassert'>(() => {
+  if (!isRemainsSpell.value) return ''
+  const ids = selectedTargets.value.filter(Boolean)
+  if (!ids.length) return ''
+  const all = props.spellAction?.targets || []
+  const kinds = new Set(ids.map(id => remainsTargetKind(all.find(item => item.actor_id === id))))
+  if (kinds.size !== 1) return ''
+  const [only] = [...kinds]
+  return only
+})
+
 const spellTargetLimit = computed(() => {
   const spell = selectedSpell.value
+  if (isRemainsSpell.value && spell) {
+    const limit = remainsCountLimit(spell, remainsKind.value || 'animate', selectedSlot.value)
+    return Math.max(1, limit)
+  }
   const base = Math.max(1, Number(spell?.target_count ?? 1))
   const upcast = Math.max(0, Number(spell?.upcast_target_count ?? 0))
   const slot = Number(selectedSlot.value)
@@ -74,6 +98,19 @@ const legalTargets = computed<RulesetCombatActor[]>(() => {
   const all = props.spellAction?.targets || []
   const spell = selectedSpell.value
   if (!spell || !props.currentActor) return all
+  if (spell.mode === 'construct') {
+    // S0-SUMMON S3: the strike is optional and reaches from the construct's
+    // own space, so any living creature other than the caster can be named.
+    const casterId = props.currentActor.actor_id
+    return all.filter(actor => (
+      actor.actor_id !== casterId
+      && actor.is_dead !== true
+      && Number(actor.hp ?? 0) > 0
+    ))
+  }
+  if (isRemainsSpell.value) {
+    return all.filter(actor => remainsTargetKind(actor) !== '')
+  }
   if (spell.target_scope === 'self') {
     return all.filter(actor => actor.actor_id === props.currentActor?.actor_id)
   }
@@ -93,6 +130,8 @@ const spellNeedsTargets = computed(() => {
   if (!spell) return false
   if (spell.area_aim === 'angle') return false
   if (spell.mode === 'area' && props.grid.originPoint && !spell.chosen_subject) return false
+  if (spell.mode === 'construct') return legalTargets.value.length > 0
+  if (isRemainsSpell.value) return legalTargets.value.length > 0
   if (spell.mode === 'teleport' || spell.target_scope === 'self') return false
   return legalTargets.value.length > 0
 })
@@ -107,7 +146,7 @@ watch(selectedSpell, spell => {
   selectedSummonCreatureType.value = spell.summon_creature_types?.[0] || ''
   const firstLegal = legalTargets.value[0]?.actor_id || ''
   selectedTargetCount.value = 1
-  selectedTargets.value = [firstLegal]
+  selectedTargets.value = [spell.mode === 'construct' ? '' : firstLegal]
 }, { immediate: true })
 
 watch(() => selectedSpell.value?.spell_ref, () => {
@@ -137,28 +176,34 @@ const spellTargetsValid = computed(() => {
   const ids = selectedTargets.value.filter(Boolean)
   if (ids.length > spellTargetLimit.value) return false
   if (!spell.repeat_targets && new Set(ids).size !== ids.length) return false
-  if (spellNeedsTargets.value && !ids.length) return false
+  if (spellNeedsTargets.value && !ids.length && spell.mode !== 'construct') return false
   if (spell.area_aim === 'angle' && spell.chosen_subject) return false
   if (spell.area_aim === 'angle' && spellAimDegrees.value === null) return false
   if (spell.resist_choice?.length && !selectedResistType.value) return false
   if (spell.mode === 'teleport' && !tp.value.valid) return false
   if (spell.mode === 'summon') {
     const form = spell.summon_forms?.find(item => item.id === selectedSummonForm.value)
-    if (spell.summon_forms?.length && !form) return false
+    const reasserting = isRemainsSpell.value && remainsKind.value === 'reassert'
+    if (spell.summon_forms?.length && !form && !reasserting) return false
     const types = spell.summon_creature_types || []
-    if (!form?.creature_type && types.length > 1 && !types.includes(selectedSummonCreatureType.value)) return false
+    if (!reasserting && !form?.creature_type && types.length > 1 && !types.includes(selectedSummonCreatureType.value)) return false
   }
+  if (isRemainsSpell.value && !remainsKind.value) return false
   return true
 })
 
 const castPayload = computed<JsonRecord | null>(() => {
   const spell = selectedSpell.value
   if (!spell || !props.spellAction || !spellTargetsValid.value) return null
+  const picked = selectedTargets.value.filter(Boolean)
+  const casterId = String(props.spellAction.actor_id || '')
   return buildCastPayload({
-    actorId: String(props.spellAction.actor_id || ''),
+    actorId: casterId,
     spell,
     slotLevel: selectedSlot.value,
-    targets: selectedTargets.value.filter(Boolean),
+    // Remains spells keep the caster as the spell's target and name the
+    // corpses / servants in their own payload lists below.
+    targets: isRemainsSpell.value ? [casterId].filter(Boolean) : picked,
     origin: props.grid.originPoint,
     degrees: spellAimDegrees.value,
     resistType: selectedResistType.value,
@@ -170,6 +215,10 @@ const castPayload = computed<JsonRecord | null>(() => {
     summonCreatureType: selectedSummonCreatureType.value,
     summonDistance: tp.value.distance,
     summonCell: tp.value.usableCell,
+    constructDistance: tp.value.distance,
+    constructCell: tp.value.usableCell,
+    summonRemains: isRemainsSpell.value && remainsKind.value === 'animate' ? picked : [],
+    summonReassert: isRemainsSpell.value && remainsKind.value === 'reassert' ? picked : [],
     spendLuck: declareLuck.value,
     overchannel: declareMaximize.value,
     originActorId: castOriginId.value,
@@ -192,6 +241,7 @@ const spellPreview = useSpellPreview({
 })
 
 watch(() => spellPreview.affected, ids => emit('preview-affected', [...ids]), { deep: true, immediate: true })
+onBeforeUnmount(() => emit('preview-affected', []))
 
 const nameOf = (id: string) => props.tokens.find(tok => tok.id === id)?.name || id
 const previewNames = computed(() => spellPreview.affected.map(nameOf))
@@ -217,28 +267,41 @@ function stageSpell(): void {
   <div class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-1)] p-3.5 space-y-3">
     <div v-if="spells.length" class="space-y-2.5">
       <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-        <label class="sm:col-span-2 block text-xs text-[var(--text-muted)] space-y-1">
-          <span>{{ t('combatSpellLabel') }}</span>
-          <select
-            v-model="selectedSpellRef"
-            class="w-full h-8 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2 text-xs text-[var(--text-primary)]"
-          >
-            <option v-for="s in spells" :key="s.spell_ref" :value="s.spell_ref">
-              {{ s.name }} (Lv.{{ s.level ?? 0 }})
-            </option>
-          </select>
-        </label>
-        <label v-if="selectedSpell?.available_slot_levels.length" class="block text-xs text-[var(--text-muted)] space-y-1">
-          <span>{{ t('combatSpellSlotLabel') }}</span>
-          <select
-            v-model.number="selectedSlot"
-            class="w-full h-8 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2 text-xs font-mono text-[var(--text-primary)]"
-          >
-            <option v-for="lvl in selectedSpell.available_slot_levels" :key="lvl" :value="lvl">
-              {{ lvl === 0 ? t('combatDecisionSlotFree') : `Lv.${lvl}` }}
-            </option>
-          </select>
-        </label>
+        <DfField for-id="combat-spell-ref" :label="t('combatSpellLabel')" class="sm:col-span-2 space-y-1">
+          <template #default="{ id }">
+            <DfSelect
+              :id="id"
+              size="xs"
+              class="rounded-lg"
+              :model-value="selectedSpellRef"
+              @update:model-value="selectedSpellRef = String($event)"
+            >
+              <option v-for="s in spells" :key="s.spell_ref" :value="s.spell_ref">
+                {{ s.name }} (Lv.{{ s.level ?? 0 }})
+              </option>
+            </DfSelect>
+          </template>
+        </DfField>
+        <DfField
+          v-if="selectedSpell?.available_slot_levels.length"
+          for-id="combat-spell-slot"
+          :label="t('combatSpellSlotLabel')"
+          class="space-y-1"
+        >
+          <template #default="{ id }">
+            <DfSelect
+              :id="id"
+              size="xs"
+              class="rounded-lg font-mono"
+              :model-value="selectedSlot"
+              @update:model-value="selectedSlot = Number($event)"
+            >
+              <option v-for="lvl in selectedSpell.available_slot_levels" :key="lvl" :value="lvl">
+                {{ lvl === 0 ? t('combatDecisionSlotFree') : `Lv.${lvl}` }}
+              </option>
+            </DfSelect>
+          </template>
+        </DfField>
       </div>
 
       <!-- Borrowed Cast Origin -->
@@ -283,7 +346,7 @@ function stageSpell(): void {
       />
 
       <SummonControls
-        v-if="selectedSpell?.mode === 'summon'"
+        v-if="selectedSpell?.mode === 'summon' || selectedSpell?.mode === 'construct'"
         v-model:form="selectedSummonForm"
         v-model:creature-type="selectedSummonCreatureType"
         :spell="selectedSpell"
@@ -293,20 +356,28 @@ function stageSpell(): void {
 
       <!-- Extra spell parameters: resist type, luck, overchannel -->
       <div class="flex flex-wrap items-center gap-3 text-xs text-[var(--text-secondary)]">
-        <label v-if="selectedSpell?.resist_choice?.length" class="inline-flex items-center gap-1.5">
+        <div v-if="selectedSpell?.resist_choice?.length" class="inline-flex items-center gap-1.5">
           <span>{{ t('combatSpellResistType') }}</span>
-          <select v-model="selectedResistType" class="h-7 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2 text-xs">
-            <option v-for="rt in selectedSpell.resist_choice" :key="rt" :value="rt">
-              {{ localizeCombatTerm(rt, t) }}
-            </option>
-          </select>
-        </label>
+          <div class="w-32 shrink-0">
+            <DfSelect
+              size="xs"
+              class="h-7 rounded pl-2 text-xs"
+              :aria-label="t('combatSpellResistType')"
+              :model-value="selectedResistType"
+              @update:model-value="selectedResistType = String($event)"
+            >
+              <option v-for="rt in selectedSpell.resist_choice" :key="rt" :value="rt">
+                {{ localizeCombatTerm(rt, t) }}
+              </option>
+            </DfSelect>
+          </div>
+        </div>
         <label v-if="spellAction?.lucky_available" class="inline-flex items-center gap-1.5 cursor-pointer">
-          <input v-model="declareLuck" type="checkbox">
+          <DfSwitch v-model="declareLuck" :label="t('combatSpendLuck')" />
           <span>{{ t('combatSpendLuck') }}</span>
         </label>
         <label v-if="spellAction?.overchannel_available" class="inline-flex items-center gap-1.5 cursor-pointer">
-          <input v-model="declareMaximize" type="checkbox">
+          <DfSwitch v-model="declareMaximize" :label="t('combatSpellOverchannel')" />
           <span>{{ t('combatSpellOverchannel') }}</span>
         </label>
       </div>

@@ -14,7 +14,15 @@ from collections.abc import Iterable
 from copy import deepcopy
 from typing import Any
 
-PUBLIC_ENEMY_FIELDS = ("id", "name", "hp", "max_hp", "armor_class", "speed", "conditions")
+from src.engine.player_control import is_ai_controlled
+
+from .hit_triggers import HIT_TRIGGER_DECISION
+from .primitives import SPECIES_DAMAGE_REACTION_DECISION
+from .reaction_spells import HIT_REACTION_DECISION
+
+PUBLIC_ENEMY_FIELDS = (
+    "id", "name", "hp", "max_hp", "temp_hp", "armor_class", "speed", "conditions",
+)
 PUBLIC_PRESET_FIELDS = ("id", "name", "description", "difficulty")
 _BATCH_LIST_KEYS = ("automatic_event_batches", "resolved_event_batches")
 
@@ -37,6 +45,11 @@ _PUBLIC_DECISION_FIELDS = frozenset({
     # S0-HT1 统一命中触发窗口：候选行是玩家做决定所需的全部；已选列表
     # （picks）与续接参数（intent_id/attack）刻意不在公开白名单里。
     "triggers",
+    # S2-HI：英雄激励重掷窗口的公开面（整组骰面、可选索引、窗口身份与其
+    # 归属人）；续接结算 settlement 刻意不在白名单里。溢出转赠窗口只暴露
+    # 目标列表与来源。
+    "roll_id", "rolls", "selectable_indexes", "window_id",
+    "owner_id", "eligible_target_ids", "source",
 })
 #: 一行命中触发候选里，非 GM 可见的字段。``owner`` 与内部条件规格
 #: （``condition_spec``）是服务端账本事实，不出公开投影。
@@ -146,6 +159,32 @@ def public_pending_decisions(
         if (projected := public_pending_decision(
             decision, viewer_id=viewer_id, viewer_is_gm=viewer_is_gm,
         )) is not None
+    ]
+
+
+def gm_pending_decisions(
+    instance: Any, combat: dict[str, Any], actor_id: str,
+) -> list[dict[str, Any]]:
+    """Pending decisions a real GM must still see, including AI-owned species reactions."""
+
+    def _gm_species_pending(item: dict[str, Any]) -> bool:
+        if item.get("kind") != SPECIES_DAMAGE_REACTION_DECISION:
+            return False
+        owner = str(item.get("actor_id") or "")
+        return owner.startswith("companion:") or (
+            owner.startswith("player:")
+            and is_ai_controlled(instance, owner.removeprefix("player:"))
+        )
+
+    return [
+        item for item in combat.get("pending_decisions", [])
+        if (
+            item.get("assigned_to") == actor_id
+            and item.get("kind") not in {
+                HIT_TRIGGER_DECISION, HIT_REACTION_DECISION,
+            }
+        )
+        or _gm_species_pending(item)
     ]
 
 

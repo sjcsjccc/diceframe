@@ -1,7 +1,8 @@
 import type { JsonRecord } from '@/api/modules/rulesetGameplay'
-import type { ItemSpellRow, RulesetActivatableItem, RulesetCombatAction } from './types'
+import type { ItemSpellRow, RulesetActivatableItem, RulesetCombatAction } from '@/features/rulesets/contracts/playContract'
 
 export type { ItemSpellRow }
+export { intentId } from '@/lib/intentId'
 
 export function itemTakesTarget(
   item: { target?: string } | null | undefined,
@@ -139,10 +140,6 @@ export function remainingAttacks(combat: JsonRecord | undefined): number {
   return Number(economy.attacks_remaining ?? 0)
 }
 
-export function intentId(): string {
-  return globalThis.crypto?.randomUUID?.() || `intent-${Date.now()}-${Math.random().toString(16).slice(2)}`
-}
-
 const TERM_KEYS: Record<string, string> = {
   tutorial: 'rulesetTermTutorial',
   standard: 'rulesetTermStandard',
@@ -203,6 +200,11 @@ const SPELL_BLOCKED_REASON_KEYS: Record<string, string> = {
   raging: 'combatSpellBlockedRaging',
   requires_dim_light: 'combatSpellBlockedRequiresDimLight',
   light_unknown: 'combatSpellBlockedLightUnknown',
+  usage_spent: 'combatSpellBlockedUsageSpent',
+  missing_save_dc: 'combatSpellBlockedMissingSaveDc',
+  missing_attack_bonus: 'combatSpellBlockedMissingAttackBonus',
+  invalid_slot_level: 'combatSpellBlockedInvalidSlotLevel',
+  bonus_action_spent: 'combatSpellBlockedBonusActionSpent',
 }
 
 /** Localizes the server's unavailable-spell reason key, leaving unknown text as sent. */

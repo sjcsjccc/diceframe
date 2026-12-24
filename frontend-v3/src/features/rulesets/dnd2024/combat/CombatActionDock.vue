@@ -2,29 +2,25 @@
 import { computed, ref, watch } from 'vue'
 import { Backpack, Diamond, Footprints, Play, Shield, Sparkles, Square, Swords, Triangle, Wand2, Zap } from 'lucide-vue-next'
 import DfButton from '@/components/ui/DfButton.vue'
+import DfField from '@/components/ui/DfField.vue'
+import DfInput from '@/components/ui/DfInput.vue'
+import DfSelect from '@/components/ui/DfSelect.vue'
 import PortraitImage from '@/components/PortraitImage.vue'
 import type { JsonRecord } from '@/api/modules/rulesetGameplay'
 import { useAppLocale } from '@/lib/i18n'
 import CombatAttackPane from './CombatAttackPane.vue'
 import CombatMoveDock from './CombatMoveDock.vue'
 import CombatSpellPane from './CombatSpellPane.vue'
-import ItemSpellSelect from './ItemSpellSelect.vue'
+import CombatItemPanel from './CombatItemPanel.vue'
+import EnemySpellcastingPane from './EnemySpellcastingPane.vue'
 import type { BattleToken } from './battleView'
 import {
-  itemActivationPayload,
-  itemDockRef,
-  itemReadyToStage,
-  itemSpellFor,
-  itemSpellKey,
-  itemSpells,
-  itemTakesTarget,
-  itemTargetsFor,
   lightRowsForTab,
 } from './combatSupport'
 import { useCapabilityDock } from './useCapabilityDock'
 import type { TeleportCast } from './useTeleportCast'
-import type { GridCombat } from './useGridCombat'
-import type { RulesetCombatAction, RulesetCombatActor } from './types'
+import type { GridCombat, PlaceableArea } from './useGridCombat'
+import type { RulesetCombatAction, RulesetCombatActor } from '@/features/rulesets/contracts/playContract'
 
 const props = defineProps<{
   gameKey: string
@@ -43,7 +39,7 @@ const props = defineProps<{
   fullscreen?: boolean
 }>()
 
-const activeTab = defineModel<'attack' | 'spell' | 'move' | 'item' | 'feature'>('tab', { required: true })
+const activeTab = defineModel<'attack' | 'spell' | 'move' | 'item' | 'feature' | 'enemy_spellcasting'>('tab', { required: true })
 const spellRef = defineModel<string>('spellRef', { required: true })
 const castOriginId = defineModel<string>('castOriginId', { required: true })
 
@@ -51,10 +47,19 @@ const emit = defineEmits<{
   stage: [payload: JsonRecord]
   'update:targetId': [id: string]
   'preview-affected': [ids: string[]]
+  'enemy-placeable': [value: PlaceableArea | null]
 }>()
 
 const { t } = useAppLocale()
 const moveDistance = ref(15)
+
+function numberInput(raw: string | number): number {
+  if (typeof raw === 'number') return raw
+  // Keep non-numeric drafts ('' / '1.') instead of coercing to 0 so controlled
+  // DfInput fields do not rewrite themselves while the user is typing.
+  const parsed = parseFloat(raw)
+  return (Number.isNaN(parsed) ? raw : parsed) as unknown as number
+}
 
 const findAction = (type: string) => props.actions.find(r => r.type === type) || null
 const attackAction = computed(() => findAction('attack'))
@@ -70,6 +75,7 @@ const familiarPaneTargets = computed<RulesetCombatActor[]>(() => (
     : (attackAction.value?.targets || [])
 ))
 const spellAction = computed(() => findAction('cast_spell'))
+const enemyCastingAction = computed(() => findAction('spellcasting'))
 const moveAction = computed(() => findAction('move'))
 const itemAction = computed(() => findAction('activate_item'))
 const cleaveAction = computed(() => findAction('cleave'))
@@ -87,6 +93,9 @@ const simpleActions = computed(() => (
     .map(type => ({ type, row: findAction(type) }))
     .filter((entry): entry is { type: 'dash' | 'dodge' | 'disengage' | 'hide' | 'death_save'; row: RulesetCombatAction } => Boolean(entry.row))
 ))
+
+// Entering/leaving enemy spellcasting drops stale player-spell preview ids.
+watch(activeTab, (tab, prev) => { if (tab === 'enemy_spellcasting' || prev === 'enemy_spellcasting') emit('preview-affected', []) })
 
 const capabilityActions = computed(() => props.actions.filter(r => (
   r.type === 'class_capability' || r.type === 'capability'
@@ -111,54 +120,6 @@ watch(() => props.targetId, id => {
     capDock.capabilityTargetId.value = id
   }
 }, { immediate: true })
-
-// Magic Item state
-const selectedItemKey = ref('')
-const selectedItemTargetId = ref('')
-const selectedItemSpellRef = ref('')
-
-const itemList = computed(() => itemAction.value?.items || [])
-const selectedItem = computed(() => itemList.value.find(it => itemDockRef(it) === selectedItemKey.value) || itemList.value[0] || null)
-const legalItemTargets = computed(() => itemTargetsFor(itemAction.value?.targets, selectedItem.value))
-const selectedItemSpells = computed(() => itemSpells(selectedItem.value))
-
-watch(itemList, list => {
-  if (!list.some(it => itemDockRef(it) === selectedItemKey.value)) {
-    selectedItemKey.value = itemDockRef(list[0])
-  }
-}, { immediate: true })
-
-watch(selectedItem, item => {
-  const spells = itemSpells(item)
-  if (!itemSpellFor(item, selectedItemSpellRef.value)) {
-    selectedItemSpellRef.value = spells.length ? itemSpellKey(spells[0]!) : ''
-  }
-  if (!legalItemTargets.value.some(tg => tg.actor_id === selectedItemTargetId.value)) {
-    selectedItemTargetId.value = legalItemTargets.value[0]?.actor_id || ''
-  }
-}, { immediate: true })
-
-const canStageItem = computed(() => itemReadyToStage(
-  selectedItem.value,
-  selectedItemTargetId.value,
-  selectedItemSpellRef.value,
-))
-
-function stageItem(): void {
-  const item = selectedItem.value
-  if (!itemAction.value || !item) return
-  const chosenSpell = itemSpellFor(item, selectedItemSpellRef.value)
-  const payload = itemActivationPayload({
-    type: 'activate_item',
-    actorId: String(itemAction.value.actor_id || ''),
-    itemRef: itemDockRef(item),
-    needsTarget: itemTakesTarget(item),
-    targetId: selectedItemTargetId.value,
-    spell: chosenSpell?.spell,
-    slotLevel: chosenSpell?.slot_level,
-  })
-  if (payload) emit('stage', payload)
-}
 
 function stageMove(): void {
   if (!moveAction.value) return
@@ -186,8 +147,10 @@ function simpleLabel(type: string): string {
 const tabs = computed(() => [
   { id: 'attack' as const, label: t('combatWeaponLabel'), icon: Swords, show: Boolean(attackAction.value || familiarAttackAction.value || actionLightRows.value.length || cleaveAction.value) },
   { id: 'spell' as const, label: t('combatSpellLabel'), icon: Wand2, show: Boolean(spellAction.value) },
+  // Server projects `spellcasting` only for the acting enemy when the viewer may use it.
+  { id: 'enemy_spellcasting' as const, label: t('combatEnemySpellcastingLabel'), icon: Wand2, show: Boolean(enemyCastingAction.value) },
   { id: 'move' as const, label: t('combatMoveBtn'), icon: Footprints, show: Boolean(moveAction.value) },
-  { id: 'item' as const, label: t('combatItemTab'), icon: Backpack, show: Boolean(itemList.value.length) },
+  { id: 'item' as const, label: t('combatItemTab'), icon: Backpack, show: Boolean(itemAction.value?.items?.length) },
   { id: 'feature' as const, label: t('combatCapabilityLabel'), icon: Sparkles, show: Boolean(capabilityActions.value.length || capDock.formAction.value) },
 ].filter(tab => tab.show))
 
@@ -359,6 +322,17 @@ const showHeaderBar = computed(() => Boolean(props.currentActor || endTurnAction
       @preview-affected="emit('preview-affected', $event)"
     />
 
+    <EnemySpellcastingPane
+      v-else-if="activeTab === 'enemy_spellcasting' && enemyCastingAction"
+      :action="enemyCastingAction"
+      :current-actor="currentActor"
+      :tokens="tokens"
+      :grid="grid"
+      :busy="busy"
+      @stage="emit('stage', $event)"
+      @placeable-change="emit('enemy-placeable', $event)"
+    />
+
     <CombatMoveDock
       v-else-if="activeTab === 'move' && moveAction"
       v-model:distance="moveDistance"
@@ -369,110 +343,74 @@ const showHeaderBar = computed(() => Boolean(props.currentActor || endTurnAction
       @stage="stageMove"
     />
 
-    <!-- Magic Item Activation -->
-    <div
-      v-else-if="activeTab === 'item' && itemList.length"
-      class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-1)] p-3.5 space-y-2.5"
-    >
-      <label class="block text-xs text-[var(--text-muted)] space-y-1">
-        <span>{{ t('combatItemSelectLabel') }}</span>
-        <select
-          v-model="selectedItemKey"
-          class="w-full h-8 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2 text-xs text-[var(--text-primary)]"
-        >
-          <option v-for="item in itemList" :key="itemDockRef(item)" :value="itemDockRef(item)">
-            {{ item.name }}
-            <template v-if="item.charges !== undefined"> ({{ item.charges }}/{{ item.max_charges ?? item.charges }})</template>
-          </option>
-        </select>
-      </label>
-
-      <ItemSpellSelect
-        v-if="selectedItemSpells.length"
-        v-model:spell="selectedItemSpellRef"
-        :spells="selectedItemSpells"
-      />
-
-      <label v-if="itemTakesTarget(selectedItem)" class="block text-xs text-[var(--text-muted)] space-y-1">
-        <span>{{ t('rulesetSelectTarget') }}</span>
-        <select
-          v-model="selectedItemTargetId"
-          class="w-full h-8 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2 text-xs text-[var(--text-primary)]"
-        >
-          <option value="">{{ t('combatNone') }}</option>
-          <option v-for="tg in legalItemTargets" :key="tg.actor_id" :value="tg.actor_id">
-            {{ tg.name }}
-          </option>
-        </select>
-      </label>
-
-      <DfButton size="xs" variant="primary" :disabled="!canStageItem || busy" :loading="busy" @click="stageItem">
-        <Backpack class="h-3.5 w-3.5" />
-        <span>{{ t('combatActivateItemBtn') }}</span>
-      </DfButton>
-    </div>
+    <CombatItemPanel
+      v-else-if="activeTab === 'item' && itemAction"
+      :action="itemAction"
+      :busy="busy"
+      @stage="emit('stage', $event)"
+    />
 
     <!-- Class Features & Capabilities (Wild Shape, Pact Weapon, etc.) -->
     <div
       v-else-if="activeTab === 'feature' && capabilityActions.length"
       class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-1)] p-3.5 space-y-2.5"
     >
-      <label class="block text-xs text-[var(--text-muted)] space-y-1">
-        <span>{{ t('combatCapabilityLabel') }}</span>
-        <select
-          v-model="capDock.selectedCapabilityId.value"
-          class="w-full h-8 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2 text-xs text-[var(--text-primary)]"
-        >
+      <DfField for-id="combat-dock-capability" :label="t('combatCapabilityLabel')" class="space-y-1">
+        <DfSelect id="combat-dock-capability" v-model="capDock.selectedCapabilityId.value" size="xs" class="rounded-lg">
           <option v-for="cap in capabilityActions" :key="String(cap.capability_id)" :value="String(cap.capability_id)">
             {{ cap.label || cap.name || cap.capability_id }}
             <template v-if="cap.costs?.length"> · {{ capDock.capabilityCostLabel(cap) }}</template>
           </option>
-        </select>
-      </label>
+        </DfSelect>
+      </DfField>
 
-      <label
+      <DfField
         v-if="capDock.selectedCapability.value?.requires_target"
-        class="block text-xs text-[var(--text-muted)] space-y-1"
+        for-id="combat-dock-capability-target"
+        :label="t('rulesetSelectTarget')"
+        class="space-y-1"
       >
-        <span>{{ t('rulesetSelectTarget') }}</span>
-        <select
-          v-model="capDock.capabilityTargetId.value"
-          class="w-full h-8 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2 text-xs text-[var(--text-primary)]"
-        >
+        <DfSelect id="combat-dock-capability-target" v-model="capDock.capabilityTargetId.value" size="xs" class="rounded-lg">
           <option value="">{{ t('combatNone') }}</option>
           <option v-for="tg in capDock.capabilityTargets.value" :key="tg.actor_id" :value="tg.actor_id">
             {{ tg.name }}
           </option>
-        </select>
-      </label>
+        </DfSelect>
+      </DfField>
 
-      <label
+      <DfField
         v-if="capDock.selectedCapability.value?.payload && capDock.capabilityPayloadOptions().length"
-        class="block text-xs text-[var(--text-muted)] space-y-1"
+        for-id="combat-dock-capability-payload"
+        :label="t('combatCapabilityOptionLabel')"
+        class="space-y-1"
       >
-        <span>{{ t('combatCapabilityOptionLabel') }}</span>
-        <select
+        <DfSelect
+          id="combat-dock-capability-payload"
           v-model="capDock.capabilityPayloadChoice.value"
-          class="w-full h-8 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2 text-xs text-[var(--text-primary)]"
+          size="xs"
+          class="rounded-lg"
         >
           <option v-for="opt in capDock.capabilityPayloadOptions()" :key="String(opt)" :value="opt">
             {{ capDock.capabilityPayloadLabel(opt) }}
           </option>
-        </select>
-      </label>
+        </DfSelect>
+      </DfField>
 
-      <label
+      <DfField
         v-if="capDock.selectedCapability.value?.target_kind === 'position'"
-        class="block text-xs text-[var(--text-muted)] space-y-1"
+        for-id="combat-dock-capability-origin"
+        :label="t('combatCapabilityOriginFt')"
+        class="space-y-1"
       >
-        <span>{{ t('combatCapabilityOriginFt') }}</span>
-        <input
-          v-model.number="capDock.capabilityOrigin.value"
+        <DfInput
+          id="combat-dock-capability-origin"
           type="number"
           step="5"
-          class="w-28 h-8 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2 text-xs font-mono"
-        >
-      </label>
+          class="w-28 h-8 rounded-lg font-mono text-xs"
+          :model-value="capDock.capabilityOrigin.value"
+          @update:model-value="capDock.capabilityOrigin.value = numberInput($event)"
+        />
+      </DfField>
 
       <DfButton
         size="xs"

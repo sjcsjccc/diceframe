@@ -5,10 +5,11 @@ SRD 5.2.1 species inventory (9 species / 33 trait rows / 29 unique ids), the
 bilingual trait label and description coverage, and the exact set of trait
 rows allowed to claim ``deterministic``.
 
-Each ``deterministic`` row must have a live mechanism today; Human
-``resourceful`` stays pinned at ``guided`` until S2-HI gives Heroic Inspiration
-its complete consume/reroll/transfer path.  Later slices extend ``IMPLEMENTED_DETERMINISTIC_TRAITS`` as they
-land; the inventory and text coverage change only with the SRD bundle.
+Each ``deterministic`` row must have a live mechanism today.  Human
+``resourceful`` is deterministic since S2-HI, which landed Heroic Inspiration's
+complete consume/reroll/transfer path.  Later slices extend
+``IMPLEMENTED_DETERMINISTIC_TRAITS`` as they land; the inventory and text
+coverage change only with the SRD bundle.
 """
 
 from __future__ import annotations
@@ -100,6 +101,7 @@ IMPLEMENTED_DETERMINISTIC_TRAITS: frozenset[tuple[str, str]] = frozenset({
     ("dwarf", "dwarven_resilience"),
     ("dwarf", "dwarven_toughness"),
     ("elf", "darkvision_60"),
+    ("elf", "elven_lineage"),
     ("elf", "fey_ancestry"),
     ("elf", "keen_senses"),
     ("gnome", "darkvision_60"),
@@ -107,20 +109,26 @@ IMPLEMENTED_DETERMINISTIC_TRAITS: frozenset[tuple[str, str]] = frozenset({
     ("goliath", "giant_ancestry"),
     ("goliath", "large_form"),
     ("halfling", "brave"),
+    ("human", "resourceful"),
     ("human", "skillful"),
     ("human", "versatile"),
     ("orc", "adrenaline_rush"),
     ("orc", "darkvision_120"),
     ("orc", "relentless_endurance"),
     ("tiefling", "darkvision_60"),
+    ("tiefling", "fiendish_legacy"),
+    ("tiefling", "otherworldly_presence"),
 })
 
 
 #: Traits whose live mechanism is a ``trait_rules`` declaration of this kind.
-TRAIT_RULE_MECHANISMS: dict[str, str] = {
+#: A tuple lists every declared kind the trait needs to be fully backed.
+TRAIT_RULE_MECHANISMS: dict[str, str | tuple[str, ...]] = {
     "damage_resistance": "damage_resistance",
     "dwarven_resilience": "damage_resistance",
+    "elven_lineage": "spell_grant",
     "fey_ancestry": "save_advantage",
+    "fiendish_legacy": ("damage_resistance", "spell_grant"),
     "gnomish_cunning": "save_advantage",
     "brave": "save_advantage",
     "adrenaline_rush": "dash",
@@ -128,6 +136,8 @@ TRAIT_RULE_MECHANISMS: dict[str, str] = {
     "draconic_flight": "grant_flight",
     "large_form": "large_form",
     "giant_ancestry": "teleport",
+    "resourceful": "grant_heroic_inspiration",
+    "otherworldly_presence": "spell_grant",
 }
 
 
@@ -168,18 +178,20 @@ def _has_existing_mechanism(species: dict[str, Any], trait_id: str) -> bool:
             and choice.get("count") == 1
             and choice.get("category") == "origin"
         )
-    rule_kind = TRAIT_RULE_MECHANISMS.get(trait_id)
-    if rule_kind is not None:
+    rule_kinds = TRAIT_RULE_MECHANISMS.get(trait_id)
+    if rule_kinds is not None:
+        wanted = (rule_kinds,) if isinstance(rule_kinds, str) else rule_kinds
         rules = species.get("trait_rules")
-        return isinstance(rules, list) and any(
-            isinstance(rule, dict)
-            and rule.get("trait_id") == trait_id
-            and any(
-                isinstance(effect, dict) and effect.get("kind") == rule_kind
-                for effect in rule.get("effects") or []
-            )
+        if not isinstance(rules, list):
+            return False
+        declared = {
+            str(effect.get("kind"))
             for rule in rules
-        )
+            if isinstance(rule, dict) and rule.get("trait_id") == trait_id
+            for effect in rule.get("effects") or []
+            if isinstance(effect, dict)
+        }
+        return set(wanted).issubset(declared)
     return False
 
 
@@ -278,10 +290,21 @@ def test_every_deterministic_trait_is_in_the_implemented_registry() -> None:
     assert deterministic == IMPLEMENTED_DETERMINISTIC_TRAITS
 
 
-def test_resourceful_stays_guided_until_heroic_inspiration_is_complete() -> None:
+def test_resourceful_is_deterministic_with_heroic_inspiration_complete() -> None:
     species = _load_species()["human"]
     row = next(row for row in species["traits"] if row["id"] == "resourceful")
-    assert row["automation_level"] == "guided"
+    assert row["automation_level"] == "deterministic"
+    assert species["automation_level"] == "deterministic"
+    rules = species["trait_rules"]
+    assert any(
+        rule.get("trait_id") == "resourceful"
+        and rule.get("trigger") == "on_long_rest"
+        and any(
+            effect.get("kind") == "grant_heroic_inspiration"
+            for effect in rule.get("effects") or []
+        )
+        for rule in rules
+    )
 
 
 @pytest.mark.parametrize("species_id, trait_id", sorted(IMPLEMENTED_DETERMINISTIC_TRAITS))

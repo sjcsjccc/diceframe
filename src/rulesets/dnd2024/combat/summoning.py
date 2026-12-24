@@ -24,10 +24,12 @@ from copy import deepcopy
 from typing import Any
 
 from src.engine.modules import ruleset_runtime
+from src.rulesets.dnd2024.encounters.events import is_night
 
 from ..character.builder import ability_modifier
 from .catalog_errors import CombatCatalogError
 from .chain_familiar import chain_familiar_forms_for_spell
+from .check_modes import condition_flags
 from .effect_items import ORDER_SPELL, EffectSource, render_effect
 from .initiative import roll_initiative
 from .primitives import CombatIntentError, actor_kind, summon_actor
@@ -42,6 +44,7 @@ from .summon_declarations import (  # noqa: F401 - re-exported for callers
     validate_summon_declaration,
 )
 from .summon_presence import owner_initiative_total
+from .summon_remains import cast_remains_events, remains_cast_plan
 from .summon_templates import derive_template_statblock
 
 #: Condition code the caster gains while a shared-resistance summon lives.
@@ -64,6 +67,8 @@ def has_summon_cast_input(payload: Mapping[str, Any]) -> bool:
         payload.get("summon_creature_type") is not None
         or payload.get("summon_distance") is not None
         or payload.get("summon_form") is not None
+        or payload.get("summon_remains") is not None
+        or payload.get("summon_reassert") is not None
     )
 
 
@@ -286,6 +291,7 @@ def summon_cast_plan(
     engine: Any, combat: Mapping[str, Any], actor: Mapping[str, Any],
     effect: Mapping[str, Any], payload: Mapping[str, Any], *,
     spell_ref: str, slot_level: int, range_ft: int, origin_space_id: str,
+    instance: Any = None, now_minutes: int = 0,
 ) -> dict[str, Any]:
     """Everything one summon cast derives, validates and later stores.
 
@@ -312,6 +318,18 @@ def summon_cast_plan(
         creature_type = str(entry.get("creature_type") or "")
     else:
         creature_type = summon_creature_type(effect, payload)
+    if kind == "remains":
+        return remains_cast_plan(
+            engine, instance, combat, actor, effect, payload,
+            spell_ref=spell_ref, slot_level=int(slot_level),
+            range_ft=int(range_ft or 0), now_minutes=int(now_minutes),
+            creature_type=creature_type, derive=derive_form_statblock,
+        )
+    for foreign in ("summon_remains", "summon_reassert"):
+        if payload.get(foreign) is not None:
+            raise CombatIntentError("this summon does not raise remains")
+    if effect.get("summon_night_only") and not is_night(int(now_minutes)):
+        raise CombatIntentError("this spell can only be cast at night")
     caster = summon_caster_factors(actor) if kind == "template" else None
     form_ref, template_id, form_id, derived = summon_form_statblock(
         engine, effect, payload, creature_type=creature_type,
@@ -380,13 +398,13 @@ def validate_summon_cast(
 ) -> None:
     """Raise before the slot is paid when this summon intent cannot work."""
 
-    del instance
     spell_ref = str(payload.get("spell_ref") or "")
     slot_level = _resolve_slot_level(engine, payload, spell_ref)
     summon_cast_plan(
         engine, combat, actor, effect, payload,
         spell_ref=spell_ref, slot_level=slot_level, range_ft=int(range_ft or 0),
-        origin_space_id="",
+        origin_space_id="", instance=instance,
+        now_minutes=int(engine._logical_minutes(instance)),
     )
 
 
@@ -403,12 +421,21 @@ def cast_summon_events(
 ) -> list[dict[str, Any]]:
     """The events of one summon cast: shared resistance, then the summon."""
 
+    now_minutes = int(engine._logical_minutes(instance))
+    if str(effect.get("summon_kind") or "") == "remains":
+        return cast_remains_events(
+            engine, instance, combat, actor=actor, effect=effect, payload=payload,
+            spell_ref=spell_ref, slot_level=int(slot_level), range_ft=int(range_ft),
+            rng=rng, now_minutes=now_minutes,
+            creature_type=summon_creature_type(effect, payload),
+            derive=derive_form_statblock,
+        )
     plan = summon_cast_plan(
         engine, combat, actor, effect, payload,
         spell_ref=spell_ref, slot_level=slot_level, range_ft=int(range_ft),
-        origin_space_id=origin_space_id,
+        origin_space_id=origin_space_id, instance=instance,
+        now_minutes=now_minutes,
     )
-    del instance
     events: list[dict[str, Any]] = []
     if effect.get("summon_shares_resist"):
         # Shared Resistances: the caster holds the chosen resistance while the
@@ -489,6 +516,66 @@ def validate_summon_actor_intent(actor: Mapping[str, Any], intent_type: str) -> 
         raise CombatIntentError("the summon cannot attack")
 
 
+#: Intents a summon still owes while its owner cannot issue commands.  Moving
+#: and ending the turn are not actions: the turn slot still exists, and the
+#: automatic fallback for "no orders" is Dodge, not a stuck turn.
+SUMMON_UNCOMMANDED_INTENTS = frozenset({"move", "end_turn"})
+
+
+def summon_owner_view(
+    instance: Any, combat: Mapping[str, Any], summon_id: str, actor_view: Any,
+) -> Mapping[str, Any] | None:
+    """The owner's actor view when the owner is a player or a companion.
+
+    ``None`` covers a missing record, a GM-owned summon (the GM has no
+    creature view) and an owner that already left the fight; the caller treats
+    that as "no owner gate applies".
+    """
+
+    owner_id = summon_owner_actor_id(instance, summon_id)
+    if not owner_id or actor_kind(owner_id)[0] not in {"player", "companion"}:
+        return None
+    try:
+        return actor_view(instance, combat, owner_id)
+    except CombatIntentError:
+        return None
+
+
+def summon_may_act_automatically(
+    instance: Any, combat: Mapping[str, Any], summon_id: str,
+    actor_view: Any, catalog: Any,
+) -> bool:
+    """Whether the owner can still give this summon an order right now."""
+
+    owner = summon_owner_view(instance, combat, summon_id, actor_view)
+    owner_flags = (
+        condition_flags(catalog.conditions, owner.get("conditions") or {})
+        if owner is not None else {}
+    )
+    return bool(summon_owner_can_command(owner, owner_flags))
+
+
+def summon_owner_can_command(
+    owner: Mapping[str, Any] | None, flag_values: Mapping[str, Any],
+) -> bool:
+    """Whether the owner can issue commands right now.
+
+    The summon obeys the owner's commands; an owner who is Incapacitated,
+    at 0 Hit Points or dead cannot give any, so the summon only gets what "no
+    orders" grants: movement (to avoid danger) and ending its turn.  This is a
+    fact about the owner, not about who submits the intent -- a GM relaying a
+    command for an incapacitated owner is refused the same way.
+    """
+
+    if owner is None:
+        return True
+    return not (
+        flag_values.get("incapacitated")
+        or "dead" in (owner.get("conditions") or {})
+        or int(owner.get("hp", 0) or 0) <= 0
+    )
+
+
 
 def summon_owner_actor_id(instance: Any, summon_id: str) -> str:
     """The owner actor id of one stored summon record, or ``""``."""
@@ -500,3 +587,14 @@ def summon_owner_actor_id(instance: Any, summon_id: str) -> str:
     if not isinstance(record, Mapping):
         return ""
     return str(record.get("owner_actor_id") or "")
+
+
+def turn_intents_visible_to(
+    instance: Any, current: str, requested: str, viewer_is_gm: bool,
+) -> bool:
+    """Whether a viewer may see the offered intents while ``current`` acts."""
+
+    if current.startswith("summon:"):
+        owner = summon_owner_actor_id(instance, current.removeprefix("summon:"))
+        return viewer_is_gm or bool(owner and requested == owner)
+    return requested == current or (viewer_is_gm and current.startswith("enemy:"))

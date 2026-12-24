@@ -18,7 +18,8 @@ from .pact_conjure import conjure_weapon_options
 from src.rulesets.dnd2024.forms import bootstrap_known_forms
 from src.rulesets.dnd2024.spells.font_of_magic import declaring_class_level
 from . import apex, spatial
-from .summoning import summon_owner_actor_id
+from .summoning import summon_owner_actor_id, turn_intents_visible_to
+from .summon_command import forced_automatic_intent, locked_summon_rows
 from .capability_projection import project_capability_action
 from .item_dock import project_item_activation_rows
 from .terrain import diagonal_mode
@@ -62,6 +63,8 @@ from .targeting import (
 )
 from .area_settlement import anchored_on_target
 from .range_scope import attach_range_scopes
+from .enemy_spellcasting_view import enemy_spellcasting_rows
+from .enemy_spellcasting_ai import automatic_enemy_spellcasting
 from .teleport_projection import attach_teleport_rows
 from .spell_origin import cast_origins
 from .readiness import required_encounter_player_ids
@@ -71,7 +74,7 @@ from .spell_healing import (
     POWER_WORD_HEAL_DECISION,
     automatic_power_word_heal_intent,
 )
-from .visibility import public_pending_decisions
+from .visibility import gm_pending_decisions, public_pending_decisions
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +91,10 @@ class CombatAvailabilityMixin:
 
     if TYPE_CHECKING:
         # Supplied by the combat engine and its other mixins; no runtime state.
+        def _light_extra_attack_rows(self, instance: Any, actor: dict[str, Any], combat: dict[str, Any], economy: dict[str, Any], version: int) -> list[dict[str, Any]]: ...
+        def _ai_player_automatic_intent(self, instance: Any, combat: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]: ...
+        def _capability_targets(self, capability: Any, instance: Any, combat: dict[str, Any], actor_id: str, *, include_self: bool = False) -> list[dict[str, Any]]: ...
+        def _wild_shape_form_options(self, instance: Any, actor: dict[str, Any]) -> list[dict[str, Any]]: ...
         @staticmethod
         def _action_usage(actor: dict[str, Any], action_id: str) -> dict[str, Any]: ...
         def _activation_payload(self, instance: Any, actor: dict[str, Any]) -> Any: ...
@@ -118,6 +125,8 @@ class CombatAvailabilityMixin:
         def _class_resource_current(self, character: dict[str, Any], resource_id: str) -> int: ...
         @staticmethod
         def _current_actor(combat: dict[str, Any]) -> str: ...
+        @staticmethod
+        def _is_heroic_transfer_decision(item: Any) -> bool: ...
         def _distance(self, combat: dict[str, Any], first: str, second: str) -> int: ...
         @staticmethod
         def _feature_character(actor: dict[str, Any]) -> dict[str, Any]: ...
@@ -132,8 +141,9 @@ class CombatAvailabilityMixin:
         ) -> FeatureCapability | None: ...
         def _spell_repeat_views(
             self, actor: dict[str, Any], economy: dict[str, Any],
-            *, include_unavailable: bool = False,
+            *, include_unavailable: bool = False, language: str = "",
         ) -> tuple[CombatCapabilityView, ...]: ...
+        def _construct_views(self, actor: dict[str, Any], economy: dict[str, Any], *, include_unavailable: bool = False) -> tuple[CombatCapabilityView, ...]: ...
         @staticmethod
         def _feature_used_this_turn(
             combat: dict[str, Any], actor_id: str, feature_id: str,
@@ -176,7 +186,7 @@ class CombatAvailabilityMixin:
 
     def _available_class_capabilities(
         self, actor: dict[str, Any], economy: dict[str, Any],
-        *, include_unavailable: bool = False,
+        *, include_unavailable: bool = False, language: str = "",
     ) -> tuple[CombatCapabilityView, ...]:
         """Feature capabilities with the actor's live conditions applied.
 
@@ -193,7 +203,9 @@ class CombatAvailabilityMixin:
             # 所以与职业能力进同一张候选表，而不是另开一个面板。
             *self._spell_repeat_views(
                 actor, economy, include_unavailable=include_unavailable,
+                language=language,
             ),
+            *self._construct_views(actor, economy, include_unavailable=include_unavailable),
         )
         if not views:
             return views
@@ -304,36 +316,6 @@ class CombatAvailabilityMixin:
         _kind, raw_id = _actor_kind(str(actor.get("actor_id") or ""))
         return _canonical(instance.get_character_sheet(raw_id))
 
-    def _wild_shape_form_options(
-        self, instance: Any, actor: dict[str, Any],
-    ) -> list[dict[str, Any]]:
-        """Every beast this actor may choose right now, in display order."""
-
-        character = self._capability_character(instance, actor)
-        forms = character.get("forms")
-        forms = forms if isinstance(forms, dict) else {}
-        known = forms.get("known")
-        known = known.get("wild_shape") if isinstance(known, dict) else known
-        if not isinstance(known, list) or not known:
-            entries = [
-                entry
-                for catalog in self.bundle.list("monster_catalog")
-                for entry in catalog.get("entries") or []
-            ]
-            level = declaring_class_level(character, "druid")
-            known = bootstrap_known_forms(entries, int(level))
-        options: list[dict[str, Any]] = []
-        for form_ref in known:
-            entry = self._statblock_by_ref(str(form_ref))
-            if entry is None:
-                continue
-            options.append({
-                "ref": str(entry.get("id") or ""),
-                "name": str(entry.get("name") or entry.get("id") or ""),
-                "cr": str(entry.get("cr") or "0"),
-            })
-        return options
-
     def available_intents(self, instance: Any, actor_id: str) -> list[dict[str, Any]]:
         state = self.read_state(instance)
         combat = state["combat"]
@@ -412,24 +394,9 @@ class CombatAvailabilityMixin:
         if actor_id == gm_uid:
             # 反制/机会攻击等决策指派给 GM，可能出现在非自身回合（例如
             # 敌方回合触发反制窗口）。不能因“不是当前玩家”而对真实 GM 隐藏。
-            def _gm_species_pending(item: dict[str, Any]) -> bool:
-                if item.get("kind") != SPECIES_DAMAGE_REACTION_DECISION:
-                    return False
-                owner = str(item.get("actor_id") or "")
-                return owner.startswith("companion:") or (
-                    owner.startswith("player:")
-                    and is_ai_controlled(instance, owner.removeprefix("player:"))
-                )
-
             gm_pending = [
-                item for item in combat.get("pending_decisions", [])
-                if (
-                    item.get("assigned_to") == actor_id
-                    and item.get("kind") not in {
-                        HIT_TRIGGER_DECISION, HIT_REACTION_DECISION,
-                    }
-                )
-                or _gm_species_pending(item)
+                item for item in gm_pending_decisions(instance, combat, actor_id)
+                if not self._is_heroic_transfer_decision(item)
             ]
             if gm_pending:
                 return [*communication, {
@@ -442,15 +409,11 @@ class CombatAvailabilityMixin:
         if current.startswith("enemy:") and not viewer_is_gm:
             return communication
         requested = _player_actor(actor_id)
-        if current.startswith("summon:"):
-            owner = summon_owner_actor_id(instance, current.removeprefix("summon:"))
-            if not (viewer_is_gm or (owner and requested == owner)):
-                return [*communication, *gm_end_combat]
-        elif requested != current and not (viewer_is_gm and current.startswith("enemy:")):
+        if not turn_intents_visible_to(instance, current, requested, viewer_is_gm):
             return [*communication, *gm_end_combat]
         pending = [
             item for item in combat.get("pending_decisions", [])
-            if item.get("assigned_to") == actor_id
+            if item.get("assigned_to") == actor_id and not self._is_heroic_transfer_decision(item)
         ]
         if pending:
             # 命中触发窗口（hit_trigger）与其它待决窗口一样经 decision.resolve
@@ -469,6 +432,8 @@ class CombatAvailabilityMixin:
             "type": "end_turn", "label": "End turn", "actor_id": current,
             "expected_version": version,
         }
+        if (locked := locked_summon_rows(self, instance, current, version)) is not None:
+            return [*communication, *locked, *gm_end_combat]
         if "dead" in actor["conditions"]:
             return [*communication, end_turn_entry, *gm_end_combat]
         if actor["hp"] <= 0 and actor["kind"] == "player":
@@ -679,6 +644,10 @@ class CombatAvailabilityMixin:
                     if blocked:
                         entry["unavailable_choice_ids"] = blocked
                 actions.append(entry)
+        if actor["kind"] == "enemy":
+            actions.extend(enemy_spellcasting_rows(
+                self, instance, combat, actor, economy, version=version,
+            ))
         spells = self._available_spells(instance, actor, economy)
         # 当前标记与"能不能转移"由服务端给出：客户端不该自己从专注里推断
         # "这个目标归零了没有"。这条入口不能跟着 ``spells`` 一起消失：免费
@@ -723,7 +692,10 @@ class CombatAvailabilityMixin:
             self.catalog.conditions, actor.get("conditions") or {},
         )["incapacitated"]
         offered_capabilities = (
-            () if incapacitated else self._available_class_capabilities(actor, economy)
+            () if incapacitated else self._available_class_capabilities(
+                actor, economy,
+                language=str(getattr(instance, "language", "") or ""),
+            )
         )
         for capability in offered_capabilities:
             # 同一行能力投影也供 field 入口使用，避免两处各自解释 payload /
@@ -982,74 +954,6 @@ class CombatAvailabilityMixin:
             spell_catalog=self.spells,
         )
 
-    def _light_extra_attack_rows(
-        self, instance: Any, actor: dict[str, Any], combat: dict[str, Any],
-        economy: dict[str, Any], version: int,
-    ) -> list[dict[str, Any]]:
-        """The Light property's extra attack, as its own player action.
-
-        Two rows at most, because the cost depends on the weapon picked in the
-        dock: weapons without Nick spend the Bonus Action, and a Nick weapon
-        spends nothing but is once per turn.  Merging them into one row would
-        make the tile lie about its cost for one of the two cases.
-        """
-
-        if actor["kind"] not in {"player", "companion"}:
-            return []
-        record = (combat.get("light_attacks") or {}).get(str(actor["actor_id"]))
-        if not isinstance(record, dict):
-            return []
-        if (
-            int(record.get("round", -1)) != int(combat.get("round", 0) or 0)
-            or int(record.get("turn_index", -1))
-            != int(combat.get("turn_index", 0) or 0)
-        ):
-            return []
-        light_refs = [
-            str(used) for used in record.get("weapon_refs") or []
-            if bool((resolve_weapon_profile(
-                self.bundle, self.catalog.weapons, str(used),
-                equipped_base_ref(actor, str(used)),
-            ) or {}).get("light"))
-        ]
-        if not light_refs:
-            return []
-        offhand = [
-            w for w in self._available_attacks(actor)
-            if w.get("light") and any(
-                weapon_identity(actor, self.bundle, ref)
-                != weapon_identity(actor, self.bundle, w.get("weapon_ref") or "")
-                for ref in light_refs)
-        ]
-        if not offhand:
-            return []
-        character = self._feature_character(actor)
-        free = [w for w in offhand if nick_active(self.features, character, w)]
-        paid = [w for w in offhand if w not in free]
-        targets = self._hostile_targets(instance, combat, str(actor["actor_id"]))
-        rows: list[dict[str, Any]] = []
-        for group, cost, available, reason in (
-            (paid, "bonus_action", int(economy.get("bonus_action", 0) or 0) > 0,
-             "Bonus Action is already spent"),
-            (free, "", not bool(record.get("nick_used")),
-             "Nick already gave its extra attack this turn"),
-        ):
-            if not group:
-                continue
-            rows.append({
-                "type": "light_attack",
-                "label": "Light extra attack",
-                "actor_id": str(actor["actor_id"]),
-                "expected_version": version,
-                "weapons": group,
-                "targets": targets,
-                "cost": cost,
-                "nick": cost == "",
-                "available": available,
-                "unavailable_reason": "" if available else reason,
-            })
-        return rows
-
     def _cleave_row(
         self, instance: Any, actor: dict[str, Any], combat: dict[str, Any],
         version: int,
@@ -1128,32 +1032,6 @@ class CombatAvailabilityMixin:
         return [
             target for target in self._all_targets(instance, combat)
             if target.get("side") == "party" and not target.get("is_dead")
-        ]
-
-    def _capability_targets(
-        self, capability: CombatCapabilityView, instance: Any,
-        combat: dict[str, Any], actor_id: str, *, include_self: bool = False,
-    ) -> list[dict[str, Any]]:
-        """The candidate list a capability row's own target question implies.
-
-        "Needs a hostile target" and "needs a target" are two questions, and
-        the panel answers only the second one: it sends ``target_id`` when the
-        row says a target is needed, picking from the ``targets`` handed to it.
-        A row that asks for a target but gets no list is a button that cannot be
-        pressed, so the two flags must reach two different candidate sets.
-
-        Reach is not filtered here -- the commit check is authoritative, and
-        saying so once keeps this from guessing at a second boundary.
-        """
-
-        if capability.requires_hostile_target:
-            return self._hostile_targets(instance, combat, actor_id)
-        if not capability.requires_target:
-            return []
-        return [
-            target for target in self._all_targets(instance, combat)
-            if (include_self or target["actor_id"] != actor_id)
-            and not target.get("is_dead")
         ]
 
     def next_automatic_intent(self, instance: Any) -> dict[str, Any] | None:
@@ -1248,6 +1126,8 @@ class CombatAvailabilityMixin:
             # 失能单位不能执行动作，但它的回合照常存在（回合结束的重复豁免
             # 也靠 end_turn 触发）；直接结束回合，否则校验拒绝会卡住整条自动化。
             return end_turn
+        if actor_kind == "summon" and (forced := forced_automatic_intent(self, instance, combat, actor_raw_id, base)) is not None:
+            return forced
         if actor_kind == "companion":
             # AI 队友第一阶段：确定性优先级（治疗濒危 → 攻击 → 移动 → Dodge →
             # End Turn），由 GM/server automation authority 提交，走同一权威链。
@@ -1267,6 +1147,15 @@ class CombatAvailabilityMixin:
             or int(economy.get("attacks_remaining", 0) or 0) > 0
         )
         can_attack = bool(actor.get("can_attack", True))
+        if actor_kind == "enemy" and can_attack and targets:
+            spell_intent = automatic_enemy_spellcasting(
+                self, instance, combat, base, actor,
+                {"area_sides": area_sides, "safe_area_candidates": safe_area_candidates,
+                 "ranked_area_candidates": ranked_area_candidates,
+                 "placement_fields": placement_fields},
+            )
+            if spell_intent is not None:
+                return spell_intent
         if can_attack and can_act and targets:
             # 同一个落点判定，对敌人与盟友一视同仁：side 决定谁算"友军"，几何
             # 决定谁在圈里。敌人若带着区域法术，这里就是它第一次会用它们的地方。
@@ -1349,28 +1238,6 @@ class CombatAvailabilityMixin:
             "intent_id": f"{base['intent_id']}:end",
             "type": "end_turn",
         }
-
-    def _ai_player_automatic_intent(
-        self, instance: Any, combat: dict[str, Any], base: dict[str, Any],
-    ) -> dict[str, Any]:
-        """AI 托管玩家席位的确定性战斗回合（不接 LLM，读自己的角色卡）。
-
-        与 companion 共用同一条 ``_allied_automatic_intent`` 阶梯；唯一真实差异是
-        0 HP 的处理：companion 不做死亡豁免，玩家角色必须做，否则战斗会卡在这个
-        席位上。阶梯逐档过真实校验，某档不合法就继续下一档，保证托管席位的回合
-        一定会结束，而不是一档失败就整回合挂机。
-        """
-        actor = self._actor_view(instance, combat, base["actor_id"])
-        conditions = actor["conditions"]
-        if "dead" in conditions or (actor["hp"] <= 0 and "stable" in conditions):
-            return {**base, "intent_id": f"{base['intent_id']}:end", "type": "end_turn"}
-        if actor["hp"] <= 0:
-            return {
-                **base,
-                "intent_id": f"{base['intent_id']}:death_save",
-                "type": "death_save",
-            }
-        return self._allied_automatic_intent(instance, combat, base, validated=True)
 
     def _allied_automatic_intent(
         self, instance: Any, combat: dict[str, Any], base: dict[str, Any],
@@ -1556,24 +1423,6 @@ class CombatAvailabilityMixin:
             return cast
         return None
 
-    def _companion_healing_options(self, actor: dict[str, Any]) -> list[tuple[str, int]]:
-        """companion 当前可用的确定性治疗法术（spell_ref, slot_level）。"""
-        options: list[tuple[str, int]] = []
-        for spell_ref in actor.get("spell_refs") or []:
-            spell = self.spells.get(spell_ref)
-            effect = self.catalog.spell_effects.get(str(spell_ref).removeprefix("spell:"))
-            if spell is None or effect is None or str(effect.get("mode")) != "healing":
-                continue
-            level = int(spell.get("level") or 0)
-            if level == 0:
-                # 这条阶梯一直只拿法术位治疗。`spell_slot_for` 把戏法记作 0 环，
-                # 共用它之后不该顺带把治疗戏法也纳入自动施放。
-                continue
-            slot_level = spell_slot_for(actor, level)
-            if slot_level is not None:
-                options.append((str(spell_ref), slot_level))
-        return options
-
     def _area_spell_options(self, actor: dict[str, Any]) -> list[tuple[str, int]]:
         """这个 actor 能落点释放的区域法术（spell_ref, slot_level）。
 
@@ -1718,3 +1567,21 @@ class CombatAvailabilityMixin:
         # （建立 / 移动），由上面的 class_capability 通用投影带出，这里的
         # 专用条目只会跟引擎里的分支各说一套。
         return actions
+
+    def _companion_healing_options(self, actor: dict[str, Any]) -> list[tuple[str, int]]:
+        """companion 当前可用的确定性治疗法术（spell_ref, slot_level）。"""
+        options: list[tuple[str, int]] = []
+        for spell_ref in actor.get("spell_refs") or []:
+            spell = self.spells.get(spell_ref)
+            effect = self.catalog.spell_effects.get(str(spell_ref).removeprefix("spell:"))
+            if spell is None or effect is None or str(effect.get("mode")) != "healing":
+                continue
+            level = int(spell.get("level") or 0)
+            if level == 0:
+                # 这条阶梯一直只拿法术位治疗。`spell_slot_for` 把戏法记作 0 环，
+                # 共用它之后不该顺带把治疗戏法也纳入自动施放。
+                continue
+            slot_level = spell_slot_for(actor, level)
+            if slot_level is not None:
+                options.append((str(spell_ref), slot_level))
+        return options

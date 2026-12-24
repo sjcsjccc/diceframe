@@ -8,12 +8,17 @@ from src.engine.player_control import is_ai_controlled
 
 from ..character.attunement import attuned_instances, item_requires_attunement
 from ..character.item_targets import (
-    ItemTargetError, item_definition_id, resolve_owned_item_target, split_target,
+    ItemTargetError, item_definition_id, owned_instance_is_worn,
+    resolve_owned_item_target, split_target,
 )
 from .action_adapter import validate_damage_formula
 from . import spatial
 from . import terrain as terrain_rules
-from .summoning import validate_summon_actor_intent, validate_summon_command
+from .summon_command import validate_summon_control
+from .summoning import (
+    SUMMON_UNCOMMANDED_INTENTS, summon_owner_can_command, summon_owner_view,
+    validate_summon_actor_intent, validate_summon_command,
+)
 from .chain_familiar import validate_familiar_attack
 from ..features.attack_declarations import (
     BRUTAL_STRIKE, CUNNING_STRIKE_EFFECTS_KEY, LIGHT_EXTRA_ATTACK, SELECTION_KEY,
@@ -34,6 +39,9 @@ from ..features.resources import (
 )
 from ..items.activation import (
     ItemActivationError,
+    activation_condition_is_active,
+    activation_deactivate_declaration,
+    activation_requires_worn,
     validate_activation_declaration,
     validate_consumable_declaration,
 )
@@ -118,6 +126,8 @@ from .validation_traits import validate_trait_rows
 from .validation_move_grant import move_grant_distance, validate_grant_move
 from .validation_multiattack import validate_multiattack_action, validate_save_action
 from ..statblock_validation import validate_enemy_profiles
+from src.localization.messages import t
+from .heroic_windows import HEROIC_REROLL_DECISION, HEROIC_TRANSFER_DECISION
 
 
 _TURN_DECISION_ERRORS = {
@@ -295,7 +305,22 @@ class CombatValidationMixin(
                     raise CombatIntentError(str(exc)) from exc
             return
         if combat.get("status") != "active":
-            raise CombatIntentError("combat is not active")
+            pending_decision = None
+            if intent_type == "decision.resolve":
+                pending_decision = next(
+                    (
+                        item for item in combat.get("pending_decisions", [])
+                        if item.get("decision_id") == intent.get("decision_id")
+                    ),
+                    None,
+                )
+            if not (
+                isinstance(pending_decision, dict)
+                and pending_decision.get("kind") in {
+                    HEROIC_REROLL_DECISION, HEROIC_TRANSFER_DECISION,
+                }
+            ):
+                raise CombatIntentError("combat is not active")
         if error := self._turn_decision_error(combat, intent_type):
             raise CombatIntentError(error)
         if intent_type == "combat.set_cover":
@@ -465,6 +490,12 @@ class CombatValidationMixin(
                         "only the assigned actor can resolve this spell decision"
                     )
                 return
+            if decision.get("kind") == HEROIC_REROLL_DECISION:
+                self._validate_heroic_reroll(instance, combat, decision, intent)
+                return
+            if decision.get("kind") == HEROIC_TRANSFER_DECISION:
+                self._validate_heroic_transfer(instance, combat, decision, intent)
+                return
             if submitted_by != str(decision.get("assigned_to") or gm_uid):
                 raise CombatIntentError("only the assigned GM can resolve this reaction")
             # 借机攻击的最终资格由 resolution 的 _reaction_eligible 复查：
@@ -497,11 +528,27 @@ class CombatValidationMixin(
             raise CombatIntentError("only the GM can submit enemy intents")
         if kind == "summon":
             validate_summon_command(instance, raw_id, submitted_by, gm_uid)
+            owner = summon_owner_view(instance, combat, raw_id, self._actor_view)
+            owner_flags = (
+                condition_flags(
+                    self.catalog.conditions,
+                    self._effective_conditions(instance, combat, owner),
+                )
+                if owner is not None else {}
+            )
+            if (
+                intent_type not in SUMMON_UNCOMMANDED_INTENTS
+                and not summon_owner_can_command(owner, owner_flags)
+            ):
+                raise CombatIntentError(
+                    "an incapacitated owner cannot command its summon"
+                )
         if intent_type == "land_aid":
             self._validate_land_feature(instance, intent, state)
         actor = self._actor_view(instance, combat, actor_id)
         if kind == "summon":
             validate_summon_actor_intent(actor, intent_type)
+            validate_summon_control(instance, combat, raw_id, intent_type)
         if "dead" in actor["conditions"]:
             if intent_type == "end_turn":
                 return
@@ -744,6 +791,8 @@ class CombatValidationMixin(
         if intent_type in {"decision.resolve", "combat.message"}:
             return ""
         pending_kinds = {row.get("kind") for row in combat.get("pending_decisions", [])}
+        if HEROIC_REROLL_DECISION in pending_kinds:
+            return t("rulesets.dnd2024.combat.engine.heroic_inspiration_reroll_pending")
         return next(
             (message for kind, message in _TURN_DECISION_ERRORS.items() if kind in pending_kinds),
             "",
@@ -1013,6 +1062,7 @@ class CombatValidationMixin(
             (view.feature_id, view.id): view
             for view in self._available_class_capabilities(
                 actor, economy, include_unavailable=True,
+                language=str(getattr(instance, "language", "") or ""),
             )
         }
         view = (
@@ -1113,7 +1163,15 @@ class CombatValidationMixin(
             raise CombatIntentError(
                 "companion consumable activation requires an authoritative backpack"
             )
-        cost = declaration["cost"]
+        deactivate = activation_deactivate_declaration(declaration)
+        active_condition = (
+            activation_condition_is_active(
+                actor.get("conditions"), base_ref, declaration,
+            )
+            if deactivate else ""
+        )
+        deactivating = bool(deactivate and active_condition)
+        cost = str(deactivate["cost"]) if deactivating else declaration["cost"]
         if not slot_available(economy, cost):
             raise CombatIntentError(f"the {cost.replace('_', ' ')} has already been spent")
         # Quickened 的双向互斥都靠这一条：本回合只要施放过 1 环+ 法术（含免费
@@ -1136,14 +1194,21 @@ class CombatValidationMixin(
             and instance_id not in attuned_instances(canonical)
         ):
             raise CombatIntentError("item requires attunement")
-        try:
-            # 选了哪条法术、哪条能不能放、这条要几充能：与动作坞问同一个函数。
-            selected, charge_cost = resolve_item_activation(
-                declaration, intent, self.catalog.spell_effects,
-            )
-        except ItemActivationError as exc:
-            raise CombatIntentError(str(exc)) from None
-        self._validate_item_charges(maximum, charge_cost, canonical, instance_id)
+        if activation_requires_worn(declaration) and not owned_instance_is_worn(
+            payload, canonical, instance_id, item_ref,
+        ):
+            raise CombatIntentError("item must be worn to activate")
+        if deactivating:
+            selected, charge_cost = None, None
+        else:
+            try:
+                # 选了哪条法术、哪条能不能放、这条要几充能：与动作坞问同一个函数。
+                selected, charge_cost = resolve_item_activation(
+                    declaration, intent, self.catalog.spell_effects,
+                )
+            except ItemActivationError as exc:
+                raise CombatIntentError(str(exc)) from None
+            self._validate_item_charges(maximum, charge_cost, canonical, instance_id)
         raw_target = intent.get("target_id")
         if raw_target is not None and not isinstance(raw_target, str):
             raise CombatIntentError("target_id must be a string")

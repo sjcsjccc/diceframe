@@ -4,9 +4,9 @@ import { Crosshair, RotateCcw, Target } from 'lucide-vue-next'
 import DfButton from '@/components/ui/DfButton.vue'
 import { useAppLocale } from '@/lib/i18n'
 import type { GridPoint } from './battleView'
-import type { RulesetCombatActor } from './types'
+import type { RulesetCombatActor } from '@/features/rulesets/contracts/playContract'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   canPlace: boolean
   placing: boolean
   origin: GridPoint | null
@@ -18,11 +18,15 @@ const props = defineProps<{
   affectedNames: string[]
   previewPending: boolean
   previewError: string
+  /** True when the backend cannot dry-run this action (e.g. enemy spellcasting). */
+  previewUnavailable?: boolean
   targetLimit: number
   repeatTargets: boolean
   needsTargets: boolean
   legalTargets: RulesetCombatActor[]
-}>()
+}>(), {
+  previewUnavailable: false,
+})
 
 const targets = defineModel<string[]>('targets', { required: true })
 const targetCount = defineModel<number>('targetCount', { required: true })
@@ -113,6 +117,13 @@ function setCount(next: number): void {
           {{ t('combatSpellPreviewNote') }}
         </p>
       </div>
+      <p
+        v-else-if="previewUnavailable"
+        class="text-[11px] text-[var(--text-muted)]"
+        data-testid="combat-spell-preview-unavailable"
+      >
+        {{ t('combatSpellPreviewUnavailable') }}
+      </p>
       <p
         v-else-if="!previewPending"
         class="text-[11px] text-[var(--text-muted)]"

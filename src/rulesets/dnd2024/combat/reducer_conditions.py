@@ -8,7 +8,7 @@ from typing import Any
 from src.rulesets.dnd2024.spells.feat_spells import concentration_holder
 from src.rulesets.events import EventBatchError
 
-from .primitives import actor_kind as _actor_kind
+from .primitives import actor_kind as _actor_kind, prefer_condition_meta
 from src.rulesets.dnd2024.features.resources import effective_character_size
 from .footprints import space_available
 from .spatial import fits_board, footprint_for_size, is_grid
@@ -201,10 +201,14 @@ def _reduce_condition_applied(
 ) -> None:
     combat = snapshot["ruleset_state"]["combat"]
     conditions = ctx.conditions_of(snapshot, combat, str(event["target_id"]))
-    conditions[str(event["condition"])] = {
+    code = str(event["condition"])
+    incoming = {
         key: deepcopy(value) for key, value in event.items()
         if key not in {"type", "target_id", "condition"}
     }
+    # 条件表按状态码键控：多个来源（药剂/斗篷/戒指/躲藏）给同一条状态时，
+    # 取更耐久的那份 meta，避免较弱来源覆盖掉仍在维持的结束条件。
+    conditions[code] = prefer_condition_meta(conditions.get(code), incoming)
     if str(event["condition"]) in {"incapacitated", "dead"}:
         # 抓人者失去行动能力就等于松手：Movable 是"抓人者带着它走"，
         # 没有抓人者就没有这条规则。受擒者的条件与账本一起清掉，
@@ -310,6 +314,16 @@ def _reduce_concentration_ended(
     for zone_id, zone in list(zones.items()):
         if str(zone.get("caster_id") or "") == owner and zone.get("concentration"):
             zones.pop(zone_id, None)
+    # 造物与专注区域同生共死：造物记录带 `concentration` 时也随专注结束消失。
+    constructs = combat.get("constructs") or {}
+    if isinstance(constructs, dict):
+        for construct_id, construct in list(constructs.items()):
+            if (
+                isinstance(construct, dict)
+                and str(construct.get("caster_id") or "") == owner
+                and construct.get("concentration")
+            ):
+                constructs.pop(construct_id, None)
     kind, raw_id = _actor_kind(owner)
     if kind == "enemy":
         enemy = (combat.get("enemies") or {}).get(raw_id)
