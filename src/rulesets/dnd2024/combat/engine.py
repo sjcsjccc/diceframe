@@ -21,11 +21,9 @@ from src.engine.dice_rng import server_rng
 from src.engine.modules import ruleset_runtime
 from src.localization.messages import t
 from src.rulesets.bundle import LoadedRulesetBundle
-from src.rulesets.dnd2024.character.attunement import attuned_targets
 from src.rulesets.dnd2024.character.item_targets import (
     apply_live_item_events, sync_item_instance_counter,
 )
-from src.rulesets.dnd2024.character.pact_weapon import pact_weapon_ref
 from src.rulesets.dnd2024.character.health_display import sync_health_display
 from src.rulesets.dnd2024.character.reconciliation import (
     Dnd2024CharacterStateReconciler,
@@ -44,6 +42,7 @@ from src.rulesets.dnd2024.play.contracts import EncounterAccess
 from src.rulesets.dnd2024.spells.catalog import Dnd2024SpellCatalog
 import src.rulesets.dnd2024.projections as projections
 from src.rulesets.events import EventBatchError, apply_event_batch, stable_batch_id
+from .batch_audit import death_attunement_events, retry_with_recorded_derived_events
 from .effect_items import ORDER_GM, EffectSource, render_effect
 from .grid_view import tactical_view
 from .statblock import attack_label
@@ -55,9 +54,13 @@ from .conditions import CombatConditionsMixin
 from .environment import CombatEnvironmentMixin
 from . import spatial
 from .chain_familiar import familiar_attack_events
+from .scene_objects import public_scene_objects
 from .check_modes import cap_attack_budget, capped_attacks, condition_check_bonus_rolls, condition_flags, economy_base_speed, economy_speed_fields, effective_speed, extra_action_economy_fields
 from .check_windows import CombatCheckWindowsMixin
+from .d20_defer import DeferContext, RecordingRng
+from .heroic_deferred import CombatHeroicDeferredMixin
 from .heroic_windows import CombatHeroicInspirationMixin
+from .heroic_checks import CombatHeroicCheckMixin
 from .divine_actions import CombatDivineActionsMixin
 from .gaze_of_two_minds import CombatGazeOfTwoMindsMixin
 from .terrain import reachable_cells
@@ -76,6 +79,7 @@ from .primitives import (
     current_turn_slot as _current_turn_slot,
     enemy_actor as _enemy_actor,
     player_actor as _player_actor, summon_actor as _summon_actor,
+    world_minutes,
 )
 from .preset_enemies import resolve_preset_enemies
 from .reducer import CombatReducerMixin
@@ -95,46 +99,13 @@ from .visibility import public_pending_decisions
 from .area_settlement import zone_expiry_ends_concentration
 
 
-def _death_attunement_events(
-    before_characters: dict[str, dict[str, Any]],
-    after_characters: dict[str, dict[str, Any]],
-) -> tuple[list[dict[str, Any]], set[str]]:
-    """Unbinding audit events and the characters that just died."""
-
-    events: list[dict[str, Any]] = []
-    dead_uids: set[str] = set()
-    for uid, canonical in after_characters.items():
-        previous = before_characters.get(uid) or {}
-        newly_dead = (
-            "dead" in (canonical.get("conditions") or {})
-            and "dead" not in (previous.get("conditions") or {})
-        )
-        if not newly_dead:
-            continue
-        dead_uids.add(uid)
-        lost = sorted(attuned_targets(previous) - attuned_targets(canonical))
-        events.extend(
-            {"type": "unattune_item", "item_ref": ref.split("@", 1)[0],
-             "instance_id": ref.split("@", 1)[1] if "@" in ref else "",
-             "reason": "death"}
-            for ref in lost
-        )
-        # 契约刃同样在死亡时结束。reducer 已经把状态清掉了，这条只是补进
-        # ledger：没有它，日志里查不到"为什么这一击不再用魅力"。
-        if pact_weapon_ref(previous) and not pact_weapon_ref(canonical):
-            events.append({
-                "type": "dnd2024.pact_weapon.ended",
-                "actor_id": _player_actor(uid),
-                "reason": "death",
-            })
-    return events, dead_uids
-
-
 @dataclass(slots=True)
 class Dnd2024CombatEngine(
     # The three mixins below carry the engine's own availability, condition, and
     # environment rules alongside the sibling stage mixins.
-    CombatHeroicInspirationMixin, CombatAvailabilityMinorMixin, CombatAvailabilityHelpersMixin, CombatAvailabilityMixin,
+    CombatHeroicInspirationMixin, CombatHeroicCheckMixin,
+    CombatHeroicDeferredMixin,
+    CombatAvailabilityMinorMixin, CombatAvailabilityHelpersMixin, CombatAvailabilityMixin,
     CombatConditionsMixin, CombatEnvironmentMixin,
     CombatValidationMixin, CombatResolutionMixin,
     CombatSpellResolutionHelpersMixin, CombatSpellResolutionMixin, CombatSpellRepeatMixin, CombatTurnStartMixin,
@@ -244,10 +215,11 @@ class Dnd2024CombatEngine(
 
     def resolve_intent(
         self, instance: Any, intent: dict[str, Any], rng: Any,
+        *, _events_only: bool = False,
     ) -> dict[str, Any]:
         state = self.initialize_state(instance)
         intent_id = str(intent.get("intent_id") or "")
-        prior = next(
+        prior = None if _events_only else next(
             (item for item in ruleset_runtime.event_ledger(instance) if item.get("intent_id") == intent_id),
             None,
         )
@@ -263,11 +235,20 @@ class Dnd2024CombatEngine(
                     "error": t("rulesets.dnd2024.combat.engine.intent_id_conflict"),
                 }
             return {"ok": True, "event_batch": deepcopy(prior), "replayed": True}
-        validation = self.validate_intent(instance, intent)
+        if _events_only:
+            validation: dict[str, Any] = {"ok": True}
+        else:
+            validation = self.validate_intent(instance, intent)
         if not validation["ok"]:
             return validation
         combat = state["combat"]
         intent_type = str(intent["type"])
+        record_ctx: DeferContext | None = None
+        if not _events_only and intent_type != "decision.resolve":
+            record_ctx = DeferContext("record", deepcopy(intent))
+            recorder = RecordingRng(rng, context=record_ctx)
+            record_ctx.recorder = recorder
+            rng = recorder
         actor_id = str(intent.get("actor_id") or "")
         events = [{
             "type": "intent.submitted", "intent_type": intent_type,
@@ -497,10 +478,27 @@ class Dnd2024CombatEngine(
             events.extend(self._decision_events(instance, combat, intent, rng))
         else:  # pragma: no cover - validation guards this
             raise CombatIntentError("unsupported intent")
-        expected = int(intent["expected_version"])
         if pending is None:
             pending = next(({key: value for key, value in event.items() if key != "type"} for event in events
                             if event.get("type") == "dnd2024.decision.pending"), None)
+        if _events_only:
+            return {"ok": True, "events": events, "pending_decision": pending}
+        if record_ctx is not None and record_ctx.pending_decision is not None:
+            pending = record_ctx.pending_decision
+            events = [{"type": "dnd2024.decision.pending", **pending}]
+            expected = int(intent["expected_version"])
+            return {
+                "ok": True,
+                "event_batch": {
+                    "batch_id": stable_batch_id(intent, expected),
+                    "intent_id": intent_id, "intent_type": intent_type,
+                    "expected_version": expected, "result_version": expected + 1,
+                    "events": events,
+                    "source_ref": "srd-5.2.1:p24-p27:playing-the-game",
+                },
+                "pending_decision": pending,
+            }
+        expected = int(intent["expected_version"])
         # 回合开始窗口在读事件之前关闭：一旦这个回合干了别的事，"at the start
         # of your turn" 就已经过去了，不能回头补。窗口属于经济预算，所以它是
         # 一条事件而不是某个分支里顺手改的状态。
@@ -531,6 +529,15 @@ class Dnd2024CombatEngine(
             "source_ref": "srd-5.2.1:p24-p27:playing-the-game",
         }
         return {"ok": True, "event_batch": batch, "pending_decision": pending}
+
+    def _intent_events(
+        self, instance: Any, intent: dict[str, Any], rng: Any,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        result = self.resolve_intent(
+            instance, deepcopy(intent), rng, _events_only=True,
+        )
+        return list(result["events"]), result.get("pending_decision")
+
     def _turn_window_closure_events(
         self, combat: dict[str, Any], intent: dict[str, Any],
     ) -> list[dict[str, Any]]:
@@ -717,6 +724,8 @@ class Dnd2024CombatEngine(
                 uid: deepcopy(_canonical(instance.get_character_sheet(uid)))
                 for uid in instance.players
             },
+            # 死亡时刻与复活窗口的唯一时间来源；与 world_minutes 同口径。
+            "now_minute": int(world_minutes(instance)),
         }
         # 死亡清理是 reducer 的副作用，不是客户端提交的事件；记录死亡前后的
         # 绑定差异，把一次死亡对应的解绑事件补进权威 ledger 与返回批次。
@@ -728,8 +737,11 @@ class Dnd2024CombatEngine(
             filtered = self._feature_immunity_events(instance, combat_state, batch["events"])
             if filtered is not batch["events"]:
                 batch = {**batch, "events": filtered}
+        recorded_ledger = ruleset_runtime.event_ledger(instance)
         updated, ledger, duplicate = apply_event_batch(
-            snapshot, ruleset_runtime.event_ledger(instance), batch, self._reduce_event,
+            snapshot, recorded_ledger,
+            retry_with_recorded_derived_events(batch, recorded_ledger),
+            self._reduce_event,
         )
         result_batch = deepcopy(batch)
         if duplicate:
@@ -739,17 +751,21 @@ class Dnd2024CombatEngine(
             )
             if isinstance(stored, dict):
                 result_batch = deepcopy(stored)
+                # Internal replay boundary; never expose it on the API result.
+                result_batch.pop("derived_events_from", None)
         else:
-            derived, dead_uids = _death_attunement_events(
+            derived, dead_uids = death_attunement_events(
                 before_characters, updated["characters"],
             )
             emitted = updated.pop("emitted_events", None)
             derived = [*(emitted if isinstance(emitted, list) else ()), *derived]
             if derived:
+                submitted_count = len(result_batch["events"])
                 result_batch["events"] = [*result_batch["events"], *derived]
                 for entry in reversed(ledger):
                     if str(entry.get("batch_id") or "") == str(batch["batch_id"]):
                         entry["events"] = deepcopy(result_batch["events"])
+                        entry["derived_events_from"] = submitted_count
                         break
             ruleset_state = updated["ruleset_state"]
             ruleset_state["version"] = updated["version"]
@@ -895,6 +911,7 @@ class Dnd2024CombatEngine(
             self._reachable_projection(instance, combat, current_actor_id)
             if grid else {}
         )
+        scene_objects = public_scene_objects(combat)
         return {
             "state_schema_version": int(state.get("state_schema_version", 1) or 1),
             "state_version": int(state.get("version", 0) or 0),
@@ -937,6 +954,7 @@ class Dnd2024CombatEngine(
                 **({"stat_blocks": self._enemy_stat_blocks(instance, combat)}
                    if viewer_is_gm else {}),
                 "actors": actors,
+                **({"scene_objects": scene_objects} if scene_objects else {}),
                 # grid 才出现；theater 视图保持原有键集合不变。
                 **(tactical_view(combat, party_views) if grid else {}),
                 # 同一条"grid 才出现"：没有可达格时整条键都不出现，不留空壳
@@ -1086,8 +1104,9 @@ class Dnd2024CombatEngine(
         # 速度修正来自条件注册表：speed_zero 压倒修正，其余按 speed_modifier 求和。
         conditions = actor.get("conditions") or {}
         base = economy_base_speed(self.catalog.conditions, conditions, actor)
-        walk = effective_speed(self.catalog.conditions, conditions, max(0, int(actor.get("speed", 0) or 0)), zone_halved=zone_speed_halved)
-        speed = effective_speed(self.catalog.conditions, conditions, base, zone_halved=zone_speed_halved)
+        worn = actor.get("worn")
+        walk = effective_speed(self.catalog.conditions, conditions, max(0, int(actor.get("speed", 0) or 0)), zone_halved=zone_speed_halved, worn=worn)
+        speed = effective_speed(self.catalog.conditions, conditions, base, zone_halved=zone_speed_halved, worn=worn)
         economy = {
             "actor_id": actor["actor_id"], "action": 1, "bonus_action": 1,
             "reaction": 1, "movement": speed, "speed": speed,

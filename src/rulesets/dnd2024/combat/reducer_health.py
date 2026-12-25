@@ -34,6 +34,11 @@ from .reducer_common import (
     canonical_actor_character,
     clear_enemy_concentration,
 )
+from .reducer_scene_objects import (
+    record_remains_on_death,
+    remove_remains_on_revive,
+)
+from .revive_window import death_condition
 from .reducer_summons import dismiss_owned, dismiss_summon
 
 
@@ -126,7 +131,7 @@ def open_relentless_rage(
     pending = combat.setdefault("pending_decisions", [])
     if any(item.get("decision_id") == decision_id for item in pending):
         return
-    pending.append({
+    decision = {
         "decision_id": decision_id,
         "kind": RELENTLESS_RAGE_DECISION,
         "actor_id": target_id,
@@ -137,6 +142,10 @@ def open_relentless_rage(
         "hp_amount": int(marker.get("hp_amount", 0) or 0),
         "save_ability": str(marker.get("save_ability") or "con"),
         "damage_event": {**deepcopy(event), "relentless_deferred": True},
+    }
+    pending.append(decision)
+    snapshot.setdefault("emitted_events", []).append({
+        "type": "dnd2024.decision.pending", **deepcopy(decision),
     })
 
 
@@ -381,7 +390,7 @@ def _maybe_open_species_damage_reaction(
     before_hp = int((character.get("resources") or {}).get("hp", 0) or 0)
     pending = combat.setdefault("pending_decisions", [])
     sequence = len(pending)
-    pending.append({
+    decision = {
         "decision_id": (
             f"species-damage-reaction:{target_id}:"
             f"{int(combat.get('round', 0) or 0)}:"
@@ -394,6 +403,10 @@ def _maybe_open_species_damage_reaction(
         "options": ["use", "decline"],
         "damage_event": deepcopy(event),
         "features": [deepcopy(choice)],
+    }
+    pending.append(decision)
+    snapshot.setdefault("emitted_events", []).append({
+        "type": "dnd2024.decision.pending", **deepcopy(decision),
     })
     return True
 
@@ -421,6 +434,7 @@ def apply_hp_change(
         ):
             # 物种受击反应开窗前，HP/临时 HP 都不动：伤害事件已被挂起，
             # 结算决策时再按最终伤害落地。
+            snapshot["_held_event"] = True
             return
         # 优先失去临时生命值：伤害先吸收，余下的才扣 hp；事件的 amount
         # 仍是打出的伤害，吸收只反映在资源状态上。
@@ -440,6 +454,7 @@ def apply_hp_change(
             # 归零前拦截：临时 HP 已经吸收，但 HP 本身不动、昏迷与结束
             # 狂暴都还没发生。伤害随决策挂起，等本人决定是否用这次特性。
             open_relentless_rage(snapshot, target_id, before, event, relentless)
+            snapshot["_held_event"] = True
             return
         conditions = character.get("conditions")
         if (
@@ -488,7 +503,9 @@ def apply_hp_change(
                     3, int(death.get("failures", 0)) + (2 if event.get("critical") else 1)
                 )
                 if death["failures"] >= 3:
-                    conditions["dead"] = {"source": "damage_at_zero_hp"}
+                    conditions["dead"] = death_condition(
+                        snapshot, "damage_at_zero_hp",
+                    )
                     conditions.pop("unconscious", None)
                     clear_attunement_on_death(character)
                     clear_pact_weapon(character)
@@ -501,6 +518,10 @@ def apply_hp_change(
             conditions.pop("unconscious", None)
             conditions.pop("stable", None)
             conditions["death_saves"] = {"successes": 0, "failures": 0}
+        if "dead" in (character.get("conditions") or {}):
+            record_remains_on_death(
+                snapshot, snapshot["ruleset_state"]["combat"], bundle, target_id,
+            )
     elif kind == "enemy":
         combat = snapshot["ruleset_state"]["combat"]
         enemy = combat["enemies"][raw_id]
@@ -534,6 +555,8 @@ def apply_hp_change(
             # 死亡终止专注：与 concentration.ended 同一份状态清理（区域、
             # 条件、专注实例），否则倒下怪物的区域与定身会留在场上。
             clear_enemy_concentration(snapshot, combat, target_id, raw_id)
+        if "defeated" in (enemy.get("conditions") or {}):
+            record_remains_on_death(snapshot, combat, bundle, target_id)
     elif kind == "summon":
         party = snapshot["ruleset_state"].setdefault("party", {})
         record = (party.setdefault("summons", {}) or {}).get(raw_id)
@@ -600,6 +623,7 @@ def _reduce_character_revived(
             raise EventBatchError("revived actor must be an existing player")
         enemy["hp"] = hp
         (enemy.get("conditions") or {}).pop("defeated", None)
+        remove_remains_on_revive(snapshot, str(event["actor_id"]))
         return
     if kind == "summon":
         party = snapshot["ruleset_state"].get("party") or {}
@@ -620,6 +644,7 @@ def _reduce_character_revived(
     conditions = character.setdefault("conditions", {})
     for condition in ("dead", "unconscious", "stable", "death_saves"):
         conditions.pop(condition, None)
+    remove_remains_on_revive(snapshot, str(event["actor_id"]))
 
 
 def _reduce_death_save_resolved(
@@ -643,7 +668,7 @@ def _reduce_death_save_resolved(
             stable["wake_roll"] = int(event["wake_roll"])
         character["conditions"]["stable"] = stable
     if event.get("dead"):
-        character["conditions"]["dead"] = {"source": "death_saves"}
+        character["conditions"]["dead"] = death_condition(snapshot, "death_saves")
         character["conditions"].pop("unconscious", None)
         # 死亡终止全部同调与契约刃绑定；复活不会把它们还回来。
         clear_attunement_on_death(character)
@@ -652,6 +677,10 @@ def _reduce_death_save_resolved(
         dismiss_owned(
             snapshot, snapshot["ruleset_state"].get("combat"),
             str(event["actor_id"]), "caster_death",
+        )
+        record_remains_on_death(
+            snapshot, snapshot["ruleset_state"]["combat"], _ctx.bundle,
+            str(event["actor_id"]),
         )
 
 

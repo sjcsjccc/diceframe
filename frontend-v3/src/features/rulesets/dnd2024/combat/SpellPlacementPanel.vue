@@ -20,12 +20,15 @@ const props = withDefaults(defineProps<{
   previewError: string
   /** True when the backend cannot dry-run this action (e.g. enemy spellcasting). */
   previewUnavailable?: boolean
+  /** Show the preview block even without a clicked origin (aimed capability). */
+  previewActive?: boolean
   targetLimit: number
   repeatTargets: boolean
   needsTargets: boolean
   legalTargets: RulesetCombatActor[]
 }>(), {
   previewUnavailable: false,
+  previewActive: false,
 })
 
 const targets = defineModel<string[]>('targets', { required: true })
@@ -37,7 +40,7 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useAppLocale()
-const hasCast = computed(() => Boolean(props.origin || props.anchorName))
+const hasCast = computed(() => Boolean(props.previewActive || props.origin || props.anchorName))
 const affectedText = computed(() => props.affectedNames.join(', '))
 
 function setTargetAt(index: number, value: string): void {
@@ -179,7 +182,7 @@ function setCount(next: number): void {
               :value="actor.actor_id"
               :disabled="!repeatTargets && targets.some((id, i) => i !== index && id === actor.actor_id)"
             >
-              {{ actor.name }} (HP {{ actor.hp ?? '?' }}/{{ actor.max_hp ?? '?' }})
+              {{ actor.name }}<template v-if="actor.hp !== undefined || actor.max_hp !== undefined"> (HP {{ actor.hp ?? '?' }}/{{ actor.max_hp ?? '?' }})</template>
             </option>
           </select>
         </label>

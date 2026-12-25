@@ -212,15 +212,17 @@ def test_a_valid_declaration_passes_and_keeps_existing_fields(
             "max_target_size",
         ),
         (
-            _rule(effects=[{"kind": "hit_rider", "speed_penalty": {"condition": "goliath_frost_chill", "until": "later"}}]),
+            _rule(effects=[{"kind": "hit_rider", "speed_penalty": {"feet": 10, "until": "later"}}]),
             "until",
         ),
         (
-            _rule(effects=[{"kind": "hit_rider", "speed_penalty": {"condition": "", "until": "start_of_your_next_turn"}}]),
-            "condition must be a condition id",
+            _rule(effects=[{"kind": "hit_rider", "speed_penalty": {"feet": 0, "until": "start_of_your_next_turn"}}]),
+            "feet must be a positive integer",
         ),
         (
-            _rule(effects=[{"kind": "hit_rider", "speed_penalty": {"feet": 10, "until": "start_of_your_next_turn"}}]),
+            _rule(effects=[{"kind": "hit_rider", "speed_penalty": {
+                "feet": 10, "until": "start_of_your_next_turn", "condition": "x",
+            }}]),
             "unknown field",
         ),
         (
@@ -268,6 +270,26 @@ def test_a_valid_declaration_passes_and_keeps_existing_fields(
             "unknown shape",
         ),
         (_rule(effects=[{"kind": "breath_weapon", "shapes": ["cone_15", "cone_15"]}]), "repeats"),
+        (
+            _rule(effects=[{"kind": "rest_duration", "rest": "long_rest", "minutes": 240}]),
+            "rest must be short or long",
+        ),
+        (
+            _rule(effects=[{"kind": "rest_duration", "rest": [], "minutes": 240}]),
+            "rest must be short or long",
+        ),
+        (
+            _rule(effects=[{"kind": "rest_awareness", "x": 1}]),
+            "unknown field",
+        ),
+        (
+            _rule(effects=[{"kind": "magic_sleep_immunity", "x": 1}]),
+            "unknown field",
+        ),
+        (
+            _rule(effects=[{"kind": "rest_duration", "rest": "long", "minutes": 0}]),
+            "positive integer",
+        ),
         (
             _rule(uses={"resource_id": "uses", "maximum": 0, "recovery": "long_rest"}),
             "maximum",
@@ -427,7 +449,7 @@ def test_every_registered_effect_kind_accepts_its_closed_shape() -> None:
             "kind": "hit_rider",
             "damage": {"dice": "1d4", "type": "cold"},
             "condition": {"code": "poisoned", "max_target_size": "large"},
-            "speed_penalty": {"condition": "goliath_frost_chill", "until": "start_of_your_next_turn"},
+            "speed_penalty": {"feet": 10, "until": "start_of_your_next_turn"},
         }]),
         _rule(id="reduce", trigger="on_damaged_reaction", effects=[{
             "kind": "damage_reduction_reaction", "dice": "1d12", "ability": "con",
@@ -445,6 +467,11 @@ def test_every_registered_effect_kind_accepts_its_closed_shape() -> None:
             "kind": "breath_weapon", "shapes": ["cone_15", "line_30"],
         }]),
         _rule(id="luck", trigger="d20_test", effects=[{"kind": "reroll_natural_one"}]),
+        _rule(id="rest", trigger="passive", effects=[{
+            "kind": "rest_duration", "rest": "long", "minutes": 240,
+        }]),
+        _rule(id="rest_aware", trigger="passive", effects=[{"kind": "rest_awareness"}]),
+        _rule(id="sleep_immune", trigger="passive", effects=[{"kind": "magic_sleep_immunity"}]),
     ]
     assert {kind for rule in rules for kind in (e["kind"] for e in rule["effects"])} == EFFECT_KINDS
     validate_trait_rules(_species_with_rules(rules))
@@ -480,7 +507,7 @@ def test_catalog_backed_effects_pass_full_bundle_validation(
             "kind": "hit_rider",
             "damage": {"dice": "1d4", "type": "cold"},
             "condition": {"code": "poisoned"},
-            "speed_penalty": {"condition": "goliath_frost_chill", "until": "start_of_your_next_turn"},
+            "speed_penalty": {"feet": 10, "until": "start_of_your_next_turn"},
         }]),
         _rule(id="spell_cantrip", trait_id="elven_lineage", trigger="passive", effects=[{
             "kind": "spell_grant", "mode": "cantrip",
@@ -493,7 +520,12 @@ def test_catalog_backed_effects_pass_full_bundle_validation(
             "spell_ref": "spell:speak_with_animals",
             "ability_from_choice": "lineage_spellcasting_ability",
         }]),
-        _rule(id="breath", trait_id="elven_lineage", trigger="attack_replace", effects=[
+        _rule(id="resistance_breath", trait_id="elven_lineage", when_choice={
+            "choice_id": "elven_lineage", "option_id": "wood_elf",
+        }, effects=[{"kind": "damage_resistance", "damage_type": "fire"}]),
+        _rule(id="breath", trait_id="elven_lineage", when_choice={
+            "choice_id": "elven_lineage", "option_id": "wood_elf",
+        }, trigger="attack_replace", effects=[
             {"kind": "breath_weapon", "shapes": ["cone_15", "line_30"]},
         ]),
     ]
@@ -523,14 +555,14 @@ def test_catalog_backed_effects_pass_full_bundle_validation(
             "unknown damage type",
         ),
         (
-            _rule(id="bad_speed_condition", trait_id="keen_senses", trigger="on_hit", effects=[{
+            _rule(id="bad_speed_feet", trait_id="keen_senses", trigger="on_hit", effects=[{
                 "kind": "hit_rider",
                 "speed_penalty": {
-                    "condition": "not_a_condition",
+                    "feet": -5,
                     "until": "start_of_your_next_turn",
                 },
             }]),
-            "unknown condition",
+            "feet must be a positive integer",
         ),
         (
             _rule(id="unknown_spell", trait_id="elven_lineage", trigger="passive", effects=[{

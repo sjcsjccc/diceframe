@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 APP_NAME = "DiceFrame"
-__version__ = "5.0.5-custom.1"
+__version__ = "5.0.6-custom.1"
 DEFAULT_UPDATE_REPOSITORY = "diceframe/diceframe"
 # 服务器仍能正确服务的最低客户端（移动端 App）版本；出现不兼容契约变更时上调。
 # 经 /api/config 的 min_client_version 下发，客户端据此提示升级 App。
@@ -26,6 +26,39 @@ def version_below(minimum: str, current: str) -> bool:
         return tuple(out)
 
     return parts(minimum) > parts(current)
+
+
+def _semver_key(value: str) -> tuple[tuple[int, int, int, int], int, tuple[tuple[int, int, str], ...]]:
+    text = str(value or "").strip().lstrip("vV")
+    core, _, prerelease = text.partition("-")
+    numbers = []
+    for chunk in core.split("."):
+        try:
+            numbers.append(int(chunk or 0))
+        except ValueError:
+            numbers.append(0)
+    while len(numbers) < 4:
+        numbers.append(0)
+    identifiers = []
+    if prerelease:
+        for part in prerelease.split("."):
+            if part.isdigit():
+                identifiers.append((0, int(part), ""))
+            else:
+                identifiers.append((1, 0, part))
+    # A release ranks above any prerelease with the same core version.
+    return (tuple(numbers[:4]), 0 if identifiers else 1, tuple(identifiers))
+
+
+def semver_below(minimum: str, current: str) -> bool:
+    """Prerelease-aware precedence for host version gates (SemVer ordering).
+
+    Unlike :func:`version_below` (display-only), prerelease identifiers are
+    compared with their real precedence: ``5.0.5-beta.1`` is below ``5.0.5``,
+    and ``5.0.5`` satisfies a minimum of ``5.0.5-beta.1``.
+    """
+
+    return _semver_key(minimum) > _semver_key(current)
 
 
 def needs_core_update(min_app_version: str) -> bool:

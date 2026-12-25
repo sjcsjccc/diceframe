@@ -5696,6 +5696,32 @@ proposal.origin_round == N
 
 ---
 
+## 46.4 叙事记忆随回滚还原
+
+回滚、中止与 swipe 还原的不只是玩家 / 战斗 / 世界真相 / 冒险进度 / 经济账本，还有
+回合结算写入的叙事侧状态：
+
+- 叙事笔记槽（`summary` / `key_facts` / `confirmed_items` / `game_time` / `scene`）；
+- 剧情追踪器（`plot_tracker`：任务 / 关系 / 决策）；
+- 谜题状态（`puzzle_manager`）。
+
+它们在判定入口（`capture_round_entity_snapshot`）与权威状态拍同一份 before-image，
+提交时随日志条目持久化（`pre_narrative_state`）；回滚在恢复世界真相之后还原，中止在
+`restore_round_entity_snapshot` 中还原，swipe 在重新生成之前还原、再把新版本的
+`CONFIRMED` / `PUZZLE` 效果落入新分支。私密消息按轮次清理被丢弃分支交付的感知与
+经济通知（GM 私语除外）。后台滚动摘要在生成期间若时间线被回退则丢弃不写。
+
+明确不随回滚还原（有意的边界）：
+
+- 角色经验 / 等级（`snapshot_players` 只覆盖运行时可变字段）；
+- 普通回合 `MEMORY` 标签写入的长期记忆（只有挂在经济决策上的 delta 走发件箱反转）；
+- 已结算的手动投掷记录（服务端事实，按当前 run 保留）。
+
+早于 `pre_narrative_state` 的旧日志条目没有 before-image：回滚保持现状，不猜测还原，
+并通过 `GM_ROLLBACK_NARRATIVE_KEPT` 健康事件告知 GM。
+
+---
+
 # 47. Architecture Guardrails / Tests
 
 当前 repo 不是只靠文档约束架构。
@@ -6583,7 +6609,7 @@ Agent 每次模型输出使用独立 `assistant_agent_max_tokens`（默认 8192�
 
 首次未批准计划有效 15 分钟；已派发并暂停的计划可由 owner 核对原封存剩余目标后确认续跑，每次取得新的 15 分钟执行窗口。原审批期限和计划摘要不改写，已成功目标依可信回执跳过，不续期或扩大 Task grant；沿用最近持久化活动起 24 小时的会话保留限制。检查点必须对照原计划的全部目标，只有全部成功才能报告 `completed`。
 
-HTTP 与 Agent 的专业休息共同调用 `ruleset_rest.submit_live`：单人沿用单角色路径，多人等待符合条件的角色提交后协同结算，不绕过收集阶段，也不额外推进世界时钟。
+HTTP 与 Agent 的专业休息共同调用 `ruleset_rest.submit_live`：单人沿用单角色路径；多人先发起队伍休息提案并全员投票（同意并参加 / 同意但不参加 / 不同意，必须全队表态且无不同意才进入审批），批准后为每位同意参加的角色建立各自的休息计划（各自时长与 `ends_tick`，可暂停并保留剩余分钟，之后继续），时钟到达各计划到期时刻时由时间推进统一结算；GM 裁决、计划建立与时钟推进仍是同一次原子写。
 
 `assistant_agent_knowledge.py` 注册只读 `search_documentation`，只在 Agent 请求使用说明时检索。`assistant_knowledge.py` 的当前版本模式使用现有本地文档或版本匹配的预建索引，只接受本仓库版本文档来源；不查询移动远程指南，不自动注入每条聊天。能力、canonical ID 与可执行操作仍由真实工具目录和服务观察决定。
 

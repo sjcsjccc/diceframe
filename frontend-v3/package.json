@@ -1,8 +1,9 @@
 {
   "name": "diceframe-frontend-v3",
   "private": true,
-  "version": "3.2.0",
+  "version": "3.3.2",
   "ui_api_contract_version": 2,
+  "ui_min_app_version": "5.0.6",
   "type": "module",
   "scripts": {
     "dev": "vite --port 5179 --host 127.0.0.1",
@@ -15,6 +16,7 @@
     "test:e2e": "python ../scripts/run_v3_e2e.py",
     "test:e2e:update": "python ../scripts/run_v3_e2e.py --update-snapshots",
     "locales:check": "python ../scripts/audit_v3_locales.py",
+    "locales:review": "node scripts/review-locales.mjs",
     "audit:ui": "python ../scripts/audit_v3_design_system.py",
     "check": "npm run typecheck && npm run lint && npm run test && npm run locales:check && npm run audit:ui",
     "preview": "vite preview --port 5179"

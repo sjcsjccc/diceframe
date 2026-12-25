@@ -5801,6 +5801,37 @@ because:
 
 ---
 
+## 46.4 Narrative memory is rewound with the round
+
+Rollback, abort, and swipe restore more than players / combat / world truth / adventure
+progress / the economy ledger: they also restore the narrative state a round's
+settlement writes:
+
+- the narrative-notes slot (`summary` / `key_facts` / `confirmed_items` / `game_time` / `scene`);
+- the plot tracker (`plot_tracker`: quests / relations / decisions);
+- puzzle state (`puzzle_manager`).
+
+They are captured at judgment entry (`capture_round_entity_snapshot`) alongside the
+authoritative state, persisted with the log entry as `pre_narrative_state`, restored by
+rollback after world truth, restored by abort inside `restore_round_entity_snapshot`, and
+restored by swipe before regenerating, after which the new take's `CONFIRMED` / `PUZZLE`
+effects land on the new branch. Private messages delivered by a discarded branch are
+dropped by round (GM whispers excepted). A background rolling summary whose timeline was
+rewound while it was generated is discarded instead of written.
+
+Deliberately not rolled back:
+
+- character XP / level (`snapshot_players` covers runtime-variable fields only);
+- long-term memory written by a plain round's `MEMORY` tag (only deltas attached to
+  economy decisions go through the outbox reversal);
+- resolved manual roll records (server-side facts kept for the current run).
+
+Log entries that predate `pre_narrative_state` carry no before-image: rollback leaves the
+narrative memory as it is instead of guessing, and tells the GM through the
+`GM_ROLLBACK_NARRATIVE_KEPT` health event.
+
+---
+
 # 47. Architecture Guardrails / Tests
 
 The repository does not rely on documentation alone to enforce architecture.
@@ -6686,7 +6717,7 @@ Creator Studio Agent uses `creator_project_inspect` for a paginated file index w
 
 An unapproved proposal expires after 15 minutes. For an already dispatched, paused plan, the owner reviews and explicitly confirms the original remaining targets to obtain a fresh 15-minute execution window. The original approval expiry and plan digest stay unchanged; committed targets are skipped by receipt, and Task grants are neither renewed nor broadened. Sessions retain their existing 24-hour limit since the last persisted activity. Checkpoint completion considers every target in the original plan, including targets not yet initialized, and reports `completed` only when all have succeeded.
 
-HTTP and Agent professional rests share `ruleset_rest.submit_live`: solo games keep single-character resolution, while multiplayer collects eligible characters' submissions before shared settlement. This entry does not skip collection or add world-clock advancement.
+HTTP and Agent professional rests share `ruleset_rest.submit_live`: solo games keep single-character resolution; multiplayer opens a party rest proposal that every eligible character must answer (agree and join / agree without joining / disagree — approval requires all ballots and no disagreement), then creates one rest plan per agreeing character with its own duration and `ends_tick` (pausable and resumable with remaining minutes preserved), settled when time reaches each plan's due moment. The GM verdict, plan creation and clock advance remain one atomic write.
 
 `assistant_agent_knowledge.py` registers read-only `search_documentation`, retrieved only when the Agent asks for usage guidance. The current-version mode in `assistant_knowledge.py` uses current local files or a version-matched bundled index and accepts only this repository's versioned document sources. Moving remote guides are excluded and no documentation is injected into every chat. Actual tools and service observations determine capabilities, canonical IDs and executable operations.
 

@@ -10,6 +10,7 @@ import {
 } from 'reka-ui'
 import { cn } from '@/lib/cn'
 import { useAppLocale } from '@/lib/i18n'
+import { useOverlayLayer } from '@/composables/useOverlayLayer'
 
 const { t } = useAppLocale()
 
@@ -31,6 +32,8 @@ const props = withDefaults(defineProps<{
   overlayClass: '',
   dismissible: true,
 })
+
+const overlayStyle = useOverlayLayer(() => props.open)
 
 const emit = defineEmits<{
   close: []
@@ -56,6 +59,7 @@ function preventIfLocked(event: Event) {
           'fixed inset-0 z-[var(--z-modal)]',
           overlayClass || 'bg-black/45',
         )"
+        :style="overlayStyle"
       />
       <DialogContent
         :class="cn(
@@ -65,6 +69,7 @@ function preventIfLocked(event: Event) {
           width,
           contentClass,
         )"
+        :style="overlayStyle"
         aria-modal="true"
         :aria-label="title || t('dialogTitle')"
         @escape-key-down="preventIfLocked"
